@@ -4,7 +4,7 @@ import {
   ListMusic, LoaderCircle, Music2, Pause, Play, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine,
   Search, Settings2, SkipBack, SkipForward, Unplug, Wifi, X, Check, Palette,
 } from 'lucide-react';
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { getImage, getJson, native, type LibraryResponse, type MobileEntry, type MobileWork, type Pairing, type PlaybackState, type QueueTrack } from './api';
 
 type Shelf = 'all' | 'favorites' | string;
@@ -112,8 +112,15 @@ function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    document.documentElement.style.colorScheme = theme.startsWith('light-') || theme === 'mist-blue' || theme === 'warm-cream' ? 'light' : 'dark';
+    const light = theme === 'light-pink' || theme === 'mist-blue' || theme === 'warm-cream';
+    document.documentElement.style.colorScheme = light ? 'light' : 'dark';
     document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim());
+    if (Capacitor.isNativePlatform()) {
+      const color = getComputedStyle(document.documentElement).getPropertyValue('--surface').trim();
+      void SystemBars.setStyle({ style: light ? SystemBarsStyle.Light : SystemBarsStyle.Dark })
+        .then(() => native.setSystemBarBackground({ color }))
+        .catch(console.error);
+    }
     try { localStorage.setItem('otoha.mobile.theme', theme); } catch { /* Theme still applies for this session. */ }
   }, [theme]);
 

@@ -54,6 +54,7 @@ export interface QueueTrack {
 }
 
 interface NativeApi {
+  setSystemBarBackground(options: { color: string }): Promise<void>;
   scan(): Promise<{ value: string }>;
   pair(options: { qr: string; deviceName: string }): Promise<Pairing>;
   getPairing(): Promise<{ pairing: Pairing | null }>;

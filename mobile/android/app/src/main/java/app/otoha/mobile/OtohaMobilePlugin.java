@@ -3,6 +3,7 @@ package app.otoha.mobile;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -72,6 +73,17 @@ public final class OtohaMobilePlugin extends Plugin {
         releaseController();
         io.shutdown();
         super.handleOnDestroy();
+    }
+
+    @PluginMethod public void setSystemBarBackground(PluginCall call) {
+        String color = call.getString("color");
+        if (color == null || !color.matches("#[0-9a-fA-F]{6}")) {
+            call.reject("Invalid system bar color"); return;
+        }
+        handler.post(() -> {
+            ((MainActivity) getActivity()).setSystemBarBackground(Color.parseColor(color));
+            call.resolve();
+        });
     }
 
     @PluginMethod public void scan(PluginCall call) {

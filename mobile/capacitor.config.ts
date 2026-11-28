@@ -5,6 +5,9 @@ const config: CapacitorConfig = {
   appName: '音羽',
   webDir: 'dist',
   android: { backgroundColor: '#130f16' },
+  plugins: {
+    SystemBars: { style: 'DARK', initialViewportFitValueHint: 'cover' },
+  },
 };
 
 export default config;
