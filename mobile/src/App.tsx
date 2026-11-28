@@ -5,12 +5,16 @@ import {
   Search, Settings2, SkipBack, SkipForward, Unplug, Wifi, X, Check, Palette,
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
-import { getImage, getJson, native, type LibraryResponse, type MobileEntry, type MobileWork, type Pairing, type PlaybackState, type QueueTrack } from './api';
+import { getImage, getJson, native, type LibraryResponse, type MobileEntry, type MobileSubtitleOption, type MobileWork, type Pairing, type PlaybackState, type QueueTrack, type SubtitleContentResponse, type TrackSubtitlesResponse } from './api';
+import SubtitleView from './SubtitleView';
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'favorites' | string;
 type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings';
 type ThemeId = 'dark-pink' | 'night-blue' | 'ink-green' | 'light-pink' | 'mist-blue' | 'warm-cream';
+type GridColumns = 1 | 2 | 3;
+
+const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 
 const themeOptions: { id: ThemeId; name: string; mode: '暗色' | '亮色'; swatches: [string, string, string] }[] = [
   { id: 'dark-pink', name: '暗粉', mode: '暗色', swatches: ['#1d1720', '#342634', '#e4b4ca'] },
@@ -35,6 +39,25 @@ function readSpeed(): number {
     if ([1, 1.25, 1.5, 2].includes(stored)) return stored;
   } catch { /* Keep the standard playback speed. */ }
   return 1;
+}
+
+function readColumns(): GridColumns {
+  try {
+    const stored = localStorage.getItem('otoha.mobile.columns');
+    if (stored === '1') return 1;
+    if (stored === '3') return 3;
+  } catch { /* Default to two columns when storage is unavailable. */ }
+  return 2;
+}
+
+function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cache.delete(oldest);
+  }
 }
 
 const initialPlayback: PlaybackState = {
@@ -102,14 +125,25 @@ function App() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
   const [speed, setSpeed] = useState(readSpeed);
+  const [columns, setColumns] = useState<GridColumns>(readColumns);
   const [seekPosition, setSeekPosition] = useState<number | null>(null);
   const [online, setOnline] = useState(false);
   const [focusEntryId, setFocusEntryId] = useState<string | null>(null);
   const [locatingTrack, setLocatingTrack] = useState(false);
+  const [subtitleOpen, setSubtitleOpen] = useState(false);
+  const [trackSubtitles, setTrackSubtitles] = useState<MobileSubtitleOption[]>([]);
+  const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null);
+  const [subtitleContent, setSubtitleContent] = useState<SubtitleContentResponse | null>(null);
+  const [subtitleListLoading, setSubtitleListLoading] = useState(false);
+  const [subtitleContentLoading, setSubtitleContentLoading] = useState(false);
+  const [subtitleError, setSubtitleError] = useState('');
+  const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
   const playlistTrigger = useRef<HTMLButtonElement>(null);
   const playlistDrawer = useRef<HTMLElement>(null);
   const playlistClose = useRef<HTMLButtonElement>(null);
   const tagReturn = useRef<{ work: MobileWork; entries: MobileEntry[]; expanded: Set<string> } | null>(null);
+  const subtitleListCache = useRef<Map<string, MobileSubtitleOption[]>>(new Map());
+  const subtitleContentCache = useRef<Map<string, SubtitleContentResponse>>(new Map());
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -128,6 +162,15 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('otoha.mobile.speed', String(speed)); } catch { /* Playback remains available. */ }
   }, [speed]);
+
+  useEffect(() => {
+    try { localStorage.setItem('otoha.mobile.columns', String(columns)); } catch { /* Layout remains available. */ }
+  }, [columns]);
+
+  useEffect(() => {
+    subtitleListCache.current.clear();
+    subtitleContentCache.current.clear();
+  }, [library?.revision]);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -193,6 +236,7 @@ function App() {
     const onBack = () => {
       if (playlistDrawerOpen) setPlaylistDrawerOpen(false);
       else if (screen === 'settings') setScreen(settingsReturnScreen);
+      else if (screen === 'player' && subtitleOpen) setSubtitleOpen(false);
       else if (screen === 'player') setScreen(playerReturnScreen);
       else if (screen === 'work' || (screen === 'connection' && pairing)) setScreen('library');
       else if (screen === 'library' && tagFilter && tagReturn.current) {
@@ -209,7 +253,92 @@ function App() {
     window.addEventListener('otoha:back', onBack);
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('otoha:back', onBack); window.removeEventListener('keydown', onKeyDown); };
-  }, [screen, pairing, work, tagFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen]);
+  }, [screen, pairing, work, tagFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen, subtitleOpen]);
+
+  useEffect(() => {
+    if (screen !== 'player' || !pairing || !playback.workId || !playback.entryId) {
+      if (!playback.workId || !playback.entryId) {
+        setTrackSubtitles([]);
+        setSelectedSubtitleId(null);
+        setSubtitleContent(null);
+        setSubtitleError('');
+        setSubtitleListLoading(false);
+        setSubtitleContentLoading(false);
+      }
+      return;
+    }
+    const workId = playback.workId;
+    const entryId = playback.entryId;
+    const cacheKey = `${workId}:${entryId}`;
+    const cached = subtitleListCache.current.get(cacheKey);
+    if (cached) {
+      const nextSub = cached.find(item => item.matched)?.id ?? null;
+      const cachedBody = nextSub ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null : null;
+      setTrackSubtitles(cached);
+      setSelectedSubtitleId(nextSub);
+      setSubtitleContent(cachedBody);
+      setSubtitleError('');
+      setSubtitleListLoading(false);
+      return;
+    }
+    let active = true;
+    setTrackSubtitles([]);
+    setSelectedSubtitleId(null);
+    setSubtitleContent(null);
+    setSubtitleError('');
+    setSubtitleListLoading(true);
+    getJson<TrackSubtitlesResponse>(`/v1/works/${workId}/tracks/${entryId}/subtitles`)
+      .then(response => {
+        if (!active) return;
+        const list = Array.isArray(response.subtitles) ? response.subtitles : [];
+        setBoundedCache(subtitleListCache.current, cacheKey, list);
+        const nextSub = list.find(item => item.matched)?.id ?? null;
+        const cachedBody = nextSub ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null : null;
+        setTrackSubtitles(list);
+        setSelectedSubtitleId(nextSub);
+        setSubtitleContent(cachedBody);
+        setSubtitleListLoading(false);
+      })
+      .catch(failure => {
+        if (!active) return;
+        setSubtitleError(errorMessage(failure));
+        setSubtitleListLoading(false);
+      });
+    return () => { active = false; };
+  }, [screen, pairing, playback.workId, playback.entryId, subtitleReloadKey]);
+
+  useEffect(() => {
+    if (screen !== 'player' || !subtitleOpen || !pairing || !playback.workId || !selectedSubtitleId) {
+      if (!selectedSubtitleId) { setSubtitleContent(null); setSubtitleContentLoading(false); }
+      return;
+    }
+    const workId = playback.workId;
+    const subtitleId = selectedSubtitleId;
+    const cacheKey = `${workId}:${subtitleId}`;
+    const cached = subtitleContentCache.current.get(cacheKey);
+    if (cached) {
+      setSubtitleContent(cached);
+      setSubtitleError('');
+      setSubtitleContentLoading(false);
+      return;
+    }
+    let active = true;
+    setSubtitleContentLoading(true);
+    setSubtitleError('');
+    getJson<SubtitleContentResponse>(`/v1/works/${workId}/subtitles/${subtitleId}`)
+      .then(data => {
+        if (!active) return;
+        setBoundedCache(subtitleContentCache.current, cacheKey, data);
+        setSubtitleContent(data);
+        setSubtitleContentLoading(false);
+      })
+      .catch(failure => {
+        if (!active) return;
+        setSubtitleError(errorMessage(failure));
+        setSubtitleContentLoading(false);
+      });
+    return () => { active = false; };
+  }, [screen, subtitleOpen, pairing, playback.workId, selectedSubtitleId, subtitleReloadKey]);
 
   const connect = async (qr: string) => {
     if (!qr.trim()) return;
@@ -232,6 +361,9 @@ function App() {
 
   const disconnect = async () => {
     await native.disconnect();
+    subtitleListCache.current.clear();
+    subtitleContentCache.current.clear();
+    setSubtitleOpen(false);
     setPairing(null); setLibrary(null); setWork(null); setEntries([]);
     setScreen('connection'); setOnline(false); setError(''); setPlayback(initialPlayback);
   };
@@ -311,6 +443,7 @@ function App() {
   };
 
   const openPlayer = () => {
+    setSubtitleOpen(false);
     setPlayerReturnScreen(screen === 'work' ? 'work' : 'library');
     setScreen('player');
   };
@@ -406,7 +539,7 @@ function App() {
       {error && <div className="inline-error" role="alert"><span>{error}</span><button onClick={refresh}>重试</button></div>}
       {!library && !error && <div className="loading-state"><LoaderCircle className="spin" size={26} />正在读取音声库</div>}
       {library && filteredWorks.length === 0 && <div className="empty-state"><Disc3 size={39} strokeWidth={1.2} /><h2>{tagFilter || query ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>{!tagFilter && !query && <p>{shelf === 'all' ? '请在电脑端添加文件夹。' : '请在电脑端整理收藏和播放列表。'}</p>}</div>}
-      {filteredWorks.length > 0 && <div className="work-grid">{filteredWorks.map(item => <button className="work-card" key={item.id} onClick={() => openWork(item)}><Cover path={item.coverUrl} title={item.title} revision={library?.revision} /><span className="work-title">{item.title}</span><span className="work-circle">{item.circle || item.rjId || `${item.audioCount} 条音轨`}</span>{item.cvs?.length > 0 && <span className="work-cvs">{item.cvs.join('、')}</span>}</button>)}</div>}
+      {filteredWorks.length > 0 && <div className="work-grid" data-columns={columns}>{filteredWorks.map(item => <button className="work-card" key={item.id} onClick={() => openWork(item)}><Cover path={item.coverUrl} title={item.title} revision={library?.revision} /><span className="work-title">{item.title}</span><span className="work-circle">{item.circle || item.rjId || `${item.audioCount} 条音轨`}</span>{item.cvs?.length > 0 && <span className="work-cvs">{item.cvs.join('、')}</span>}</button>)}</div>}
       {library && <div className="library-footer"><button onClick={refresh} disabled={refreshing}><RotateCw size={15} className={refreshing ? 'spin' : ''} />刷新音声库</button></div>}
     </main>}
 
@@ -417,6 +550,7 @@ function App() {
           <div className="theme-grid">{themeOptions.map(option => <button key={option.id} className={`theme-choice ${theme === option.id ? 'selected' : ''}`} aria-pressed={theme === option.id} aria-label={`${option.mode}主题：${option.name}`} onClick={() => setTheme(option.id)}>
             <span className="theme-swatch" style={{ background: option.swatches[0] }}><span style={{ background: option.swatches[1] }} /><i style={{ background: option.swatches[2] }} /></span><span className="theme-name">{option.name}</span>{theme === option.id && <Check size={15} className="theme-check" />}
           </button>)}</div>
+          <div className="setting-row stacked library-view-setting"><span>音声库视图</span><div className="setting-options" role="group" aria-label="音声库视图">{([1, 2, 3] as const).map(count => <button key={count} type="button" className={columns === count ? 'selected' : ''} aria-pressed={columns === count} onClick={() => setColumns(count)}>{count === 1 ? '单栏' : count === 2 ? '双栏' : '三栏'}</button>)}</div></div>
         </section>
         <section className="settings-group" aria-labelledby="settings-playback"><div className="settings-heading"><Music2 size={18} /><h2 id="settings-playback">播放</h2></div>
           <div className="setting-row stacked"><span>播放模式</span><div className="setting-options" role="group" aria-label="播放模式">{['顺序播放', '单曲循环', '列表循环'].map((label, index) => <button key={label} className={repeatMode === index ? 'selected' : ''} aria-pressed={repeatMode === index} disabled={!pairing} onClick={() => control('repeat', index)}>{label}</button>)}</div></div>
@@ -428,7 +562,7 @@ function App() {
             : <button className="connect-action" onClick={() => setScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>}
           {error && <p className="error-box" role="alert">{error}</p>}
         </section>
-        <footer className="settings-version">版本 {appVersion}</footer>
+        <footer className="settings-version"><span>版本 {appVersion}</span><span className="settings-version-sep" aria-hidden="true">·</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (Capacitor.isNativePlatform()) void native.openCreatorProfile().catch(failure => setError(errorMessage(failure))); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></footer>
       </div>
     </main>}
 
@@ -439,11 +573,38 @@ function App() {
       </>}
     </main>}
 
-    {screen === 'player' && <main className="player-screen"><header className="subbar"><button className="icon-button" aria-label="收起播放器" onClick={() => setScreen(playerReturnScreen)}><ChevronDown size={26} /></button><span>正在播放</span><div className="subbar-spacer" /></header>
-      <div className="player-art">
-        <button className="art-seek" aria-label="后退十五秒" onClick={() => control('seek', Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
-        <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
-        <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
+    {screen === 'player' && <main className="player-screen"><header className="subbar"><button className="icon-button" aria-label="收起播放器" onClick={() => { setSubtitleOpen(false); setScreen(playerReturnScreen); }}><ChevronDown size={26} /></button><span>正在播放</span><div className="subbar-spacer" /></header>
+      <div className={`player-art ${subtitleOpen ? 'is-subtitle' : ''}`}>
+        {subtitleOpen ? (
+          <SubtitleView
+            subtitles={trackSubtitles}
+            selectedId={selectedSubtitleId}
+            content={subtitleContent}
+            loading={subtitleListLoading || subtitleContentLoading}
+            error={subtitleError}
+            positionMs={seekPosition ?? playback.positionMs}
+            onSelectSubtitle={id => setSelectedSubtitleId(id)}
+            onRetry={() => {
+              if (playback.workId && playback.entryId) subtitleListCache.current.delete(`${playback.workId}:${playback.entryId}`);
+              if (playback.workId && selectedSubtitleId) subtitleContentCache.current.delete(`${playback.workId}:${selectedSubtitleId}`);
+              setSubtitleReloadKey(key => key + 1);
+            }}
+            onSeek={ms => {
+              void control('seek', ms);
+              setPlayback(previous => ({ ...previous, positionMs: ms }));
+            }}
+            onExit={() => setSubtitleOpen(false)}
+          />
+        ) : (
+          <>
+            <button className="art-seek" aria-label="后退十五秒" onClick={() => control('seek', Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
+            <button type="button" className="player-cover-trigger" aria-label="查看滚动字幕" onClick={() => setSubtitleOpen(true)}>
+              <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
+              {trackSubtitles.some(item => item.matched) && <span className="cover-subtitle-badge">字幕</span>}
+            </button>
+            <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
+          </>
+        )}
       </div>
       <div className="player-title"><h1>{playback.title || '尚未播放'}</h1><p>{playback.artist}</p></div>
       {error && <div className="player-error" role="alert"><span>{error}</span></div>}

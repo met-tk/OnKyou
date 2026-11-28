@@ -16,6 +16,8 @@ const workId = 'a'.repeat(24);
 const otherId = 'b'.repeat(24);
 const trackId = 'c'.repeat(24);
 const videoId = 'd'.repeat(24);
+const subCnId = '1'.repeat(24);
+const subJaId = '2'.repeat(24);
 const work = {
   id: workId, title: '测试音声', rjId: 'RJ123456', circle: '测试社团', cvs: ['声优甲', '声优乙'],
   tags: ['ASMR', '睡眠'], description: '', coverUrl: null, audioCount: 1, videoCount: 1,
@@ -28,7 +30,42 @@ const fixture = {
     { id: 'f'.repeat(24), path: '第一章/夜晚', name: '夜晚', parent: '第一章', type: 'folder', size: 0, extension: '', url: null },
     { id: trackId, path: '第一章/夜晚/01.wav', name: '01.wav', parent: '第一章/夜晚', type: 'audio', size: 100, extension: '.wav', url: `/v1/works/${workId}/tracks/${trackId}` },
     { id: videoId, path: '第一章/夜晚/特典.mp4', name: '特典.mp4', parent: '第一章/夜晚', type: 'video', size: 200, extension: '.mp4', url: `/v1/works/${workId}/videos/${videoId}` },
+    { id: subCnId, path: '第一章/夜晚/01.zh.lrc', name: '01.zh.lrc', parent: '第一章/夜晚', type: 'text', size: 120, extension: '.lrc', url: `/v1/works/${workId}/subtitles/${subCnId}` },
+    { id: subJaId, path: '第一章/夜晚/01.ja.lrc', name: '01.ja.lrc', parent: '第一章/夜晚', type: 'text', size: 120, extension: '.lrc', url: `/v1/works/${workId}/subtitles/${subJaId}` },
   ],
+  subtitles: [
+    { id: subCnId, path: '第一章/夜晚/01.zh.lrc', name: '01.zh.lrc', parent: '第一章/夜晚', extension: '.lrc', format: 'lrc', label: '01.zh.lrc', matched: true, score: 112, url: `/v1/works/${workId}/subtitles/${subCnId}` },
+    { id: subJaId, path: '第一章/夜晚/01.ja.lrc', name: '01.ja.lrc', parent: '第一章/夜晚', extension: '.lrc', format: 'lrc', label: '01.ja.lrc', matched: true, score: 110, url: `/v1/works/${workId}/subtitles/${subJaId}` },
+  ],
+  subtitleContents: {
+    [subCnId]: {
+      id: subCnId,
+      path: '第一章/夜晚/01.zh.lrc',
+      name: '01.zh.lrc',
+      format: 'lrc',
+      timed: true,
+      cues: [
+        { startMs: 1000, endMs: null, text: '第一句中文台词' },
+        { startMs: 12000, endMs: null, text: '第二句当前高亮台词' },
+        { startMs: 25000, endMs: null, text: '第三句点击跳转台词' },
+        { startMs: 32000, endMs: null, text: '第四句滚动占位文本' },
+        { startMs: 40000, endMs: null, text: '第五句滚动占位文本' },
+        { startMs: 48000, endMs: null, text: '第六句滚动占位文本' },
+        { startMs: 55000, endMs: null, text: '第七句滚动占位文本' },
+      ],
+    },
+    [subJaId]: {
+      id: subJaId,
+      path: '第一章/夜晚/01.ja.lrc',
+      name: '01.ja.lrc',
+      format: 'lrc',
+      timed: true,
+      cues: [
+        { startMs: 1000, endMs: null, text: '最初の日本語セリフ' },
+        { startMs: 25000, endMs: null, text: '三番目のセリフ' },
+      ],
+    },
+  },
   playback: { workId, entryId: trackId, title: '01', artist: '测试社团', coverPath: null, playing: true, error: null, positionMs: 15000, durationMs: 60000, index: 0, count: 1, repeatMode: 0 },
 };
 
@@ -57,7 +94,8 @@ async function ready() {
         window.androidBridge = {};
         window.__controls = [];
         window.__minimized = false;
-        const names = ['getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener', 'openVideo', 'play', 'control', 'disconnect', 'pair', 'scan', 'minimize'];
+        window.__creatorOpened = false;
+        const names = ['getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener', 'openVideo', 'openCreatorProfile', 'play', 'control', 'disconnect', 'pair', 'scan', 'minimize'];
         window.Capacitor = {
           PluginHeaders: [{ name: 'OtohaMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
           nativePromise: async (_plugin, method, options) => {
@@ -65,10 +103,14 @@ async function ready() {
             if (method === 'request') {
               if (options.path === '/v1/library') return { data: data.library };
               if (options.path === `/v1/works/${data.playback.workId}/entries`) return { data: { entries: data.entries } };
+              if (options.path === `/v1/works/${data.playback.workId}/tracks/${data.playback.entryId}/subtitles`) return { data: { trackId: data.playback.entryId, subtitles: data.subtitles } };
+              const subMatch = /^\/v1\/works\/[^/]+\/subtitles\/([^/]+)$/.exec(options.path);
+              if (subMatch && data.subtitleContents[subMatch[1]]) return { data: data.subtitleContents[subMatch[1]] };
               return { data: { entries: [] } };
             }
             if (method === 'getPlayback') return data.playback;
             if (method === 'openVideo') { window.__videoOpened = options.path; return {}; }
+            if (method === 'openCreatorProfile') { window.__creatorOpened = true; return {}; }
             if (method === 'control') { window.__controls.push(options); return {}; }
             if (method === 'minimize') { window.__minimized = true; return {}; }
             if (method === 'image') return { fileUri: '' };
@@ -118,6 +160,11 @@ async function ready() {
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('heading', { name: '外观主题' }).waitFor();
       assert.equal(await page.locator('.theme-choice').count(), 6);
+      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.8\.0/);
+      const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
+      assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
+      await creatorLink.click();
+      assert.equal(await page.evaluate(() => window.__creatorOpened), true, 'creator link must invoke native openCreatorProfile');
       await page.screenshot({ path: path.join(output, `mobile-settings-dark-${width}.png`) });
       for (const [name, id] of [['夜蓝', 'night-blue'], ['墨绿', 'ink-green'], ['亮粉', 'light-pink'], ['雾蓝', 'mist-blue'], ['米白', 'warm-cream'], ['暗粉', 'dark-pink']]) {
         await page.getByRole('button', { name: new RegExp(`主题：${name}$`) }).click();
@@ -140,7 +187,19 @@ async function ready() {
       assert.equal(await page.locator('html').getAttribute('data-theme'), 'light-pink', 'theme must survive restart');
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('button', { name: '暗色主题：暗粉' }).click();
+      await page.getByRole('group', { name: '音声库视图' }).getByRole('button', { name: '三栏', exact: true }).click();
       await page.getByRole('button', { name: '音声库', exact: true }).last().click();
+      assert.equal(await page.locator('.work-grid').getAttribute('data-columns'), '3', '3-column layout must apply');
+      assert(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, `3-column layout overflows at ${width}px`);
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('group', { name: '音声库视图' }).getByRole('button', { name: '单栏', exact: true }).click();
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
+      assert.equal(await page.locator('.work-grid').getAttribute('data-columns'), '1', '1-column layout must persist');
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('group', { name: '音声库视图' }).getByRole('button', { name: '双栏', exact: true }).click();
+      await page.getByRole('button', { name: '音声库', exact: true }).last().click();
+      assert.equal(await page.locator('.work-grid').getAttribute('data-columns'), '2', '2-column layout must restore');
       await page.locator('.work-card').first().click();
       await page.getByRole('button', { name: '#ASMR' }).click();
       assert.equal(await page.locator('.work-card').count(), 1, 'tag filter must keep only exact matches');
@@ -159,6 +218,24 @@ async function ready() {
         assert(box && box.width >= 48 && box.height >= 48, 'player control touch target is too small');
       }
       if (width === 320) { await page.locator('.player-controls').scrollIntoViewIfNeeded(); await page.screenshot({ path: path.join(output, 'mobile-player-320.png') }); }
+      const artBoxBefore = await page.locator('.player-art').boundingBox();
+      await page.getByRole('button', { name: '查看滚动字幕' }).click();
+      await page.locator('.subtitle-panel').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.player-art .art-seek').count(), 0, 'Plan A hides 15s seek buttons while subtitle panel is open');
+      const artBoxAfter = await page.locator('.player-art').boundingBox();
+      assert(artBoxBefore && artBoxAfter && Math.abs(artBoxAfter.height - artBoxBefore.height) <= 2, 'subtitle view must preserve player-art height');
+      await page.getByRole('button', { name: '第三句点击跳转台词' }).click();
+      assert(await page.evaluate(() => window.__controls.some(item => item.action === 'seek' && item.value === 25000)), 'clicking subtitle cue must seek audio');
+      await page.getByRole('combobox', { name: '切换字幕' }).selectOption(subJaId);
+      await page.getByRole('button', { name: '最初の日本語セリフ' }).waitFor({ state: 'visible' });
+      assert(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, `subtitle view overflows at ${width}px`);
+      if (width === 390) await page.screenshot({ path: path.join(output, 'mobile-player-subtitle-390.png') });
+      await page.getByRole('button', { name: '退出字幕' }).click();
+      await page.getByRole('button', { name: '查看滚动字幕' }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '查看滚动字幕' }).click();
+      await page.locator('.subtitle-panel').waitFor({ state: 'visible' });
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.getByRole('button', { name: '查看滚动字幕' }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: /播放模式：顺序播放/ }).click();
       assert(await page.evaluate(() => window.__controls.some(item => item.action === 'repeat' && item.value === 1)), 'repeat mode control missing');
       await page.getByRole('button', { name: '查看所属作品' }).click();

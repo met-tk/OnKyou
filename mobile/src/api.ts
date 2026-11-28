@@ -52,6 +52,35 @@ export interface QueueTrack {
   coverPath: string | null;
   path: string;
 }
+export interface SubtitleCue {
+  startMs: number;
+  endMs: number | null;
+  text: string;
+}
+export interface MobileSubtitleOption {
+  id: string;
+  path: string;
+  name: string;
+  parent: string;
+  extension: string;
+  format: string;
+  label: string;
+  matched: boolean;
+  score: number;
+  url: string;
+}
+export interface TrackSubtitlesResponse {
+  trackId: string;
+  subtitles: MobileSubtitleOption[];
+}
+export interface SubtitleContentResponse {
+  id: string;
+  path: string;
+  name: string;
+  format: string;
+  timed: boolean;
+  cues: SubtitleCue[];
+}
 
 interface NativeApi {
   setSystemBarBackground(options: { color: string }): Promise<void>;
@@ -63,6 +92,7 @@ interface NativeApi {
   image(options: { path: string; revision: string }): Promise<{ fileUri: string }>;
   play(options: { tracks: QueueTrack[]; index: number; revision: string; positionMs?: number }): Promise<void>;
   openVideo(options: { path: string; title: string }): Promise<void>;
+  openCreatorProfile(): Promise<void>;
   minimize(): Promise<void>;
   control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat'; value?: number }): Promise<void>;
   getPlayback(): Promise<PlaybackState>;
@@ -72,7 +102,7 @@ interface NativeApi {
 export const native = registerPlugin<NativeApi>('OtohaMobile');
 
 export function validApiPath(path: string): boolean {
-  return /^\/v1\/(?:library|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+))$/.test(path);
+  return /^\/v1\/(?:library|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
 }
 
 export async function getJson<T>(path: string): Promise<T> {

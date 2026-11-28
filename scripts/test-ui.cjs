@@ -73,6 +73,8 @@ async function noOverflow(selector = '.app') {
   await fs.mkdir(path.join(workDir, '无SE', 'MP3'), { recursive: true });
   const trackPaths = [path.join(workDir, '有SE', 'WAV', '01. 测试雨声.wav'), path.join(workDir, '有SE', 'WAV', '02. 测试夜风.wav'), path.join(workDir, '无SE', 'MP3', '03. 无SE测试.wav')];
   for (let i = 0; i < trackPaths.length; i++) await fs.writeFile(trackPaths[i], wav(180 + i * 60));
+  await fs.writeFile(path.join(workDir, '无SE', 'MP3', '03. 无SE测试.lrc'), '[00:01.00]第一句桌面字幕\n[00:05.00]第二句桌面字幕\n[00:10.00]第三句定点跳转字幕\n', 'utf8');
+  await fs.writeFile(path.join(workDir, '无SE', 'MP3', '03. 无SE测试.ja.lrc'), '[00:01.00]一枚目の日本語字幕\n', 'utf8');
   await fs.copyFile(path.join(root, 'public', 'icon.png'), path.join(workDir, 'cover.png'));
   await fs.writeFile(path.join(workDir, '作品说明.txt'), '音羽自动化测试\n保留原有目录：有SE / 无SE。\n这里只包含合成测试音频。', 'utf8');
   const originalHashes = await Promise.all(trackPaths.map(async file => hash(await fs.readFile(file))));
@@ -97,6 +99,29 @@ async function noOverflow(selector = '.app') {
     await search.fill('RJ123456'); assert.equal(await page.locator('.work-card').count(), 1);
     await search.fill('does-not-exist'); assert.equal(await page.locator('.work-card').count(), 0);
     await search.fill('');
+  });
+  await check('library ctrl+wheel zoom adapts layout and resets', async () => {
+    const grid = page.locator('.work-collection');
+    await grid.waitFor({ state: 'visible' });
+    const baseWidth = (await page.locator('.work-card').first().boundingBox()).width;
+    await page.evaluate(() => {
+      for (let i = 0; i < 4; i++) window.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, ctrlKey: true, cancelable: true, bubbles: true }));
+    });
+    await page.getByRole('button', { name: '重置布局缩放', exact: true }).waitFor();
+    assert.equal(await grid.evaluate(el => el.style.getPropertyValue('--library-zoom')), '1.4');
+    const zoomedInWidth = (await page.locator('.work-card').first().boundingBox()).width;
+    assert(zoomedInWidth > baseWidth, `zooming in must enlarge card width (${zoomedInWidth} vs ${baseWidth})`);
+    await noOverflow();
+    await page.evaluate(() => {
+      for (let i = 0; i < 7; i++) window.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, ctrlKey: true, cancelable: true, bubbles: true }));
+    });
+    assert.equal(await grid.evaluate(el => el.style.getPropertyValue('--library-zoom')), '0.7');
+    const zoomedOutWidth = (await page.locator('.work-card').first().boundingBox()).width;
+    assert(zoomedOutWidth < baseWidth, 'zooming out must allow narrower responsive cards');
+    await noOverflow();
+    await page.keyboard.press('Control+0');
+    await page.waitForFunction(() => document.querySelector('.work-collection')?.style.getPropertyValue('--library-zoom') === '1');
+    await noOverflow();
   });
   await check('keyboard and mouse-side navigation cross library and work pages', async () => {
     const detail = async () => {
@@ -208,7 +233,8 @@ async function noOverflow(selector = '.app') {
     await page.locator('.queue-track').filter({ hasText: '03. 无SE测试' }).click();
     await poll(() => page.locator('.now-text button').textContent(), text => /03/.test(text), 'queue selects track');
     await page.getByRole('button', { name: '关闭队列', exact: true }).click();
-    await page.getByRole('combobox', { name: '播放速度', exact: true }).selectOption('1.25');
+    await page.getByRole('button', { name: '播放速度', exact: true }).click();
+    await page.getByRole('menuitemradio', { name: '1.25×', exact: true }).click();
     await range(page.getByRole('slider', { name: '音量', exact: true }), .23);
     await poll(audioState, state => state?.rate === 1.25 && state.volume === .23, 'audio settings must take effect');
     await page.getByRole('button', { name: '循环模式：关闭', exact: true }).click();
@@ -217,9 +243,18 @@ async function noOverflow(selector = '.app') {
     await page.getByRole('button', { name: '15 分钟后暂停', exact: true }).click();
     await page.getByRole('button', { name: '睡眠定时：剩余 15 分钟', exact: true }).waitFor();
   });
-  await check('focus mode and minimum window without horizontal overflow', async () => {
+  await check('focus mode, scrolling subtitles and minimum window without horizontal overflow', async () => {
     await page.getByRole('button', { name: '专注播放', exact: true }).click();
     await page.locator('.focus-player').waitFor(); await noOverflow('.focus-player'); await snapshot('focus.png');
+    await page.getByRole('button', { name: '查看滚动字幕', exact: true }).click();
+    await page.locator('.focus-subtitle-panel').waitFor({ state: 'visible' });
+    await page.locator('.focus-subtitle-line').filter({ hasText: '第三句定点跳转字幕' }).click();
+    await poll(audioState, state => state && Math.abs(state.time - 10) < 1.2, 'clicking desktop subtitle line must seek');
+    await page.getByRole('combobox', { name: '切换字幕' }).selectOption('无SE/MP3/03. 无SE测试.ja.lrc');
+    await page.locator('.focus-subtitle-line').filter({ hasText: '一枚目の日本語字幕' }).waitFor({ state: 'visible' });
+    await page.keyboard.press('Escape');
+    await page.locator('.focus-subtitle-panel').waitFor({ state: 'hidden' });
+    await page.locator('.focus-player').waitFor({ state: 'visible' });
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 700));
     await page.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 720);
     report.minimumViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, scale: devicePixelRatio }));
@@ -229,6 +264,9 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
+    assert.match(await page.locator('.about-version-line').innerText(), /v0\.8\.0/);
+    const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
+    assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {
       await page.getByRole('button', { name: `${label}主题`, exact: true }).click();
       assert.equal(await page.locator('html').getAttribute('data-theme'), id);
@@ -272,7 +310,7 @@ async function noOverflow(selector = '.app') {
     assert.equal(await page.locator('.work-card').count(), 1);
   });
   await check('mobile access pairs by QR and stays in the tray after closing the window', async () => {
-    await page.locator('nav').getByRole('button', { name: '手机收听', exact: true }).click();
+    await page.locator('aside.sidebar').getByRole('button', { name: '手机收听', exact: true }).click();
     await page.getByRole('heading', { name: '手机收听', exact: true }).waitFor();
     const status = await page.evaluate(() => window.otoha.startLan('127.0.0.1'));
     assert.equal(status.active, true);

@@ -15,6 +15,29 @@ export interface Settings {
   volume: number; playbackRate: number; repeat: 'off' | 'all' | 'one'; shuffle: boolean;
   playback: { workId: string; trackPath: string; currentTime: number } | null;
   theme: 'dark-pink' | 'dark-blue' | 'dark-green' | 'light-pink' | 'light-blue' | 'light-ivory';
+  libraryZoom: number;
+}
+export interface SubtitleCue {
+  startMs: number;
+  endMs: number | null;
+  text: string;
+}
+export interface TrackSubtitleOption {
+  path: string;
+  name: string;
+  parent: string;
+  extension: string;
+  format: string;
+  label: string;
+  matched: boolean;
+  score: number;
+}
+export interface SubtitleContent {
+  path: string;
+  name: string;
+  format: string;
+  timed: boolean;
+  cues: SubtitleCue[];
 }
 export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; settings: Settings; warnings: string[] }
 export interface LanHost { name: string; address: string }
@@ -42,6 +65,8 @@ export interface LibraryAPI {
   removeWorkFromPlaylist(id: string, workId: string): Promise<Library>;
   getEntries(workId: string): Promise<FileEntry[]>;
   getText(workId: string, relativePath: string): Promise<string>;
+  getTrackSubtitles(workId: string, trackPath: string): Promise<TrackSubtitleOption[]>;
+  getSubtitle(workId: string, relativePath: string): Promise<SubtitleContent>;
   updateWork(id: string, patch: Partial<Pick<Work, 'favorite' | 'title' | 'rjId' | 'lastPlayedAt'>>): Promise<Work>;
   syncMetadata(id: string): Promise<Work>;
   batchSyncMetadata(): Promise<BatchSyncResult>;
@@ -51,6 +76,7 @@ export interface LibraryAPI {
   saveSettings(patch: Partial<Settings>): Promise<Settings>;
   showInFolder(workId: string, relativePath?: string): Promise<void>;
   openDLsite(rjId: string): Promise<void>;
+  openCreatorProfile(): Promise<void>;
   onNavigate(callback: (direction: 'back' | 'forward') => void): () => void;
   windowControl(action: 'minimize' | 'maximize' | 'close'): void;
 }

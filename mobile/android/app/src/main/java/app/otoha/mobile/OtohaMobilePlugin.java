@@ -50,6 +50,7 @@ import okhttp3.Response;
 @CapacitorPlugin(name = "OtohaMobile")
 @OptIn(markerClass = UnstableApi.class)
 public final class OtohaMobilePlugin extends Plugin {
+    private static final String CREATOR_URL = "https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0";
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ListenableFuture<MediaController> controllerFuture;
@@ -61,8 +62,9 @@ public final class OtohaMobilePlugin extends Plugin {
     };
     private final Runnable playbackTick = new Runnable() {
         @Override public void run() {
-            if (controller != null && controller.isPlaying()) emitPlayback();
-            handler.postDelayed(this, 1000);
+            boolean active = controller != null && controller.isPlaying();
+            if (active) emitPlayback();
+            handler.postDelayed(this, active ? 250 : 1000);
         }
     };
 
@@ -129,8 +131,7 @@ public final class OtohaMobilePlugin extends Plugin {
                 new PairingStore(getContext()).save(pairing);
                 handler.post(() -> {
                     releaseController();
-                    activeClient = null;
-                    activeClientKey = null;
+                    resetActiveClient();
                     getContext().stopService(new Intent(getContext(), PlaybackService.class));
                     call.resolve(publicPairing(pairing));
                 });
@@ -149,8 +150,7 @@ public final class OtohaMobilePlugin extends Plugin {
             releaseController();
             getContext().stopService(new Intent(getContext(), PlaybackService.class));
             new PairingStore(getContext()).clear();
-            activeClient = null;
-            activeClientKey = null;
+            resetActiveClient();
             call.resolve();
         });
     }
@@ -159,6 +159,19 @@ public final class OtohaMobilePlugin extends Plugin {
         handler.post(() -> {
             getActivity().moveTaskToBack(true);
             call.resolve();
+        });
+    }
+
+    @PluginMethod public void openCreatorProfile(PluginCall call) {
+        handler.post(() -> {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(CREATOR_URL));
+                intent.addCategory(Intent.CATEGORY_BROWSABLE);
+                getActivity().startActivity(intent);
+                call.resolve();
+            } catch (Exception failure) {
+                call.reject("无法打开外部浏览器：" + failure.getMessage());
+            }
         });
     }
 
@@ -285,6 +298,11 @@ public final class OtohaMobilePlugin extends Plugin {
     @PluginMethod public void getPlayback(PluginCall call) {
         if (new PairingStore(getContext()).load() == null) { call.resolve(emptyPlayback()); return; }
         withController(call, media -> call.resolve(playbackState(media)));
+    }
+
+    private synchronized void resetActiveClient() {
+        activeClient = null;
+        activeClientKey = null;
     }
 
     private synchronized LanClient pairedClient() throws Exception {

@@ -329,13 +329,28 @@ test('DLsite 接口回退、错误图片域名被拒绝、失败不会阻断本�
   assert.throws(() => trustedUrl('http://img.dlsite.jp/a.jpg'), /官方资料/);
 });
 
-test('文本大小和设置边界均校验', async t => {
-  const { root, write, store } = await fixture(t);
+test('文本大小、字幕读写、缩放与设置边界均校验', async t => {
+  const { root, write, store, directory } = await fixture(t);
   await write('RJ123456/01.mp3');
+  await write('RJ123456/01.lrc', '[00:01.00]第一句\n[00:03.50]第二句');
+  await write('RJ123456/readme.txt', '说明文本');
   await write('RJ123456/large.txt', Buffer.alloc(1024 * 1024 + 1));
   const work = (await store.addRoot(root)).works[0];
+  const matched = await store.getTrackSubtitles(work.id, '01.mp3');
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].path, '01.lrc');
+  assert.equal(matched[0].matched, true);
+  const subtitle = await store.getSubtitle(work.id, '01.lrc');
+  assert.equal(subtitle.timed, true);
+  assert.deepEqual(subtitle.cues, [{ startMs: 1000, endMs: null, text: '第一句' }, { startMs: 3500, endMs: null, text: '第二句' }]);
+  await assert.rejects(store.getSubtitle(work.id, 'readme.txt'), /受支持的字幕格式/);
   await assert.rejects(store.getText(work.id, 'large.txt'), /超过 1 MB/);
   await assert.rejects(store.saveSettings({ volume: 2 }), /超出范围/);
+  await assert.rejects(store.saveSettings({ libraryZoom: 0.4 }), /超出范围/);
+  await assert.rejects(store.saveSettings({ libraryZoom: 2.0 }), /超出范围/);
+  await store.saveSettings({ libraryZoom: 1.2 });
+  const reloaded = new LibraryStore(path.join(directory, 'data'));
+  assert.equal((await reloaded.init()).settings.libraryZoom, 1.2);
   await assert.rejects(store.saveSettings({ playback: { workId: work.id, trackPath: '../secret.mp3', currentTime: 10 } }), /文件夹以外/);
   await assert.rejects(store.updateWork(work.id, { rjId: 'bad' }), /有效作品编号/);
   await assert.rejects(store.updateWork(work.id, { favorite: true, rjId: 'bad' }), /有效作品编号/);

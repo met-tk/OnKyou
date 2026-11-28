@@ -9,6 +9,7 @@ const { prepareStorage } = require('./storage.cjs');
 const { LanServer } = require('./lan-server.cjs');
 
 const testMode = process.argv.includes('--test-mode') || process.env.OTOHA_TEST === '1';
+const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 const { dataDir } = prepareStorage({ packaged: app.isPackaged, executable: process.execPath, projectRoot: path.join(__dirname, '..'), localAppData: process.env.LOCALAPPDATA, testMode, override: process.env.OTOHA_DATA_DIR });
 // 所有应用数据集中存放，安装版卸载时可按归属标记完整清理。
 app.setPath('userData', path.join(dataDir, 'chromium'));
@@ -99,6 +100,8 @@ function registerIpc(initialized) {
   handle('removeWorkFromPlaylist', (id, workId) => library.removeWorkFromPlaylist(id, workId));
   handle('getEntries', id => library.getEntries(id));
   handle('getText', (id, relative) => library.getText(id, relative));
+  handle('getTrackSubtitles', (id, trackPath) => library.getTrackSubtitles(id, trackPath));
+  handle('getSubtitle', (id, relative) => library.getSubtitle(id, relative));
   handle('updateWork', (id, patch) => library.updateWork(id, patch));
   handle('syncMetadata', id => library.syncMetadata(id));
   handle('batchSyncMetadata', () => library.batchSyncMetadata(progress => {
@@ -135,6 +138,7 @@ function registerIpc(initialized) {
   handle('saveSettings', patch => library.saveSettings(patch));
   handle('showInFolder', async (id, relative) => { const target = await library.pathToShow(id, relative); shell.showItemInFolder(target); });
   handle('openDLsite', async id => { await shell.openExternal(dlsiteUrl(id)); });
+  handle('openCreatorProfile', async () => { await shell.openExternal(CREATOR_URL); });
   ipcMain.on('otoha:windowControl', (event, action) => {
     try { trustedSender(event); } catch { return; }
     if (action === 'minimize') mainWindow.minimize();
@@ -152,6 +156,7 @@ async function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true, spellcheck: false },
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.setVisualZoomLevelLimits(1, 1);
   mainWindow.webContents.on('will-navigate', (event, target) => {
     const allowed = developmentUrl ? new URL(target).origin === new URL(developmentUrl).origin : target.split('#')[0] === pageUrl;
     if (!allowed) event.preventDefault();

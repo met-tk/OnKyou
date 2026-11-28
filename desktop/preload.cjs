@@ -23,6 +23,8 @@ contextBridge.exposeInMainWorld('otoha', Object.freeze({
   removeWorkFromPlaylist: invoke('removeWorkFromPlaylist'),
   getEntries: invoke('getEntries'),
   getText: invoke('getText'),
+  getTrackSubtitles: invoke('getTrackSubtitles'),
+  getSubtitle: invoke('getSubtitle'),
   updateWork: invoke('updateWork'),
   syncMetadata: invoke('syncMetadata'),
   batchSyncMetadata: invoke('batchSyncMetadata'),
@@ -37,6 +39,7 @@ contextBridge.exposeInMainWorld('otoha', Object.freeze({
   saveSettings: invoke('saveSettings'),
   showInFolder: invoke('showInFolder'),
   openDLsite: invoke('openDLsite'),
+  openCreatorProfile: invoke('openCreatorProfile'),
   onNavigate: callback => {
     if (typeof callback !== 'function') throw new TypeError('导航回调无效。');
     const listener = (_event, direction) => { if (direction === 'back' || direction === 'forward') callback(direction); };

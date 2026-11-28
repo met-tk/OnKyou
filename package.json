@@ -1,6 +1,6 @@
 {
   "name": "otoha",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "private": true,
   "description": "音羽 · 本地音声收藏与播放器",
   "type": "module",

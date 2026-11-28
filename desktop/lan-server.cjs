@@ -9,6 +9,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const forge = require('node-forge');
 const { mediaUrl } = require('./library.cjs');
+const { isSubtitleExtension } = require('./subtitles.cjs');
 
 const WORK_ID = /^[0-9a-f]{24}$/;
 const DEVICE_LIMIT = 16;
@@ -274,9 +275,41 @@ class LanServer {
       catch { json(res, 404, { error: '作品目录不可用。' }); return; }
       json(res, 200, { entries: entries.map(entry => {
         const id = entryId(workId, entry.path);
-        const url = entry.type === 'audio' ? `/v1/works/${workId}/tracks/${id}` : entry.type === 'video' ? `/v1/works/${workId}/videos/${id}` : entry.type === 'image' ? `/v1/works/${workId}/images/${id}` : null;
+        const url = entry.type === 'audio' ? `/v1/works/${workId}/tracks/${id}` : entry.type === 'video' ? `/v1/works/${workId}/videos/${id}` : entry.type === 'image' ? `/v1/works/${workId}/images/${id}` : entry.type === 'text' && isSubtitleExtension(entry.extension) ? `/v1/works/${workId}/subtitles/${id}` : null;
         return { id, path: entry.path, name: entry.name, parent: entry.parent, type: entry.type, size: entry.size, extension: entry.extension, url };
       }) });
+      return;
+    }
+    if (parts.length === 6 && parts[3] === 'tracks' && WORK_ID.test(parts[4]) && parts[5] === 'subtitles') {
+      if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+      try {
+        const entries = await this.library.getEntries(workId);
+        const track = entries.find(item => item.type === 'audio' && entryId(workId, item.path) === parts[4]);
+        if (!track) { json(res, 404, { error: '音轨不存在。' }); return; }
+        const matched = await this.library.getTrackSubtitles(workId, track.path);
+        const subtitles = matched.map(item => {
+          const id = entryId(workId, item.path);
+          return { ...item, id, url: `/v1/works/${workId}/subtitles/${id}` };
+        });
+        json(res, 200, { trackId: parts[4], subtitles });
+      } catch { json(res, 404, { error: '字幕列表不可用。' }); }
+      return;
+    }
+    if (parts.length === 5 && parts[3] === 'subtitles' && WORK_ID.test(parts[4])) {
+      if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+      let entry;
+      try {
+        const entries = await this.library.getEntries(workId);
+        entry = entries.find(item => item.type === 'text' && isSubtitleExtension(item.extension) && entryId(workId, item.path) === parts[4]);
+      } catch { json(res, 404, { error: '作品目录不可用。' }); return; }
+      if (!entry) { json(res, 404, { error: '字幕不存在。' }); return; }
+      try {
+        const parsed = await this.library.getSubtitle(workId, entry.path);
+        json(res, 200, { id: parts[4], ...parsed });
+      } catch (error) {
+        if (error && typeof error.message === 'string' && error.message.includes('超过 1 MB')) json(res, 413, { error: error.message });
+        else json(res, 404, { error: '字幕暂时无法读取。' });
+      }
       return;
     }
     let media;

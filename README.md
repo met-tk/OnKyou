@@ -4,21 +4,21 @@
 
 ## 下载
 
-[v0.7.2 Release](https://github.com/met-tk/Otoha/releases/tag/v0.7.2) 提供三个安装文件：
+[v0.8.0 Release](https://github.com/met-tk/Otoha/releases/tag/v0.8.0) 提供三个安装文件：
 
-- [Windows 安装程序](https://github.com/met-tk/Otoha/releases/download/v0.7.2/Otoha-0.7.2-setup-win-x64.exe)
-- [Windows 便携版 ZIP](https://github.com/met-tk/Otoha/releases/download/v0.7.2/Otoha-0.7.2-portable-win-x64.zip)
-- [Android APK](https://github.com/met-tk/Otoha/releases/download/v0.7.2/Otoha-0.7.2-android-debug.apk)
+- [Windows 安装程序](https://github.com/met-tk/Otoha/releases/download/v0.8.0/Otoha-0.8.0-setup-win-x64.exe)
+- [Windows 便携版 ZIP](https://github.com/met-tk/Otoha/releases/download/v0.8.0/Otoha-0.8.0-portable-win-x64.zip)
+- [Android APK](https://github.com/met-tk/Otoha/releases/download/v0.8.0/Otoha-0.8.0-android-debug.apk)
 
 仓库是私有的，请使用有访问权限的 GitHub 账号登录后下载。源码仓库不收录构建产物；本地 `release/` 目录是打包输出。
 
 ## 使用便携版
 
-将 `release/Otoha-0.7.2-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `Otoha.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
+将 `release/Otoha-0.8.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `Otoha.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
 
 ## 安装版、升级与卸载
 
-运行 `release/Otoha-0.7.2-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
+运行 `release/Otoha-0.8.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
 
 - 程序目录固定为 `%LOCALAPPDATA%\Programs\Otoha`；应用数据固定为 `%LOCALAPPDATA%\Otoha`。
 - 升级时先退出音羽，直接运行新版安装程序；收藏、进度、封面和设置保留。同版本可修复，旧版不能覆盖新版。当前没有联网自动更新。
@@ -27,20 +27,20 @@
 - 检测到程序占用、目录联接或数据归属异常时会明确阻止操作，避免误删；正常卸载不主动保留应用配置。Windows 自身维护的执行历史、图标缓存等系统记录不在清理范围内。
 - 从便携版迁移：退出两个版本，将便携 `data` 文件夹内的内容复制到 `%LOCALAPPDATA%\Otoha`。0.1.0 的数据没有 `.otoha-owned` 标记时，先启动安装版一次并退出，再合并旧数据，保留安装版生成的归属标记。不同版本的便携目录保持独立。
 
-两个发行文件尚未数字签名；SHA-256 校验值见 `release/Otoha-0.7.2-SHA256SUMS.txt`。
+两个发行文件尚未数字签名；SHA-256 校验值见 `release/Otoha-0.8.0-SHA256SUMS.txt`。
 
 ## 开始收听
 
 1. 点击「添加文件夹」，选择音声总目录或单部作品目录。
 2. 在封面墙中点击作品，查看音轨、MP4 视频、原始文件目录、图片和文本。点击视频可在独立窗口播放。
-3. 使用底部播放器控制播放、进度、音量、速度、循环与随机；还可以打开专注播放、播放队列和睡眠定时。
+3. 使用底部播放器控制播放、进度、音量、速度、循环与随机；还可以打开专注播放、播放队列和睡眠定时。在专注播放界面点击封面可原地切换 `.lrc`、`.vtt`、`.srt`、`.ass`、`.ssa` 滚动字幕，点击台词即可定点跳转。
 4. 通过爱心收藏作品，或新建播放列表来整理作品。在「最近收听」中继续上次的内容。
 
 播放列表只保存作品索引；新建、重命名、删除列表或将作品加入、移出列表，均不会移动或删除原始文件。可把作品卡片拖入左侧播放列表，或在音声库与播放列表中多选作品进行批量整理。作品详情中的目录树会显示文件夹层级，可展开和折叠。作品卡片可显示已匹配的声优，点击详情中的ジャンル标签可筛选同标签作品。
 
 在「偏好设置」可选暗粉、夜蓝、墨绿、亮粉、雾蓝和米白六种柔和主题；暗粉为新安装的默认主题。独立视频窗口会跟随桌面主题。Windows 与 Android 程序图标均使用同一枚耳机与声波图案。
 
-快捷键：`Space` 播放或暂停，`Ctrl K` 搜索，`Esc` 退出专注模式；`Alt + ← / →` 或鼠标侧键后退、前进可切换浏览历史。
+快捷键：`Space` 播放或暂停，`Ctrl K` 搜索，`Ctrl + 滚轮` 缩放音声库布局，`Ctrl 0` 重置缩放，`Esc` 退出字幕或专注模式；`Alt + ← / →` 或鼠标侧键后退、前进可切换浏览历史。
 
 推荐每部作品保留一个独立文件夹，例如：
 
@@ -67,7 +67,7 @@
 
 开启服务后，关闭主窗口会缩到系统托盘继续播放。托盘菜单提供「打开音羽」「停止手机访问」「退出音羽」。停止服务会立即断开当前音频连接；电脑休眠、断网或退出音羽也会中断手机播放。已配对设备可在电脑的「手机收听」页撤销。服务仅监听所选内网地址，使用 HTTPS 和设备专属令牌；不会自动设置路由器端口转发或全局防火墙规则。
 
-Android 开发预览包见 `release/Otoha-0.7.2-android-debug.apk`，校验值见同目录的 `Otoha-0.7.2-android-debug-SHA256.txt`。手机端可浏览视频并在独立播放器界面播放；展开音频播放页后可跳转到所属作品并定位当前音轨，并可切换顺序播放、单曲循环和列表循环。音声库顶部的固定搜索栏可随时搜索，右侧按钮打开播放列表抽屉；底部「设置」可查看连接状态并选择六种主题。扫码组件内置于应用，不依赖 Google Play 服务。它使用开发签名，后续正式签名版无法直接覆盖升级；正式发布前还需在真实 Android 设备上完成局域网、扫码与后台播放验收。构建说明见 `mobile/README.md`。
+Android 开发预览包见 `release/Otoha-0.8.0-android-debug.apk`，校验值见同目录的 `Otoha-0.8.0-android-debug-SHA256.txt`。手机端可浏览视频并在独立播放器界面播放；展开音频播放页后点击封面可原地切换滚动字幕并点击台词定点跳转，也可跳转到所属作品定位当前音轨，或切换顺序播放、单曲循环和列表循环。音声库顶部的固定搜索栏可随时搜索，右侧按钮打开播放列表抽屉；底部「设置」可查看连接状态、选择六种主题并切换单栏、双栏或三栏音声库视图。扫码组件内置于应用，不依赖 Google Play 服务。它使用开发签名，后续正式签名版无法直接覆盖升级；正式发布前还需在真实 Android 设备上完成局域网、扫码与后台播放验收。构建说明见 `mobile/README.md`。
 
 ## DLsite 资料与离线使用
 

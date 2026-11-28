@@ -5,16 +5,18 @@ const fsp = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
+const { SUBTITLE, isSubtitleExtension, decodeTextBuffer, parseSubtitle, matchSubtitles } = require('./subtitles.cjs');
 
 const AUDIO = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma']);
 const VIDEO = new Set(['.mp4']);
 const IMAGE = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif']);
-const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md']);
+const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.ass', '.ssa']);
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
 const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink' };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1 };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
+const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
 const MAX_PLAYLISTS = 200;
 const MAX_PLAYLIST_WORKS = 5000;
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
@@ -152,7 +154,7 @@ class LibraryStore {
     try {
       const saved = JSON.parse(await fsp.readFile(this.stateFile, 'utf8'));
       if (!Array.isArray(saved.roots) || !Array.isArray(saved.works)) throw new Error('invalid data');
-      this.state = { ...this.state, ...saved, playlists: savedPlaylists(saved.playlists), settings: { ...DEFAULT_SETTINGS, ...saved.settings, theme: savedTheme(saved.settings?.theme) }, warnings: [] };
+      this.state = { ...this.state, ...saved, playlists: savedPlaylists(saved.playlists), settings: { ...DEFAULT_SETTINGS, ...saved.settings, theme: savedTheme(saved.settings?.theme), libraryZoom: savedZoom(saved.settings?.libraryZoom) }, warnings: [] };
     } catch (error) {
       if (error.code !== 'ENOENT') {
         const backup = `${this.stateFile}.damaged-${Date.now()}.json`;
@@ -357,8 +359,21 @@ class LibraryStore {
     if (stat.size > 1024 * 1024) throw new Error('文本超过 1 MB，请在文件夹中使用其他程序打开。');
     const buffer = await fsp.readFile(file);
     if (buffer.length > 1024 * 1024) throw new Error('文本超过 1 MB。');
-    try { return new TextDecoder('utf-8', { fatal: true }).decode(buffer); }
-    catch { return new TextDecoder('shift_jis').decode(buffer); }
+    return decodeTextBuffer(buffer);
+  }
+
+  async getTrackSubtitles(id, trackPath) {
+    await this.registeredPath(id, trackPath, ['audio']);
+    const entries = await this.getEntries(id);
+    return matchSubtitles(entries, trackPath);
+  }
+
+  async getSubtitle(id, relative) {
+    await this.registeredPath(id, relative, ['text']);
+    const extension = path.extname(relative).toLowerCase();
+    if (!isSubtitleExtension(extension)) throw new Error('该文件不是受支持的字幕格式。');
+    const text = await this.getText(id, relative);
+    return { path: relative, name: path.basename(relative), ...parseSubtitle(text, extension) };
   }
 
   async updateWork(id, patch) {
@@ -388,6 +403,10 @@ class LibraryStore {
     if ('repeat' in patch) { if (!['off', 'all', 'one'].includes(patch.repeat)) throw new Error('循环模式无效。'); updated.repeat = patch.repeat; }
     if ('shuffle' in patch) { if (typeof patch.shuffle !== 'boolean') throw new Error('随机播放参数无效。'); updated.shuffle = patch.shuffle; }
     if ('theme' in patch) { if (!THEMES.has(patch.theme)) throw new Error('主题无效。'); updated.theme = patch.theme; }
+    if ('libraryZoom' in patch) {
+      if (!Number.isFinite(patch.libraryZoom) || patch.libraryZoom < 0.6 || patch.libraryZoom > 1.6) throw new Error('缩放比例超出范围。');
+      updated.libraryZoom = Math.round(patch.libraryZoom * 100) / 100;
+    }
     if ('playback' in patch) {
       const item = patch.playback;
       if (item === null) updated.playback = null;
@@ -679,4 +698,4 @@ function imageExtension(bytes) {
   return null;
 }
 
-module.exports = { LibraryStore, AUDIO, VIDEO, IMAGE, TEXT, DEFAULT_SETTINGS, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName };
+module.exports = { LibraryStore, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName };

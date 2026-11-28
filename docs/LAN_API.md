@@ -33,6 +33,8 @@ Content-Type: application/json
 | `GET` 或 `HEAD /v1/works/:workId/tracks/:entryId` | 音轨原文件，支持单段 `Range`、`206`、`416`。 |
 | `GET` 或 `HEAD /v1/works/:workId/videos/:entryId` | 已索引的 MP4 视频原文件，支持单段 `Range`、`206`、`416`。 |
 | `GET` 或 `HEAD /v1/works/:workId/images/:entryId` | 已索引的作品图片。 |
+| `GET /v1/works/:workId/tracks/:entryId/subtitles` | 当前音轨匹配及作品内可用的字幕列表（`matched`、`score`、`label`、`url` 等）。 |
+| `GET /v1/works/:workId/subtitles/:entryId` | 已索引的字幕文件解析内容（`{id, path, name, format, timed, cues}`，限制 1 MB 以内）。 |
 
 `works` 的每项仅包含 `id`、`title`、`rjId`、`circle`、`cvs`、`tags`、`description`、`coverUrl`、`audioCount`、`videoCount`、`formats`、`addedAt`、`modifiedAt`、`favorite`、可选的 `lastPlayedAt` 与 `metadataStatus`。`coverUrl` 为站内相对 URL 或 `null`。`playlists` 的每项包含 `id`、`name`、`workIds`、`createdAt`、`updatedAt`。
 
