@@ -12,6 +12,16 @@
 
 仓库是私有的，请使用有访问权限的 GitHub 账号登录后下载。源码仓库不收录构建产物；本地 `release/` 目录是打包输出。
 
+## 界面预览
+
+以下界面截图均基于虚构示例数据演示，不包含真实本地音声文件信息。
+
+| 音声库主界面 | 作品详情与目录树 |
+| :---: | :---: |
+| ![音声库主界面](docs/screenshots/desktop-library.png) | ![作品详情与目录树](docs/screenshots/desktop-detail.png) |
+| **专注聆听与滚动字幕** | **六套主题与偏好设置** |
+| ![专注聆听与滚动字幕](docs/screenshots/desktop-focus-subtitle.png) | ![六套主题与偏好设置](docs/screenshots/desktop-settings.png) |
+
 ## 使用便携版
 
 将 `release/Otoha-0.8.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `Otoha.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
@@ -68,6 +78,10 @@
 开启服务后，关闭主窗口会缩到系统托盘继续播放。托盘菜单提供「打开音羽」「停止手机访问」「退出音羽」。停止服务会立即断开当前音频连接；电脑休眠、断网或退出音羽也会中断手机播放。已配对设备可在电脑的「手机收听」页撤销。服务仅监听所选内网地址，使用 HTTPS 和设备专属令牌；不会自动设置路由器端口转发或全局防火墙规则。
 
 Android 开发预览包见 `release/Otoha-0.8.0-android-debug.apk`，校验值见同目录的 `Otoha-0.8.0-android-debug-SHA256.txt`。手机端可浏览视频并在独立播放器界面播放；展开音频播放页后点击封面可原地切换滚动字幕并点击台词定点跳转，也可跳转到所属作品定位当前音轨，或切换顺序播放、单曲循环和列表循环。音声库顶部的固定搜索栏可随时搜索，右侧按钮打开播放列表抽屉；底部「设置」可查看连接状态、选择六种主题并切换单栏、双栏或三栏音声库视图。扫码组件内置于应用，不依赖 Google Play 服务。它使用开发签名，后续正式签名版无法直接覆盖升级；正式发布前还需在真实 Android 设备上完成局域网、扫码与后台播放验收。构建说明见 `mobile/README.md`。
+
+| 音声库 | 正在播放（封面） | 正在播放（滚动字幕） | 主题与视图设置 |
+| :---: | :---: | :---: | :---: |
+| ![手机端音声库](docs/screenshots/mobile-library.png) | ![手机端正在播放封面](docs/screenshots/mobile-player.png) | ![手机端滚动字幕](docs/screenshots/mobile-player-subtitle.png) | ![手机端设置](docs/screenshots/mobile-settings.png) |
 
 ## DLsite 资料与离线使用
 
