@@ -1,0 +1,158 @@
+.detail-page .file-browser {
+  grid-template-columns: 224px minmax(0, 1fr);
+  gap: 20px;
+}
+
+.file-browser .folder-tree {
+  align-self: start;
+  max-height: 560px;
+  overflow: auto;
+  padding: 0 14px 8px 0;
+  scrollbar-width: thin;
+}
+
+.folder-tree .folder-tree-label {
+  margin: 8px 8px 11px;
+  color: var(--secondary);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.folder-tree .folder-tree-root,
+.folder-tree .folder-tree-folder {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 6px;
+  text-align: left;
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.folder-tree .folder-tree-root {
+  padding: 7px 9px;
+  margin-bottom: 10px;
+}
+
+.folder-tree .folder-tree-root span,
+.folder-tree .folder-tree-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-tree .folder-tree-root small,
+.folder-tree .folder-tree-folder small {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.folder-tree .folder-tree-root.selected,
+.folder-tree .folder-tree-row.selected {
+  background: var(--selected);
+}
+
+.folder-tree .folder-tree-root.selected,
+.folder-tree .folder-tree-row.selected .folder-tree-folder,
+.folder-tree .folder-tree-row.selected .folder-tree-toggle {
+  color: var(--accent);
+}
+
+.folder-tree .folder-tree-row.ancestor .folder-tree-folder {
+  color: var(--text);
+}
+
+.folder-tree .folder-tree-root:hover,
+.folder-tree .folder-tree-row:hover {
+  background: var(--hover);
+}
+
+.folder-tree .folder-tree-level {
+  list-style: none;
+  margin: 0 0 0 13px;
+  padding: 0 0 0 10px;
+  border-left: 1px solid var(--scroll);
+}
+
+.folder-tree .folder-tree-level-root {
+  margin-left: 12px;
+}
+
+.folder-tree .folder-tree-branch {
+  position: relative;
+  padding: 2px 0;
+  min-width: 0;
+}
+
+.folder-tree .folder-tree-branch::before {
+  content: '';
+  position: absolute;
+  left: -11px;
+  top: 20px;
+  width: 10px;
+  height: 1px;
+  background: var(--scroll);
+}
+
+.folder-tree .folder-tree-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  border-radius: 6px;
+}
+
+.folder-tree .folder-tree-toggle,
+.folder-tree .folder-tree-toggle-spacer {
+  flex: 0 0 20px;
+  width: 20px;
+  min-height: 32px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  margin: 0;
+  color: var(--muted);
+}
+
+.folder-tree .folder-tree-toggle:hover {
+  color: var(--accent);
+}
+
+.folder-tree .folder-tree-toggle svg {
+  transition: transform .17s ease-out;
+}
+
+.folder-tree .folder-tree-toggle svg.open {
+  transform: rotate(90deg);
+}
+
+.folder-tree .folder-tree-folder {
+  flex: 1;
+  padding: 7px 7px 7px 0;
+}
+
+.folder-tree .folder-tree-folder svg,
+.folder-tree .folder-tree-root svg {
+  color: var(--muted);
+}
+
+.folder-tree .folder-tree-row.selected .folder-tree-folder svg,
+.folder-tree .folder-tree-root.selected svg {
+  color: var(--accent);
+}
+
+@media (max-width: 1150px) {
+  .detail-page .file-browser { grid-template-columns: 198px minmax(0, 1fr); gap: 14px; }
+  .file-browser .folder-tree { padding-right: 8px; }
+}
+
+@media (max-width: 900px) {
+  .detail-page .file-browser { grid-template-columns: 170px minmax(0, 1fr); gap: 10px; }
+}

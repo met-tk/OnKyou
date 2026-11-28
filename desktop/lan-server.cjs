@@ -1,0 +1,310 @@
+'use strict';
+
+const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const https = require('node:https');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const forge = require('node-forge');
+const { mediaUrl } = require('./library.cjs');
+
+const WORK_ID = /^[0-9a-f]{24}$/;
+const DEVICE_LIMIT = 16;
+const PAIR_LIFETIME_MS = 5 * 60 * 1000;
+const DEFAULT_PORT = 38271;
+const PUBLIC_WORK_FIELDS = ['id', 'title', 'rjId', 'circle', 'cvs', 'tags', 'description', 'audioCount', 'videoCount', 'formats', 'addedAt', 'modifiedAt', 'favorite', 'lastPlayedAt', 'metadataStatus'];
+
+function privateIPv4(host) {
+  if (net.isIP(host) !== 4) return false;
+  const [a, b] = host.split('.').map(Number);
+  return a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168;
+}
+
+function getHosts() {
+  const virtual = name => /vpn|tun|tap|wintun|wireguard|tailscale|zodaccess|hyper-v|virtual|vmware|vbox|docker/i.test(name);
+  const priority = item => (virtual(item.name) ? 10 : 0) + (item.address.startsWith('192.168.') ? 0 : item.address.startsWith('10.') ? 1 : 2);
+  return Object.entries(os.networkInterfaces()).flatMap(([name, addresses]) => (addresses || []).filter(item => item.family === 'IPv4' && !item.internal && privateIPv4(item.address)).map(item => ({ name, address: item.address }))).sort((a, b) => priority(a) - priority(b) || a.address.localeCompare(b.address));
+}
+
+function entryId(workId, relative) {
+  return crypto.createHash('sha256').update(`${workId}\0${relative}`).digest('hex').slice(0, 24);
+}
+
+function certificate(host) {
+  const keys = forge.pki.rsa.generateKeyPair({ bits: 2048, e: 0x10001 });
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = keys.publicKey;
+  cert.serialNumber = crypto.randomBytes(16).toString('hex');
+  cert.validity.notBefore = new Date(Date.now() - 60_000);
+  cert.validity.notAfter = new Date(Date.now() + 3 * 365 * 24 * 60 * 60 * 1000);
+  cert.setSubject([{ name: 'commonName', value: 'Otoha LAN' }]);
+  cert.setIssuer(cert.subject.attributes);
+  cert.setExtensions([
+    { name: 'basicConstraints', cA: false },
+    { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
+    { name: 'extKeyUsage', serverAuth: true },
+    { name: 'subjectAltName', altNames: [{ type: 7, ip: host }] },
+  ]);
+  cert.sign(keys.privateKey, forge.md.sha256.create());
+  return { host, key: forge.pki.privateKeyToPem(keys.privateKey), cert: forge.pki.certificateToPem(cert) };
+}
+
+async function writeJson(file, value) {
+  const temporary = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
+    await fs.rename(temporary, file);
+  } finally { await fs.rm(temporary, { force: true }).catch(() => {}); }
+}
+
+async function readJson(file) {
+  try { return JSON.parse(await fs.readFile(file, 'utf8')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+
+function json(res, status, value, extra = {}) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body), 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', ...extra });
+  res.end(body);
+}
+
+async function bodyJson(req) {
+  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw new Error('请求内容必须是 JSON。');
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 4096) throw new Error('请求内容过大。');
+    chunks.push(chunk);
+  }
+  const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('请求内容无效。');
+  return value;
+}
+
+class LanServer {
+  constructor(library, dataDir) {
+    if (!library || !dataDir) throw new Error('局域网服务缺少音声库或数据目录。');
+    this.library = library;
+    this.directory = path.join(dataDir, 'lan');
+    this.server = null;
+    this.host = null;
+    this.port = null;
+    this.fingerprint = null;
+    this.devices = [];
+    this.pairing = null;
+    this.pairAttempts = new Map();
+    this.writeQueue = Promise.resolve();
+    this.starting = null;
+    this.sockets = new Set();
+  }
+
+  getHosts() { return getHosts(); }
+  getStatus() { return { active: Boolean(this.server?.listening), host: this.host, port: this.port, fingerprint: this.fingerprint, deviceCount: this.devices.length }; }
+  listDevices() { return this.devices.map(({ id, name, pairedAt }) => ({ id, name, pairedAt })); }
+
+  start(options = {}) {
+    if (this.starting) return this.starting;
+    const job = this._start(options);
+    this.starting = job;
+    job.finally(() => { if (this.starting === job) this.starting = null; }).catch(() => {});
+    return job;
+  }
+
+  async _start({ host, port = DEFAULT_PORT } = {}) {
+    if (this.server?.listening) return this.getStatus();
+    if (host !== '127.0.0.1' && !getHosts().some(item => item.address === host)) throw new Error('请选择当前电脑的内网 IPv4 地址。');
+    if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('端口无效。');
+    await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const identityFile = path.join(this.directory, 'identity.json');
+    const deviceFile = path.join(this.directory, 'devices.json');
+    let identity = await readJson(identityFile);
+    let replaced = false;
+    try {
+      if (!identity || identity.host !== host || new crypto.X509Certificate(identity.cert).checkIP(host) !== host || new Date(new crypto.X509Certificate(identity.cert).validTo).getTime() < Date.now() + 24 * 60 * 60 * 1000) replaced = true;
+    } catch { replaced = true; }
+    if (replaced) {
+      identity = certificate(host);
+      await writeJson(identityFile, identity);
+      await writeJson(deviceFile, []);
+    }
+    const saved = replaced ? [] : await readJson(deviceFile);
+    if (saved !== null && !Array.isArray(saved)) throw new Error('配对设备记录已损坏。');
+    this.devices = (saved || []).filter(item => item && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.pairedAt === 'string' && /^[0-9a-f]{64}$/.test(item.tokenHash)).slice(0, DEVICE_LIMIT);
+    const server = https.createServer({ key: identity.key, cert: identity.cert, maxHeaderSize: 8192 }, (req, res) => { this.handle(req, res).catch(() => { if (!res.headersSent) json(res, 500, { error: '服务暂时不可用。' }); else res.destroy(); }); });
+    server.headersTimeout = 10_000;
+    server.requestTimeout = 30_000;
+    server.keepAliveTimeout = 5_000;
+    server.maxConnections = 32;
+    server.on('connection', socket => {
+      this.sockets.add(socket);
+      socket.once('close', () => this.sockets.delete(socket));
+      if (!this.server) socket.destroy();
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(port, host, () => { server.off('error', reject); resolve(); });
+      });
+    } catch (error) { server.close(); throw error; }
+    this.server = server;
+    this.host = host;
+    this.port = server.address().port;
+    this.fingerprint = new crypto.X509Certificate(identity.cert).fingerprint256.replaceAll(':', '').toLowerCase();
+    this.pairing = null;
+    return this.getStatus();
+  }
+
+  async stop() {
+    if (this.starting) await this.starting.catch(() => {});
+    const server = this.server;
+    if (!server) return;
+    this.server = null;
+    this.pairing = null;
+    this.host = null;
+    this.port = null;
+    this.fingerprint = null;
+    await new Promise(resolve => {
+      server.close(resolve);
+      for (const socket of this.sockets) socket.destroy();
+    });
+    await this.writeQueue.catch(() => {});
+  }
+
+  createPairing() {
+    if (!this.server?.listening) throw new Error('请先开启手机访问。');
+    if (this.devices.length >= DEVICE_LIMIT) throw new Error('已达到配对设备上限，请先撤销旧设备。');
+    const code = crypto.randomInt(0, 100_000_000).toString().padStart(8, '0');
+    const expiresAt = new Date(Date.now() + PAIR_LIFETIME_MS).toISOString();
+    this.pairing = { code, expiresAt: Date.parse(expiresAt) };
+    const url = `otoha://pair?host=${encodeURIComponent(this.host)}&port=${this.port}&fingerprint=${this.fingerprint}&code=${code}`;
+    return { url, code, expiresAt };
+  }
+
+  async revokeDevice(id) {
+    await this.mutateDevices(devices => {
+      const next = devices.filter(item => item.id !== id);
+      if (next.length === devices.length) throw new Error('配对设备不存在。');
+      return next;
+    });
+    return this.listDevices();
+  }
+
+  mutateDevices(change) {
+    const job = this.writeQueue.catch(() => {}).then(async () => {
+      const next = change(this.devices.map(item => ({ ...item })));
+      await writeJson(path.join(this.directory, 'devices.json'), next);
+      this.devices = next;
+    });
+    this.writeQueue = job;
+    return job;
+  }
+
+  authenticated(req) {
+    const match = /^Bearer ([A-Za-z0-9_-]{40,100})$/.exec(req.headers.authorization || '');
+    if (!match) return false;
+    const hash = crypto.createHash('sha256').update(match[1]).digest();
+    return this.devices.some(item => crypto.timingSafeEqual(hash, Buffer.from(item.tokenHash, 'hex')));
+  }
+
+  pairAllowed(address) {
+    const now = Date.now();
+    const attempt = this.pairAttempts.get(address);
+    if (!attempt || attempt.until < now) { this.pairAttempts.set(address, { count: 1, until: now + 60_000 }); return true; }
+    attempt.count += 1;
+    return attempt.count <= 5;
+  }
+
+  async handle(req, res) {
+    if (req.headers.host !== `${this.host}:${this.port}` || req.headers.origin) { json(res, 421, { error: '请求来源无效。' }); return; }
+    let url;
+    try { url = new URL(req.url, `https://${this.host}:${this.port}`); }
+    catch { json(res, 400, { error: '地址无效。' }); return; }
+    const pathname = url.pathname;
+    if (pathname === '/v1/pair') {
+      if (req.method !== 'POST') { json(res, 405, { error: '请求方法无效。' }); return; }
+      if (!this.pairAllowed(req.socket.remoteAddress || 'unknown')) { json(res, 429, { error: '配对尝试过于频繁。' }); return; }
+      if (this.devices.length >= DEVICE_LIMIT) { json(res, 403, { error: '已达到配对设备上限。' }); return; }
+      let body;
+      try { body = await bodyJson(req); } catch { json(res, 400, { error: '配对请求无效。' }); return; }
+      const code = typeof body.code === 'string' ? body.code : '';
+      const name = typeof body.deviceName === 'string' ? body.deviceName.trim() : '';
+      if (!this.pairing || Date.now() > this.pairing.expiresAt || !/^\d{8}$/.test(code) || !crypto.timingSafeEqual(Buffer.from(code), Buffer.from(this.pairing.code)) || !name || name.length > 80 || /[\x00-\x1f\x7f-\x9f]/.test(name)) {
+        json(res, 403, { error: '配对码无效或已过期。' }); return;
+      }
+      this.pairing = null;
+      const token = crypto.randomBytes(32).toString('base64url');
+      const deviceId = crypto.randomUUID();
+      const device = { id: deviceId, name, pairedAt: new Date().toISOString(), tokenHash: crypto.createHash('sha256').update(token).digest('hex') };
+      try { await this.mutateDevices(devices => {
+        if (devices.length >= DEVICE_LIMIT) throw new Error('已达到配对设备上限。');
+        return [...devices, device];
+      }); }
+      catch { json(res, 500, { error: '配对信息无法保存。' }); return; }
+      json(res, 200, { deviceId, token });
+      return;
+    }
+    if (!this.authenticated(req)) { json(res, 401, { error: '设备未配对或授权已撤销。' }); return; }
+    if (!['GET', 'HEAD'].includes(req.method)) { json(res, 405, { error: '首版仅支持浏览和收听。' }); return; }
+    if (pathname === '/v1/library') {
+      if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+      const state = this.library.getLibrary();
+      const works = state.works.map(work => ({ ...Object.fromEntries(PUBLIC_WORK_FIELDS.filter(key => key in work).map(key => [key, work[key]])), coverUrl: work.coverUrl ? `/v1/works/${work.id}/cover` : null }));
+      const playlists = state.playlists.map(({ id, name, workIds, createdAt, updatedAt }) => ({ id, name, workIds, createdAt, updatedAt }));
+      const revisionHash = crypto.createHash('sha256').update(JSON.stringify({ works, playlists }));
+      for (const [id, entries] of this.library.entries) {
+        revisionHash.update(id);
+        for (const entry of entries) revisionHash.update(`${entry.path}\0${entry.type}\0${entry.size}\n`);
+      }
+      const revision = revisionHash.digest('hex').slice(0, 24);
+      const etag = `"${revision}"`;
+      if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, no-cache' }); res.end(); return; }
+      json(res, 200, { revision, works, playlists }, { ETag: etag, 'Cache-Control': 'private, no-cache' });
+      return;
+    }
+    const parts = pathname.split('/').filter(Boolean);
+    if (parts.length < 4 || parts[0] !== 'v1' || parts[1] !== 'works' || !WORK_ID.test(parts[2])) { json(res, 404, { error: '内容不存在。' }); return; }
+    const workId = parts[2];
+    if (parts.length === 4 && parts[3] === 'entries') {
+      if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+      let entries;
+      try { entries = await this.library.getEntries(workId); }
+      catch { json(res, 404, { error: '作品目录不可用。' }); return; }
+      json(res, 200, { entries: entries.map(entry => {
+        const id = entryId(workId, entry.path);
+        const url = entry.type === 'audio' ? `/v1/works/${workId}/tracks/${id}` : entry.type === 'video' ? `/v1/works/${workId}/videos/${id}` : entry.type === 'image' ? `/v1/works/${workId}/images/${id}` : null;
+        return { id, path: entry.path, name: entry.name, parent: entry.parent, type: entry.type, size: entry.size, extension: entry.extension, url };
+      }) });
+      return;
+    }
+    let media;
+    if (parts.length === 4 && parts[3] === 'cover') {
+      try { media = this.library.publicWork(this.library.work(workId)).coverUrl; }
+      catch { /* missing work */ }
+    } else if (parts.length === 5 && ['tracks', 'videos', 'images'].includes(parts[3]) && WORK_ID.test(parts[4])) {
+      const expected = parts[3] === 'tracks' ? 'audio' : parts[3] === 'videos' ? 'video' : 'image';
+      try {
+        const entries = await this.library.getEntries(workId);
+        const entry = entries.find(item => item.type === expected && entryId(workId, item.path) === parts[4]);
+        if (entry) media = mediaUrl(workId, entry.path);
+      } catch { /* missing work or entry */ }
+    }
+    if (!media) { json(res, 404, { error: '媒体不存在。' }); return; }
+    const headers = new Headers();
+    if (req.headers.range && !req.headers['if-range']) headers.set('range', req.headers.range);
+    if (req.headers['if-none-match']) headers.set('if-none-match', req.headers['if-none-match']);
+    const response = await this.library.mediaResponse(new Request(media, { method: req.method, headers }));
+    const responseHeaders = Object.fromEntries(response.headers);
+    responseHeaders['Cache-Control'] = 'private, no-cache';
+    res.writeHead(response.status, responseHeaders);
+    if (!response.body) { res.end(); return; }
+    const stream = Readable.fromWeb(response.body);
+    stream.on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+  }
+}
+
+module.exports = { LanServer, getHosts, entryId };

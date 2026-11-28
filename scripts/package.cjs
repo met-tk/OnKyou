@@ -1,0 +1,172 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const root = path.resolve(__dirname, '..');
+const release = path.join(root, 'release');
+const manifest = require(path.join(root, 'package.json'));
+if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(manifest.version)) throw new Error('package.json 中的版本号无效。');
+const folderName = `Otoha-${manifest.version}-portable-win-x64`;
+const zipName = `${folderName}.zip`;
+const stamp = `${process.pid}-${Date.now()}`;
+const ownedNames = new Set([folderName, zipName, `.Otoha-build-${stamp}`, `.Otoha-previous-${stamp}`, `.Otoha-${stamp}.zip`]);
+const target = name => {
+  const resolved = path.resolve(release, name);
+  if (!ownedNames.has(name) || path.dirname(resolved) !== release) throw new Error('拒绝操作 release 目录以外或未知的路径。');
+  return resolved;
+};
+const output = target(folderName);
+const zip = target(zipName);
+const staging = target(`.Otoha-build-${stamp}`);
+const previous = target(`.Otoha-previous-${stamp}`);
+const temporaryZip = target(`.Otoha-${stamp}.zip`);
+const stagedApp = path.join(staging, folderName);
+const runtime = path.join(root, 'node_modules', 'electron', 'dist');
+
+const licenseFiles = [
+  ['electron/LICENSE', 'Electron-package.txt'],
+  ['react/LICENSE', 'React.txt'],
+  ['react-dom/LICENSE', 'React-DOM.txt'],
+  ['scheduler/LICENSE', 'React-Scheduler.txt'],
+  ['lucide-react/LICENSE', 'Lucide.txt'],
+  ['node-forge/LICENSE', 'node-forge.txt'],
+  ['qrcode/license', 'QRCode.txt'],
+  ['vite/LICENSE.md', 'Vite.md'],
+  ['@vitejs/plugin-react/LICENSE', 'Vite-plugin-react.txt'],
+  ['typescript/LICENSE.txt', 'TypeScript.txt'],
+  ['@types/react/LICENSE', 'React-types.txt'],
+  ['@types/react-dom/LICENSE', 'React-DOM-types.txt'],
+  ['playwright/LICENSE', 'Playwright.txt'],
+  ['playwright/NOTICE', 'Playwright-NOTICE.txt'],
+  ['resedit/LICENSE', 'resedit.txt'],
+  ['pe-library/LICENSE', 'pe-library.txt'],
+];
+
+const exists = async file => {
+  try { await fs.lstat(file); return true; }
+  catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+};
+const samePath = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+async function checkPlainPath(file) {
+  const stat = await fs.lstat(file);
+  if (stat.isSymbolicLink() || !samePath(await fs.realpath(file), file)) throw new Error(`拒绝通过符号链接或目录联接打包：${file}`);
+}
+
+async function removeOwned(file) {
+  assert.equal(target(path.basename(file)), file);
+  await checkPlainPath(release);
+  if (!(await exists(file))) return;
+  await checkPlainPath(file);
+  await fs.rm(file, { recursive: true, force: true });
+}
+
+async function validateInputs() {
+  assert.equal(target(folderName), path.join(release, folderName));
+  assert.throws(() => target('../README.md'), /拒绝操作/);
+  assert.throws(() => target(root), /拒绝操作/);
+  assert.throws(() => target('other-project'), /拒绝操作/);
+  await checkPlainPath(root);
+  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
+  for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
+}
+
+async function packageApp() {
+  await validateInputs();
+  if (process.argv.includes('--check')) {
+    console.log('打包脚本自检通过：输出边界、桌面入口、说明文档与依赖许可证均有效。未创建发布包。');
+    return;
+  }
+  if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此脚本需要 Windows x64 Node.js。');
+  for (const file of ['electron.exe', 'LICENSE', 'LICENSES.chromium.html']) await fs.access(path.join(runtime, file));
+  await fs.access(path.join(root, 'dist', 'index.html'));
+  await fs.mkdir(release, { recursive: true });
+  await checkPlainPath(release);
+  if (await exists(output)) {
+    await checkPlainPath(output);
+    if (await exists(path.join(output, 'data'))) throw new Error(`现有便携版含有用户 data 目录，已停止覆盖。请先把整个 ${folderName} 文件夹移到 release 以外保存。`);
+  }
+  if (await exists(zip)) await checkPlainPath(zip);
+  await fs.mkdir(staging);
+  let published = false;
+  try {
+    await fs.cp(runtime, stagedApp, { recursive: true, dereference: true });
+    await fs.rename(path.join(stagedApp, 'electron.exe'), path.join(stagedApp, 'Otoha.exe'));
+    await require('./stamp-exe.cjs')(path.join(stagedApp, 'Otoha.exe'), manifest.version);
+    await fs.rm(path.join(stagedApp, 'resources', 'default_app.asar'), { force: true });
+    const appDirectory = path.join(stagedApp, 'resources', 'app');
+    await fs.mkdir(path.join(appDirectory, 'desktop'), { recursive: true });
+    await fs.cp(path.join(root, 'dist'), path.join(appDirectory, 'dist'), { recursive: true });
+    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'lan-server.cjs', 'storage.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
+    await fs.mkdir(path.join(appDirectory, 'node_modules'));
+    await fs.cp(path.join(root, 'node_modules', 'node-forge'), path.join(appDirectory, 'node_modules', 'node-forge'), { recursive: true, dereference: true });
+    await fs.writeFile(path.join(appDirectory, 'package.json'), JSON.stringify({ name: manifest.name, version: manifest.version, description: manifest.description, private: true, main: 'desktop/main.cjs' }, null, 2) + '\n');
+    await fs.copyFile(path.join(root, 'THIRD_PARTY_NOTICES.md'), path.join(stagedApp, 'THIRD_PARTY_NOTICES.md'));
+    const licenses = path.join(stagedApp, 'licenses');
+    await fs.mkdir(licenses);
+    for (const [source, destination] of licenseFiles) await fs.copyFile(path.join(root, 'node_modules', source), path.join(licenses, destination));
+    await fs.copyFile(path.join(runtime, 'LICENSE'), path.join(licenses, 'Electron-runtime.txt'));
+    await fs.copyFile(path.join(runtime, 'LICENSES.chromium.html'), path.join(licenses, 'Chromium.html'));
+    const readme = `音羽 Otoha ${manifest.version} · Windows x64 便携版
+
+启动
+完整解压 ZIP 到一个可写文件夹，双击 Otoha.exe。请勿直接在压缩包内运行。
+无需安装 Node.js、浏览器或其他运行时；不要只复制 Otoha.exe，旁边的 DLL 与 resources 也需要保留。
+
+添加作品
+点击「添加文件夹」，选择音声总目录或单部作品目录。建议每部作品各放一个文件夹，名称保留 RJ 编号。
+本地封面会自动识别；进入作品详情可更换封面、查看目录、收听音频或在独立窗口播放 MP4 视频。
+软件只建立索引，不会移动、改名或删除源作品。文件增减后，请在「本地文件夹」中重新扫描。
+
+手机收听
+在「手机收听」中开启局域网服务，并用音羽 Android 版扫描二维码配对。手机与电脑需处于同一局域网。
+关闭主窗口时音羽会留在系统托盘继续服务；托盘菜单可停止服务或真正退出。手机端首版只浏览和收听，不修改电脑音声库。
+电脑休眠、断网、停止服务或退出音羽会中断实时播放。
+
+数据与备份
+收藏、播放列表、设置、播放进度、封面缓存和 Chromium 缓存都保存在 Otoha.exe 旁边的 data 文件夹。
+备份时先退出程序，再复制整个 data 文件夹。升级时把 data 移到新版 Otoha.exe 旁边。
+音频仍保留在原文件夹，data 不含原始音频。移动作品目录后需要重新添加。
+
+在线资料与播放限制
+可离线浏览和播放本地文件。DLsite 资料匹配由用户主动触发，可按 RJ 编号手动匹配，或批量查找并跳过无法可靠确认的作品。
+公开接口可能受地区、网络、站点变更、下架或访问限制影响；失败时可继续使用本地封面与音频。
+软件不登录账户，不下载购买作品，也不解除 DRM。扫描到的扩展名不代表所有编码都能播放；兼容性取决于设备播放器。
+
+发布说明
+本便携包尚未做 Windows 数字签名，系统可能显示发布者未知或信誉提示；请核对文件来源。
+完整第三方许可见 licenses 文件夹及 THIRD_PARTY_NOTICES.md；Electron 自带 LICENSE 与 LICENSES.chromium.html 原样保留。
+`;
+    await fs.writeFile(path.join(stagedApp, 'README.txt'), '\uFEFF' + readme.replace(/\n/g, '\r\n'), 'utf8');
+    assert.deepEqual(await fs.readdir(path.join(appDirectory, 'node_modules')), ['node-forge']);
+    assert.equal(await exists(path.join(stagedApp, 'data')), false);
+    // 显式使用 Windows PowerShell 自带模块，避免继承 PowerShell 7 的模块搜索路径。
+    const command = "$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nImport-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psd1') -ErrorAction Stop\nCompress-Archive -LiteralPath $env:OTOHA_PACKAGE_SOURCE -DestinationPath $env:OTOHA_PACKAGE_ZIP -CompressionLevel Optimal";
+    const archive = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
+      env: { ...process.env, OTOHA_PACKAGE_SOURCE: stagedApp, OTOHA_PACKAGE_ZIP: temporaryZip },
+      encoding: 'utf8', windowsHide: true, timeout: 600000,
+    });
+    if (archive.error || archive.status !== 0) throw new Error(`ZIP 压缩失败：${archive.error?.message || archive.stderr || archive.stdout}`);
+    assert.ok((await fs.stat(temporaryZip)).size > 0, 'ZIP 文件为空。');
+    if (await exists(output)) {
+      await checkPlainPath(output);
+      if (await exists(path.join(output, 'data'))) throw new Error('压缩期间旧便携版产生了 data，已停止覆盖；请先保存旧版目录。');
+      await fs.rename(output, previous);
+    }
+    try { await fs.rename(stagedApp, output); }
+    catch (error) { if (await exists(previous)) await fs.rename(previous, output); throw error; }
+    published = true;
+    await fs.rename(temporaryZip, zip);
+    await removeOwned(previous);
+    console.log(`便携目录：${output}\nZIP 发布包：${zip}`);
+  } finally {
+    await removeOwned(staging);
+    await removeOwned(temporaryZip);
+    if (published && await exists(previous)) console.warn(`上一版保留在 ${previous}，请核对本次输出后再手动清理。`);
+  }
+}
+
+packageApp().catch(error => { console.error(`打包未完成：${error.message}`); process.exitCode = 1; });

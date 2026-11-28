@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; media-src oto-media:">
+  <title>视频播放器</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.4 "Segoe UI", "Microsoft YaHei", sans-serif; --text:#f6ecf0; --muted:#d6c2ce; --accent:#e9b0cd; --ink:#32202c; --glass:#2b202ad9; --glass-strong:#352637ef; --glass-border:#f8edf035; --glass-hover:#ffffff1d; --thumb:#f6ecf0; }
+    :root[data-theme='dark-blue'] { --text:#edf1f7; --muted:#c5d0de; --accent:#b5c9e8; --ink:#223149; --glass:#202939d9; --glass-strong:#2c3b52ef; --glass-border:#eef5ff35; }
+    :root[data-theme='dark-green'] { --text:#ecf0e8; --muted:#b5c2b8; --accent:#bedbc4; --ink:#1c3426; --glass:#14231ed9; --glass-strong:#1a2b24ef; --glass-border:#f1fff035; }
+    :root[data-theme='light-pink'] { color-scheme: light; --text:#3c2b36; --muted:#624757; --accent:#925372; --ink:#fff7fa; --glass:#f9f1f4ed; --glass-strong:#fff7faed; --glass-border:#49313d38; --glass-hover:#49313d16; --thumb:#fff7fa; }
+    :root[data-theme='light-blue'] { color-scheme: light; --text:#293747; --muted:#41556e; --accent:#456988; --ink:#f9fcff; --glass:#f1f6fbed; --glass-strong:#f9fcffed; --glass-border:#35475c38; --glass-hover:#35475c16; --thumb:#f9fcff; }
+    :root[data-theme='light-ivory'] { color-scheme: light; --text:#353a32; --muted:#4c594b; --accent:#536a55; --ink:#fbfcf7; --glass:#f7f4ebed; --glass-strong:#fbfcf7ed; --glass-border:#47534838; --glass-hover:#47534816; --thumb:#fbfcf7; }
+    * { box-sizing:border-box; }
+    html,body { width:100%; height:100%; margin:0; overflow:hidden; }
+    body { color:var(--text); background:#0b090d; }
+    button,input { font:inherit; }
+    button { cursor:pointer; }
+    button:focus-visible,input:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+    button:disabled { opacity:.4; cursor:default; }
+    button svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none; }
+    [hidden] { display:none !important; }
+    ::selection { background:var(--accent); color:var(--ink); }
+    .stage { position:relative; width:100%; height:100%; display:grid; place-items:center; background:#0b090d; }
+    video { display:block; width:100%; height:100%; object-fit:contain; }
+    .topbar { position:absolute; z-index:3; inset:0 0 auto; height:48px; display:flex; align-items:center; padding:0 156px 0 22px; background:var(--glass); backdrop-filter:blur(22px) saturate(1.25); -webkit-app-region:drag; border-bottom:1px solid var(--glass-border); transition:opacity .2s ease; }
+    #title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:600; letter-spacing:-.01em; }
+    .center-play { position:absolute; z-index:2; width:74px; height:74px; display:grid; place-items:center; padding:0; color:var(--text); background:var(--glass); border:1px solid var(--glass-border); border-radius:50%; backdrop-filter:blur(20px); box-shadow:0 14px 38px #0007; transition:opacity .18s ease, transform .18s ease; }
+    .center-play svg { width:30px; height:30px; margin-left:3px; fill:currentColor; stroke:none; }
+    .center-play:hover { transform:scale(1.05); background:var(--glass-strong); }
+    .center-play.is-playing { opacity:0; pointer-events:none; }
+    .controls { position:absolute; z-index:3; left:50%; bottom:20px; width:min(1000px,calc(100% - 40px)); transform:translateX(-50%); padding:14px 18px 12px; border:1px solid var(--glass-border); border-radius:17px; background:var(--glass); backdrop-filter:blur(26px) saturate(1.35); box-shadow:0 18px 46px #0009; transition:opacity .24s ease, transform .24s ease; }
+    .controls::before { content:""; position:absolute; inset:0; pointer-events:none; border-radius:inherit; background:linear-gradient(180deg,#ffffff0c,transparent 55%); }
+    .timeline { position:relative; width:100%; height:18px; display:flex; align-items:center; }
+    input[type="range"] { appearance:none; -webkit-appearance:none; display:block; margin:0; background:transparent; cursor:pointer; }
+    #seek { width:100%; height:18px; }
+    input[type="range"]::-webkit-slider-runnable-track { height:4px; border-radius:8px; background:linear-gradient(90deg,var(--accent) 0 var(--progress,0%),var(--muted) var(--progress,0%) 100%); }
+    input[type="range"]::-webkit-slider-thumb { appearance:none; -webkit-appearance:none; width:13px; height:13px; margin-top:-4.5px; border:2px solid var(--thumb); border-radius:50%; background:var(--accent); box-shadow:0 2px 8px #0007; }
+    .control-row { position:relative; display:flex; align-items:center; gap:7px; min-height:44px; margin-top:8px; }
+    .icon-button { min-width:44px; height:44px; display:inline-flex; align-items:center; justify-content:center; gap:4px; padding:0 10px; border:0; border-radius:11px; background:transparent; color:var(--text); transition:background .18s ease,color .18s ease; }
+    .icon-button:hover,.icon-button[aria-pressed="true"] { background:var(--glass-hover); color:var(--text); }
+    .icon-button:active { background:var(--glass-border); }
+    #play svg { width:23px; height:23px; }
+    .time { min-width:98px; color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .volume { display:flex; align-items:center; gap:1px; }
+    #volume { width:74px; height:18px; }
+    #volume::-webkit-slider-runnable-track { height:3px; }
+    #volume::-webkit-slider-thumb { width:11px; height:11px; margin-top:-4px; }
+    .spacer { flex:1; }
+    .speed-wrap { position:relative; }
+    #speed { min-width:69px; font-size:13px; font-variant-numeric:tabular-nums; }
+    #speed svg { width:17px; height:17px; }
+    #speed-menu { position:absolute; right:0; bottom:calc(100% + 14px); width:98px; padding:6px; border:1px solid var(--glass-border); border-radius:13px; background:var(--glass-strong); backdrop-filter:blur(24px); box-shadow:0 14px 36px #0009; }
+    #speed-menu button { width:100%; height:36px; border:0; border-radius:8px; background:transparent; color:var(--text); font-variant-numeric:tabular-nums; text-align:center; }
+    #speed-menu button:hover,#speed-menu button[aria-pressed="true"] { background:var(--glass-hover); color:var(--text); }
+    #error { position:absolute; z-index:4; max-width:min(560px,calc(100% - 36px)); padding:18px 22px; border:1px solid #ffc2b736; border-radius:13px; background:#351f1de8; box-shadow:0 18px 42px #0008; color:#fff3ef; text-align:center; }
+    body.controls-idle .controls { opacity:0; pointer-events:none; transform:translate(-50%,8px); }
+    body.controls-idle .controls:focus-within { opacity:1; pointer-events:auto; transform:translateX(-50%); }
+    body.controls-idle .topbar { opacity:0; }
+    body.controls-idle .topbar:hover { opacity:1; }
+    :fullscreen .topbar { padding-right:22px; }
+    @media (max-width:680px) { .controls { width:calc(100% - 20px); bottom:10px; padding:8px 10px 7px; } .topbar { padding-left:14px; } .control-row { gap:0; } .time { min-width:80px; font-size:11px; } #volume { width:52px; } .icon-button { min-width:40px; padding:0 7px; } }
+    @media (prefers-reduced-motion:reduce) { *,*::before { transition-duration:.01ms !important; } }
+  </style>
+</head>
+<body>
+  <main class="stage" id="stage">
+    <video id="video" autoplay preload="metadata" playsinline></video>
+    <header class="topbar"><span id="title"></span></header>
+    <button id="center-play" class="center-play" type="button" aria-label="播放视频" title="播放视频">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 4 14 8-14 8z"/></svg>
+    </button>
+    <div class="controls" aria-label="视频播放控制">
+      <div class="timeline"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="播放进度"></div>
+      <div class="control-row">
+        <button id="play" class="icon-button" type="button" aria-label="播放" title="播放 / 暂停">
+          <svg class="play-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7z" fill="currentColor" stroke="none"/></svg>
+          <svg class="pause-icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M8 5v14M16 5v14" stroke-width="3"/></svg>
+        </button>
+        <span id="time" class="time">0:00 / 0:00</span>
+        <div class="volume">
+          <button id="mute" class="icon-button" type="button" aria-label="静音" title="静音 / 取消静音">
+            <svg class="volume-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4ZM17 9a5 5 0 0 1 0 6M19 6a9 9 0 0 1 0 12"/></svg>
+            <svg class="muted-icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M4 9v6h4l5 4V5L8 9H4ZM17 9l5 6m0-6-5 6"/></svg>
+          </button>
+          <input id="volume" type="range" min="0" max="1" step="0.01" value="1" aria-label="音量">
+        </div>
+        <span class="spacer"></span>
+        <div class="speed-wrap">
+          <button id="speed" class="icon-button" type="button" aria-label="播放速度，当前 1 倍" title="播放速度" aria-haspopup="true" aria-expanded="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a9 9 0 1 1 16 0M12 14l4-5M4 17h16"/></svg><span id="speed-value">1×</span>
+          </button>
+          <div id="speed-menu" role="group" aria-label="选择播放速度" hidden>
+            <button type="button" data-speed="0.5">0.5×</button><button type="button" data-speed="0.75">0.75×</button>
+            <button type="button" data-speed="1">1×</button><button type="button" data-speed="1.25">1.25×</button>
+            <button type="button" data-speed="1.5">1.5×</button><button type="button" data-speed="2">2×</button>
+          </div>
+        </div>
+        <button id="pip" class="icon-button" type="button" aria-label="画中画" title="画中画" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="11" y="11" width="8" height="6" rx="1"/></svg>
+        </button>
+        <button id="fullscreen" class="icon-button" type="button" aria-label="全屏" title="全屏">
+          <svg class="fullscreen-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3H3v6M15 3h6v6M3 15v6h6M21 15v6h-6"/></svg>
+          <svg class="exit-fullscreen-icon" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M3 9h6V3M21 9h-6V3M3 15h6v6M21 15h-6v6"/></svg>
+        </button>
+      </div>
+    </div>
+    <p id="error" role="alert" hidden>无法播放此视频。请检查文件是否仍存在，或视频编码是否受支持。</p>
+  </main>
+  <script src="video-player.js"></script>
+</body>
+</html>

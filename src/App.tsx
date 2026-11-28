@@ -1,0 +1,317 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronRight, Clock3, Disc3, Expand, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Repeat1, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
+import type { FileEntry, Library, LibraryAPI, Work } from './types';
+import { emptyLibrary } from './defaults';
+import FolderTree from './FolderTree';
+import PlaylistDialog from './PlaylistDialog';
+import LanSettings from './LanSettings';
+import SelectMenu from './SelectMenu';
+import ThemePicker from './ThemePicker';
+import { timeLabel, usePlayer, type Player } from './usePlayer';
+import { version } from '../package.json';
+
+type View = 'all' | 'recent' | 'favorites' | 'playlist' | 'sources' | 'mobile' | 'settings';
+type Page = { view: View; selected: string | null; playlistId: string | null; tag?: string | null };
+type PlaylistDialogState = { mode: 'pick' | 'create' | 'rename' | 'delete'; workId?: string; workIds?: string[]; playlistId?: string };
+const sizeLabel = (bytes: number) => bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(0)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+const stripExtension = (name: string) => name.replace(/\.[a-z0-9]+$/i, '');
+const playbackRateOptions = [.5, .75, 1, 1.25, 1.5, 2].map(rate => ({ value: String(rate), label: rate + '×' }));
+function IconButton({ label, children, active, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode; active?: boolean }) {
+  return <button {...props} title={label} aria-label={label} className={`icon-button ${active ? 'active' : ''} ${props.className || ''}`}>{children}</button>;
+}
+function CoverImage({ src, alt }: { src: string; alt: string }) {
+  const [broken, setBroken] = useState(false), [loaded, setLoaded] = useState(false);
+  return broken ? null : <img className={loaded ? 'is-loaded' : ''} src={src} alt={alt} onLoad={() => setLoaded(true)} onError={() => setBroken(true)} loading="lazy" decoding="async" />;
+}
+function Cover({ work, className = '' }: { work: Work; className?: string }) {
+  return <div className={`cover ${className}`}>
+    <div className="cover-fallback" aria-hidden="true"><Disc3 size={46} strokeWidth={1} /><span>{work.rjId || '音羽'}</span></div>
+    {work.coverUrl && <CoverImage key={work.coverUrl} src={work.coverUrl} alt={`${work.title} 封面`} />}
+  </div>;
+}
+function SeekBar({ player }: { player: Player }) {
+  return <div className="seek-row"><span>{timeLabel(player.position)}</span><input aria-label="播放进度" type="range" min="0" max={player.duration || 1} step=".1" value={Math.min(player.position, player.duration || 0)} disabled={!player.duration} onChange={e => player.seek(Number(e.target.value))} style={{ '--progress': `${player.duration ? player.position / player.duration * 100 : 0}%` } as CSSProperties} /><span>{timeLabel(player.duration)}</span></div>;
+}
+function Transport({ player, large = false }: { player: Player; large?: boolean }) {
+  return <div className={`transport ${large ? 'transport-large' : ''}`}>
+    <IconButton label={player.settings.shuffle ? '关闭随机播放' : '随机播放'} active={player.settings.shuffle} onClick={() => player.patchSettings({ shuffle: !player.settings.shuffle })}><Shuffle size={17} /></IconButton>
+    <IconButton label="上一首" disabled={!player.work} onClick={() => player.next(-1)}><SkipBack size={21} fill="currentColor" /></IconButton>
+    <button className="play-button" aria-label={player.playing ? '暂停' : '播放'} disabled={!player.work} onClick={player.toggle}>{player.playing ? <Pause size={large ? 28 : 21} fill="currentColor" /> : <Play size={large ? 28 : 21} fill="currentColor" />}</button>
+    <IconButton label="下一首" disabled={!player.work} onClick={() => player.next()}><SkipForward size={21} fill="currentColor" /></IconButton>
+    <IconButton label={`循环模式：${{ off: '关闭', all: '列表循环', one: '单曲循环' }[player.settings.repeat]}`} active={player.settings.repeat !== 'off'} onClick={() => player.patchSettings({ repeat: player.settings.repeat === 'off' ? 'all' : player.settings.repeat === 'all' ? 'one' : 'off' })}>{player.settings.repeat === 'one' ? <Repeat1 size={18} /> : <Repeat size={18} />}</IconButton>
+  </div>;
+}
+
+
+export default function App() {
+  const api: LibraryAPI | null = window.otoha ?? null;
+  const [library, setLibrary] = useState<Library>(emptyLibrary), [loading, setLoading] = useState(true);
+  const [view, setView] = useState<View>('all'), [selected, setSelected] = useState<string | null>(null), [playlistId, setPlaylistId] = useState<string | null>(null);
+  const [playlistDialog, setPlaylistDialog] = useState<PlaylistDialogState | null>(null);
+  const [query, setQuery] = useState(''), [format, setFormat] = useState('all'), [sort, setSort] = useState('added'), [layout, setLayout] = useState('grid'), [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [batchFailures, setBatchFailures] = useState<string[]>([]);
+  const [batchProgress, setBatchProgress] = useState<{ processed: number; total: number } | null>(null);
+  const [multiSelect, setMultiSelect] = useState(false), [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [draggedWorkId, setDraggedWorkId] = useState<string | null>(null), [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  const [busy, setBusy] = useState(''), [toast, setToast] = useState(''), [focus, setFocus] = useState(false), [queueOpen, setQueueOpen] = useState(false);
+  const [sleepOpen, setSleepOpen] = useState(false), [confirmRemove, setConfirmRemove] = useState<string | null>(null);
+  const searchRef = useRef<HTMLInputElement>(null), toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const historyRef = useRef<Page[]>([{ view: 'all', selected: null, playlistId: null }]), historyIndexRef = useRef(0);
+  const lastSideNavigation = useRef<{ direction: 'back' | 'forward'; at: number } | null>(null);
+  const notify = useCallback((message: string) => { setToast(message); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 6500); }, []);
+  const updateWork = useCallback((work: Work) => setLibrary(current => ({ ...current, works: current.works.map(w => w.id === work.id ? work : w) })), []);
+  const player = usePlayer(api, updateWork, notify);
+  const applyPage = useCallback((page: Page) => { setView(page.view); setSelected(page.selected); setPlaylistId(page.playlistId); setTagFilter(page.tag || null); setFocus(false); setQueueOpen(false); setMultiSelect(false); setSelectedIds(new Set()); }, []);
+  const openPage = useCallback((page: Page) => {
+    const current = historyRef.current[historyIndexRef.current];
+    if (current.view === page.view && current.selected === page.selected && current.playlistId === page.playlistId && (current.tag || null) === (page.tag || null)) return;
+    historyRef.current = [...historyRef.current.slice(0, historyIndexRef.current + 1), page];
+    historyIndexRef.current = historyRef.current.length - 1;
+    applyPage(page);
+  }, [applyPage]);
+  const goHistory = useCallback((direction: 'back' | 'forward') => {
+    const next = historyIndexRef.current + (direction === 'back' ? -1 : 1);
+    if (next < 0 || next >= historyRef.current.length) return;
+    historyIndexRef.current = next;
+    applyPage(historyRef.current[next]);
+  }, [applyPage]);
+  const goSideHistory = useCallback((direction: 'back' | 'forward') => {
+    const now = performance.now();
+    if (lastSideNavigation.current?.direction === direction && now - lastSideNavigation.current.at < 200) return;
+    lastSideNavigation.current = { direction, at: now };
+    goHistory(direction);
+  }, [goHistory]);
+  useEffect(() => {
+    let valid = true; setLoading(true); setSelected(null);
+    if (!api) { setLibrary(emptyLibrary); setLoading(false); return; }
+    void api.getLibrary().then(data => { if (valid) setLibrary(data); }).catch(error => notify(error.message)).finally(() => { if (valid) setLoading(false); });
+    return () => { valid = false; };
+  }, [api, notify]);
+  useEffect(() => { document.documentElement.dataset.theme = player.settings.theme; }, [player.settings.theme]);
+  useEffect(() => api?.onBatchSyncProgress(progress => setBatchProgress({ processed: progress.processed, total: progress.total })), [api]);
+  useEffect(() => api?.onNavigate(direction => { if (!playlistDialog) goSideHistory(direction); }), [api, goSideHistory, playlistDialog]);
+  useEffect(() => {
+    const onMouseDown = (event: MouseEvent) => {
+      if (event.button !== 3 && event.button !== 4) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (!playlistDialog) goSideHistory(event.button === 3 ? 'back' : 'forward');
+    };
+    const onAuxClick = (event: MouseEvent) => {
+      if (event.button === 3 || event.button === 4) event.preventDefault();
+    };
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('auxclick', onAuxClick, true);
+    return () => { window.removeEventListener('mousedown', onMouseDown, true); window.removeEventListener('auxclick', onAuxClick, true); };
+  }, [goSideHistory, playlistDialog]);
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (playlistDialog) return;
+      const tag = (event.target as HTMLElement).tagName;
+      if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); goHistory(event.key === 'ArrowLeft' ? 'back' : 'forward'); }
+      if (event.key === 'BrowserBack' || event.key === 'BrowserForward') { event.preventDefault(); if (!playlistDialog) goSideHistory(event.key === 'BrowserBack' ? 'back' : 'forward'); }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPage({ view: 'all', selected: null, playlistId: null }); searchRef.current?.focus(); }
+      if (event.key === 'Escape') { setFocus(false); setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set()); }
+      if (event.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag) && !(event.target as HTMLElement).isContentEditable) { event.preventDefault(); player.toggle(); }
+    };
+    window.addEventListener('keydown', keydown); return () => window.removeEventListener('keydown', keydown);
+  }, [player.toggle, goHistory, goSideHistory, openPage, playlistDialog]);
+  const run = async (label: string, action: () => Promise<unknown>) => {
+    if (busy) return; setBusy(label);
+    try { await action(); } catch (error) { notify(error instanceof Error ? error.message : String(error)); } finally { setBusy(''); }
+  };
+  const addFolder = () => {
+    if (!api) { notify('请在 Windows 桌面版中添加本地文件夹。'); return; }
+    void run('正在扫描文件夹…', async () => { const data = await api.addRoot(); if (data) { setLibrary(data); navigate('all'); notify(`已收录 ${data.works.length} 部作品${data.warnings.length ? '，部分目录需要检查' : ''}`); } });
+  };
+  const batchMatch = () => void run('正在批量匹配 DLsite 资料…', async () => {
+    if (!api) return;
+    setBatchFailures([]);
+    setBatchProgress(null);
+    try {
+      const result = await api.batchSyncMetadata();
+      setLibrary(await api.getLibrary());
+      setBatchFailures(result.failures);
+      notify(`匹配完成：成功 ${result.matched} · 跳过 ${result.skipped} · 失败 ${result.failed}`);
+    } finally { setBatchProgress(null); }
+  });
+  const toggleFavorite = async (work: Work) => { try { if (api) updateWork(await api.updateWork(work.id, { favorite: !work.favorite })); } catch (error) { notify((error as Error).message); } };
+  const stopMultiSelect = () => { setMultiSelect(false); setSelectedIds(new Set()); };
+  const toggleSelected = (workId: string) => setSelectedIds(current => { const next = new Set(current); if (next.has(workId)) next.delete(workId); else next.add(workId); return next; });
+  const bulkChange = (label: string, workIds: string[], action: (workId: string) => Promise<unknown>, success: string) => {
+    if (!api || !workIds.length) return;
+    void run(label, async () => {
+      let done = 0;
+      const failedIds = new Set<string>();
+      for (const workId of workIds) { try { await action(workId); done++; } catch { failedIds.add(workId); } }
+      setLibrary(await api.getLibrary());
+      notify(`${done} 部作品${success}${failedIds.size ? `，${failedIds.size} 部未完成，请重试` : ''}`);
+      if (failedIds.size) setSelectedIds(current => new Set([...current].filter(id => !workIds.includes(id) || failedIds.has(id))));
+      else stopMultiSelect();
+    });
+  };
+  const dropWorkOnPlaylist = (targetId: string, workId: string) => {
+    setDraggedWorkId(null); setDropTargetId(null);
+    if (!api || busy || !library.works.some(work => work.id === workId)) return;
+    const target = library.playlists.find(item => item.id === targetId);
+    if (!target) return;
+    if (target.workIds.includes(workId)) { notify(`已在「${target.name}」中`); return; }
+    void run('正在加入播放列表…', async () => { setLibrary(await api.addWorkToPlaylist(targetId, workId)); notify(`已加入「${target.name}」`); });
+  };
+  const navigate = (nextView: View, nextPlaylistId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : 'added'); };
+  const openWork = (workId: string) => openPage({ view, selected: workId, playlistId, tag: tagFilter });
+  const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, tag }); };
+  const activeWork = library.works.find(work => work.id === selected);
+  const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
+  const indexedPlaylistCount = activePlaylist?.workIds.filter(id => library.works.some(work => work.id === id)).length || 0;
+  const featured = library.works.find(work => work.id === player.work?.id) || [...library.works].sort((a, b) => (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || ''))[0];
+  const formats = [...new Set(library.works.flatMap(work => work.formats))].sort();
+  const filtered = library.works.filter(work => {
+    if (view === 'favorites' && !work.favorite || view === 'recent' && !work.lastPlayedAt) return false;
+    if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return false;
+    if (format !== 'all' && !work.formats.includes(format)) return false;
+    if (tagFilter && !work.tags.includes(tagFilter)) return false;
+    return `${work.title} ${work.circle} ${work.rjId || ''} ${work.cvs.join(' ')} ${work.tags.join(' ')}`.toLowerCase().includes(query.toLowerCase());
+  }).sort((a, b) => sort === 'playlist' && activePlaylist ? activePlaylist.workIds.indexOf(a.id) - activePlaylist.workIds.indexOf(b.id) : sort === 'title' ? a.title.localeCompare(b.title, 'zh-CN', { numeric: true }) : sort === 'recent' || view === 'recent' ? (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || '') : b.addedAt.localeCompare(a.addedAt));
+  const selectedWorks = library.works.filter(work => selectedIds.has(work.id));
+  useEffect(() => { setSelectedIds(new Set()); }, [view, playlistId, tagFilter, query, format]);
+  const currentWork = library.works.find(work => work.id === player.work?.id) || player.work;
+
+  return <div className={`app ${focus ? 'is-focused' : ''}`}>
+    <div className="titlebar"><span>音羽 <span className="titlebar-sub">Otoha</span></span><div className="window-controls"><button aria-label="最小化" onClick={() => window.otoha?.windowControl('minimize')}><Minus size={15} /></button><button aria-label="最大化" onClick={() => window.otoha?.windowControl('maximize')}><Maximize2 size={12} /></button><button className="window-close" aria-label="关闭窗口" onClick={() => window.otoha?.windowControl('close')}><X size={17} /></button></div></div>
+    <aside className="sidebar" inert={focus}>
+      <button className="brand" onClick={() => navigate('all')} aria-label="音羽首页"><img className="brand-symbol" src="./icon.png" alt="" /><span>音羽<small>O T O H A</small></span></button>
+      <nav aria-label="主导航">
+        <button className={view === 'all' && !selected ? 'nav-item selected' : 'nav-item'} onClick={() => navigate('all')}><LibraryIcon size={19} />全部作品<span>{library.works.length || ''}</span></button>
+        <button className={view === 'recent' ? 'nav-item selected' : 'nav-item'} onClick={() => navigate('recent')}><Clock3 size={19} />最近收听</button>
+        <button className={view === 'favorites' ? 'nav-item selected' : 'nav-item'} onClick={() => navigate('favorites')}><Heart size={19} />我的收藏<span>{library.works.filter(work => work.favorite).length || ''}</span></button>
+      </nav>
+      <div className="sidebar-divider" />
+      <div className="sidebar-label sidebar-label-row">我的播放列表<IconButton label="新建播放列表" onClick={() => setPlaylistDialog({ mode: 'create' })} disabled={!api}><Plus size={17} /></IconButton></div>
+      <nav className="playlist-shortcuts" aria-label="播放列表">
+        {library.playlists.map(playlist => <button key={playlist.id} title={playlist.name} className={`nav-item${view === 'playlist' && playlistId === playlist.id && !selected ? ' selected' : ''}${dropTargetId === playlist.id ? ' drop-target' : ''}${dropTargetId === playlist.id && draggedWorkId && playlist.workIds.includes(draggedWorkId) ? ' drop-included' : ''}`} onClick={() => navigate('playlist', playlist.id)} onDragOver={event => { if (!draggedWorkId || busy) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropTargetId(playlist.id); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropTargetId(null); }} onDrop={event => { event.preventDefault(); dropWorkOnPlaylist(playlist.id, event.dataTransfer.getData('application/x-otoha-work')); }}><ListMusic size={18} /><span className="playlist-shortcut-name">{playlist.name}</span><span className="playlist-drop-hint">{dropTargetId === playlist.id && draggedWorkId ? playlist.workIds.includes(draggedWorkId) ? '已加入' : '加入' : playlist.workIds.length}</span></button>)}
+      </nav>
+      <div className="sidebar-bottom">
+        <div className="sidebar-divider" />
+        <div className="sidebar-label sidebar-label-row">音声来源<IconButton label="添加音声文件夹" onClick={addFolder} disabled={!!busy}><FolderPlus size={16} /></IconButton></div>
+        <button className={view === 'sources' ? 'nav-item selected' : 'nav-item'} onClick={() => navigate('sources')}><FolderOpen size={19} />本地文件夹<span>{library.roots.length || ''}</span></button>
+        <button className={view === 'mobile' ? 'nav-item selected' : 'nav-item'} onClick={() => navigate('mobile')}><Smartphone size={19} />手机收听</button>
+        <button className={view === 'settings' ? 'nav-item selected' : 'nav-item'} onClick={() => navigate('settings')}><Settings2 size={19} />偏好设置</button>
+      </div>
+    </aside>
+    <main className="main" inert={focus}>
+      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" placeholder="搜索作品、社团、声优…" value={query} onChange={e => { setQuery(e.target.value); if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null }); }} /><kbd>Ctrl K</kbd>{query && <button onClick={() => setQuery('')} aria-label="清除搜索"><X size={14} /></button>}</label><button className="button button-primary import-button" onClick={addFolder} disabled={!!busy}><FolderPlus size={17} />添加文件夹</button></div></header>
+      <div className="scroll-content">
+        {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
+        {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
+        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} work={activeWork} api={api} player={player} onUpdate={updateWork} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3></div><SelectMenu label="设置睡眠定时" value={String(player.sleepUntil ? player.sleepRemaining > 30 ? 60 : player.sleepRemaining > 15 ? 30 : 15 : 0)} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '60', label: '60 分钟' }]} onChange={value => player.setSleep(Number(value))} /></div><h2>关于音羽</h2><div className="about-copy"><p>音羽 Otoha <span className="small-badge">v{version}</span></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别；在线资料匹配当前支持 RJ 作品。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p>快捷键：<kbd>Space</kbd> 播放 / 暂停　<kbd>Ctrl K</kbd> 搜索　<kbd>Alt ←</kbd> 后退　<kbd>Alt →</kbd> 前进　<kbd>Esc</kbd> 退出专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音羽</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
+          <div className="section-heading">
+            <div>
+              <h1>{view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '我的音声库', recent: '最近收听', favorites: '我的收藏', sources: '', mobile: '', settings: '' }[view]}</h1>
+
+            </div>
+            {view === 'playlist' && activePlaylist ? <div className="playlist-heading-actions">
+              <span>{activePlaylist.workIds.length} 部作品</span>
+              <IconButton label="重命名播放列表" onClick={() => setPlaylistDialog({ mode: 'rename', playlistId: activePlaylist.id })}><Pencil size={17} /></IconButton>
+              <IconButton label="删除播放列表" onClick={() => setPlaylistDialog({ mode: 'delete', playlistId: activePlaylist.id })}><Trash2 size={17} /></IconButton>
+            </div> : <div className="collection-heading-actions"><span className="collection-total">{filtered.length} 部作品</span>{view === 'all' && <button className="button" onClick={batchMatch} disabled={!api || !!busy || !library.works.length}><RefreshCw size={15} />批量匹配资料</button>}</div>}
+          </div>
+          {view === 'playlist' && activePlaylist && activePlaylist.workIds.length > indexedPlaylistCount && <p className="playlist-unavailable">{activePlaylist.workIds.length - indexedPlaylistCount} 部作品的文件夹暂时不可用，索引仍保留。重新添加音声来源后即可恢复。</p>}
+          {view === 'all' && batchFailures.length > 0 && <div className="warning-banner batch-failures"><details><summary>{batchFailures.length} 部作品匹配失败</summary>{batchFailures.map((failure, index) => <p key={index}>{failure}</p>)}</details><IconButton label="关闭匹配失败提示" onClick={() => setBatchFailures([])}><X size={16} /></IconButton></div>}
+          {tagFilter && <div className="active-filters"><span>标签：{tagFilter}</span><button type="button" onClick={() => openPage({ view: 'all', selected: null, playlistId: null })}>清除筛选 <X size={13} /></button></div>}
+          {featured && featured.audioCount > 0 && (featured.lastPlayedAt || player.work?.id === featured.id) && view === 'all' && !query && !tagFilter && format === 'all' && <div className="featured"><button className="featured-art" onClick={() => openWork(featured.id)} aria-label={`查看 ${featured.title}`}><Cover work={featured} /></button><div className="featured-copy"><span className="listening-label"><Headphones size={15} />{player.work?.id === featured.id ? '当前播放' : '最近收听'}</span><button className="featured-title" onClick={() => openWork(featured.id)}>{featured.title}</button><p>{featured.circle || '本地作品'} <span>·</span> {featured.audioCount} 条音轨{featured.cvs.length ? ` · ${featured.cvs.join(' / ')}` : ''}</p><div className="featured-actions"><button className="button button-primary" onClick={() => player.work?.id === featured.id ? player.toggle() : void player.start(featured)}>{player.playing && player.work?.id === featured.id ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{player.work?.id === featured.id ? player.playing ? '暂停播放' : '继续收听' : '开始收听'}</button><button className="text-button" onClick={() => openWork(featured.id)}>查看作品 <ChevronRight size={15} /></button></div></div><div className="featured-end"><Disc3 size={108} strokeWidth={.45} /></div></div>}
+          <div className="library-controls">
+            <div className="filter-tabs">
+              <button className={format === 'all' ? 'selected' : ''} onClick={() => setFormat('all')}>全部作品 <span>{filtered.length}</span></button>
+              {formats.length > 1 && formats.slice(0, 3).map(item => <button key={item} className={format === item ? 'selected' : ''} onClick={() => setFormat(item)}>{item}</button>)}
+            </div>
+            <div className="sort-controls">
+              <button className={'multi-toggle' + (multiSelect ? ' selected' : '')} type="button" aria-pressed={multiSelect} onClick={() => multiSelect ? stopMultiSelect() : (setMultiSelect(true), setSelectedIds(new Set()))} disabled={!!busy || !api || !filtered.length}><ListChecks size={16} />{multiSelect ? '完成多选' : '多选'}</button>
+              <ArrowDownWideNarrow size={16} />
+              <SelectMenu label="作品排序" value={sort} onChange={setSort} options={[...(view === 'playlist' ? [{ value: 'playlist', label: '列表顺序' }] : []), { value: 'added', label: '最近添加' }, { value: 'title', label: '作品名称' }, { value: 'recent', label: '最近收听' }]} />
+              <span className="control-divider" />
+              <IconButton label="封面视图" active={layout === 'grid'} onClick={() => setLayout('grid')}><LayoutGrid size={17} /></IconButton>
+              <IconButton label="列表视图" active={layout === 'list'} onClick={() => setLayout('list')}><List size={18} /></IconButton>
+            </div>
+          </div>
+          {multiSelect && <div className="bulk-bar" role="toolbar" aria-label="批量整理作品">
+            <strong>{selectedIds.size} 部已选</strong>
+            <button className="text-button" onClick={() => setSelectedIds(new Set(filtered.map(work => work.id)))} disabled={!!busy || selectedIds.size === filtered.length}>全选当前结果</button>
+            <button className="text-button" onClick={() => setSelectedIds(new Set())} disabled={!!busy || !selectedIds.size}>清空</button>
+            <span className="bulk-spacer" />
+            <button className="button" onClick={() => setPlaylistDialog({ mode: 'pick', workIds: [...selectedIds] })} disabled={!!busy || !selectedIds.size}><ListMusic size={15} />加入播放列表</button>
+            {view === 'playlist' && activePlaylist && <button className="button" onClick={() => bulkChange('正在移出播放列表…', [...selectedIds], id => api!.removeWorkFromPlaylist(activePlaylist.id, id), '已移出播放列表')} disabled={!!busy || !selectedIds.size}><X size={15} />移出列表</button>}
+            <button className="button" onClick={() => bulkChange('正在收藏作品…', selectedWorks.filter(work => !work.favorite).map(work => work.id), id => api!.updateWork(id, { favorite: true }), '已收藏')} disabled={!!busy || !selectedWorks.some(work => !work.favorite)}><Heart size={15} />收藏</button>
+            <button className="button" onClick={() => bulkChange('正在取消收藏…', selectedWorks.filter(work => work.favorite).map(work => work.id), id => api!.updateWork(id, { favorite: false }), '已取消收藏')} disabled={!!busy || !selectedWorks.some(work => work.favorite)}><Heart size={15} />取消收藏</button>
+          </div>}
+          {!filtered.length ? <div className="inline-empty"><Search size={34} /><h2>{tagFilter ? '没有带此标签的作品' : query ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>{!tagFilter && !query && view === 'playlist' && <p>可将作品拖入左侧播放列表。</p>}{view === 'playlist' && <button className="button" onClick={() => navigate('all')}>浏览全部作品</button>}{query && <button className="button" onClick={() => { setQuery(''); setFormat('all'); }}>清除筛选</button>}</div> : <div className={'work-collection ' + (layout === 'list' ? 'work-list' : 'work-grid') + (multiSelect ? ' selecting' : '')}>
+            {filtered.map(work => <article className={'work-card' + (selectedIds.has(work.id) ? ' is-selected' : '') + (draggedWorkId === work.id ? ' is-dragging' : '')} key={work.id} draggable={!multiSelect && !!api && library.playlists.length > 0} onDragStart={event => { if (!api || multiSelect) { event.preventDefault(); return; } event.dataTransfer.setData('application/x-otoha-work', work.id); event.dataTransfer.effectAllowed = 'copy'; setDraggedWorkId(work.id); }} onDragEnd={() => { setDraggedWorkId(null); setDropTargetId(null); }}>
+              <div className="card-art" inert={multiSelect}>
+                <button className="cover-button" aria-label={'查看 ' + work.title} onClick={() => openWork(work.id)}><Cover work={work} /></button>
+                <span className="format-badge">{work.formats.slice(0, 2).join(' / ')}</span>
+                {work.audioCount > 0 && <button className="card-play" aria-label={'播放 ' + work.title} onClick={() => void player.start(work)}><Play size={20} fill="currentColor" /></button>}
+              </div>
+              <div className="card-copy" inert={multiSelect}>
+                <div className="card-meta"><span>{work.rjId || '本地作品'}</span><div className="card-actions">
+                  {view === 'playlist' && activePlaylist ? <IconButton label={'从「' + activePlaylist.name + '」移除 ' + work.title} onClick={() => void run('正在移出播放列表…', async () => { setLibrary(await api!.removeWorkFromPlaylist(activePlaylist.id, work.id)); notify('已从播放列表移出'); })}><X size={15} /></IconButton> : <IconButton label={'将 ' + work.title + ' 加入播放列表'} onClick={() => setPlaylistDialog({ mode: 'pick', workId: work.id })}><ListMusic size={16} /></IconButton>}
+                  <IconButton label={(work.favorite ? '取消收藏 ' : '收藏 ') + work.title} active={work.favorite} onClick={() => void toggleFavorite(work)}><Heart size={16} fill={work.favorite ? 'currentColor' : 'none'} /></IconButton>
+                </div></div>
+                <button className="card-title" onClick={() => openWork(work.id)} title={work.title}>{work.title}</button>
+                <div className="card-footer"><span>{work.circle || '未知社团'}</span><span>{[work.audioCount > 0 ? work.audioCount + ' 轨' : '', work.videoCount > 0 ? work.videoCount + ' 视频' : ''].filter(Boolean).join(' · ')}</span></div>
+                {work.cvs.length > 0 && <div className="card-cvs" title={work.cvs.join(' / ')}>{work.cvs.join(' / ')}</div>}
+              </div>
+              {multiSelect && <button className="card-select-hit" type="button" aria-label={(selectedIds.has(work.id) ? '取消选择 ' : '选择 ') + work.title} aria-pressed={selectedIds.has(work.id)} onClick={() => toggleSelected(work.id)}><span className="card-select-indicator">{selectedIds.has(work.id) && <Check size={15} />}</span></button>}
+            </article>)}
+          </div>}
+        </section>}
+      </div>
+    </main>
+    {focus && currentWork && <section className="focus-player"><div className="focus-top"><button className="text-button" onClick={() => setFocus(false)}><ChevronDown size={19} />回到音声库</button><span><Headphones size={16} />专注聆听</span><IconButton label="收藏当前作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={21} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></div><div className="focus-body"><Cover work={currentWork} className="focus-cover" /><div className="focus-info"><span className="listening-label">{currentWork.circle || '本地作品'}</span><h1>{currentWork.title}</h1><p className="focus-track">{stripExtension(player.queue[player.index]?.name || '')}</p><SeekBar player={player} /><Transport player={player} large /><div className="focus-options"><button className="text-button" onClick={() => { setQueueOpen(!queueOpen); setFocus(false); }}><ListMusic size={17} />播放队列 · {player.queue.length}</button><button className="text-button" onClick={() => player.setSleep(player.sleepUntil ? 0 : 30)}><Moon size={17} />{player.sleepUntil ? `${player.sleepRemaining} 分钟后暂停` : '30 分钟后暂停'}</button></div></div></div></section>}
+    {queueOpen && <aside className="queue-panel" aria-label="播放队列"><div className="queue-heading"><h2>播放队列 <small>{player.queue.length}</small></h2><IconButton label="关闭队列" onClick={() => setQueueOpen(false)}><X size={19} /></IconButton></div>{player.queue.length ? <><p className="queue-album">{currentWork?.title}</p><div className="queue-tracks">{player.queue.map((track, i) => <button key={track.path} className={i === player.index ? 'queue-track selected' : 'queue-track'} onClick={() => player.jump(i)}><span>{i === player.index && player.playing ? <span className="equalizer"><i /><i /><i /></span> : String(i + 1).padStart(2, '0')}</span><div><strong>{stripExtension(track.name)}</strong><small>{track.parent || '根目录'}</small></div>{i === player.index && <Volume2 size={15} />}</button>)}</div></> : <div className="inline-empty"><ListMusic size={34} /><p>开始播放后，音轨会出现在这里。</p></div>}</aside>}
+    <footer className="player-bar"><div className="now-playing">{currentWork ? <><button className="now-cover" onClick={() => setFocus(!focus)} aria-label="打开专注播放"><Cover work={currentWork} /><Expand size={17} /></button><div className="now-text"><button onClick={() => openWork(currentWork.id)}>{stripExtension(player.queue[player.index]?.name || currentWork.title)}</button><span>{currentWork.circle || currentWork.title}</span></div><IconButton label="收藏正在播放的作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={17} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></> : <><div className="idle-cover"><Music2 size={23} /></div><div className="now-text"><strong>未在播放</strong></div></>}</div><div className="player-center"><Transport player={player} /><SeekBar player={player} /></div><div className="player-options"><SelectMenu className="speed-select-menu" label="播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /><div className="sleep-control"><IconButton label={player.sleepUntil ? `睡眠定时：剩余 ${player.sleepRemaining} 分钟` : '睡眠定时'} active={!!player.sleepUntil} onClick={() => setSleepOpen(!sleepOpen)}><Moon size={17} /></IconButton>{sleepOpen && <div className="sleep-popover"><strong>睡眠定时</strong>{[0, 15, 30, 60, 90].map(minutes => <button key={minutes} onClick={() => { player.setSleep(minutes); setSleepOpen(false); }}>{minutes ? `${minutes} 分钟后暂停` : '关闭定时'}</button>)}{player.sleepUntil && <small>剩余约 {player.sleepRemaining} 分钟</small>}</div>}</div><IconButton label={player.settings.volume ? '静音' : '取消静音'} onClick={() => player.patchSettings({ volume: player.settings.volume ? 0 : .7 })}>{player.settings.volume ? <Volume2 size={18} /> : <VolumeX size={18} />}</IconButton><input className="volume-slider" type="range" aria-label="音量" min="0" max="1" step=".01" value={player.settings.volume} onChange={e => player.patchSettings({ volume: Number(e.target.value) })} style={{ '--progress': `${player.settings.volume * 100}%` } as CSSProperties} /><span className="control-divider" /><IconButton label="播放队列" active={queueOpen} onClick={() => setQueueOpen(!queueOpen)}><ListMusic size={19} /></IconButton><IconButton label="专注播放" disabled={!currentWork} active={focus} onClick={() => setFocus(!focus)}><Expand size={18} /></IconButton></div></footer>
+    {playlistDialog && api && <PlaylistDialog
+      key={`${playlistDialog.mode}-${playlistDialog.workId || playlistDialog.playlistId || playlistDialog.workIds?.join(',') || ''}`}
+      api={api} library={library}
+      work={playlistDialog.workId ? library.works.find(work => work.id === playlistDialog.workId) : null}
+      workIds={playlistDialog.workIds}
+      mode={playlistDialog.mode}
+      playlist={playlistDialog.playlistId ? library.playlists.find(item => item.id === playlistDialog.playlistId) : null}
+      onClose={() => setPlaylistDialog(null)} onChange={setLibrary}
+      onCreated={id => { if (playlistDialog.mode === 'create') navigate('playlist', id); }}
+      onDeleted={() => { const home: Page = { view: 'all', selected: null, playlistId: null }; historyRef.current = [home]; historyIndexRef.current = 0; applyPage(home); }}
+      notify={notify}
+    />}
+    {toast && <div className="toast" role="status"><span>{toast}</span><IconButton label="关闭提示" onClick={() => setToast('')}><X size={16} /></IconButton></div>}
+  </div>;
+}
+
+function WorkDetail({ work, api, player, onUpdate, notify, favorite, busy, run, onPlaylist, onTag }: { work: Work; api: LibraryAPI | null; player: Player; onUpdate: (work: Work) => void; notify: (message: string) => void; favorite: (work: Work) => Promise<void>; busy: string; run: (label: string, action: () => Promise<unknown>) => Promise<void>; onPlaylist: () => void; onTag: (tag: string) => void }) {
+  const [entries, setEntries] = useState<FileEntry[]>([]), [loading, setLoading] = useState(true), [error, setError] = useState('');
+  const [tab, setTab] = useState(work.audioCount ? 'audio' : work.videoCount ? 'video' : 'audio'), [folder, setFolder] = useState<string | null>(null), [match, setMatch] = useState(false), [rj, setRj] = useState(work.rjId || '');
+  const [preview, setPreview] = useState<{ title: string; text?: string; image?: string } | null>(null);
+  const closePreviewRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    let valid = true;
+    void api?.getEntries(work.id).then(items => { if (valid) { setEntries(items); setLoading(false); } }).catch(err => { if (valid) { setError(err.message); setLoading(false); } });
+    return () => { valid = false; };
+  }, [api, work.id]);
+  useEffect(() => { if (!preview) return; const previous = document.activeElement as HTMLElement; closePreviewRef.current?.focus(); const keydown = (event: KeyboardEvent) => { if (event.key === 'Escape') setPreview(null); if (event.key === 'Tab') { event.preventDefault(); closePreviewRef.current?.focus(); } }; window.addEventListener('keydown', keydown); return () => { window.removeEventListener('keydown', keydown); previous?.focus(); }; }, [preview]);
+  const tracks = entries.filter(entry => entry.type === 'audio');
+  const videos = entries.filter(entry => entry.type === 'video');
+  const shown = entries.filter(entry => tab === 'audio' || tab === 'video' ? entry.type === tab && (folder === null || entry.parent === folder || entry.path.startsWith(`${folder}/`)) : tab === 'images' ? entry.type === 'image' : entry.parent === (folder || ''));
+  const play = (entry?: FileEntry) => void player.start(work, entry, tab === 'audio' && shown.length ? shown : tracks);
+  const openEntry = async (entry: FileEntry) => {
+    if (entry.type === 'folder') { setFolder(entry.path); return; }
+    if (entry.type === 'audio') { play(entry); return; }
+    if (entry.type === 'video') { try { if (player.playing) player.toggle(); await api?.openVideo(work.id, entry.path); } catch (err) { notify((err as Error).message); } return; }
+    if (entry.type === 'image' && entry.url) { setPreview({ title: entry.name, image: entry.url }); return; }
+    if (entry.type === 'text') { try { const text = await api?.getText(work.id, entry.path); setPreview({ title: entry.name, text }); } catch (err) { notify((err as Error).message); } return; }
+    try { await api?.showInFolder(work.id, entry.path); } catch (err) { notify((err as Error).message); }
+  };
+  return <section className="detail-page"><div className="detail-hero"><div className="detail-cover-wrap"><Cover work={work} className="detail-cover" /><button className="cover-edit" onClick={() => void run('正在更新封面…', async () => { const updated = await api?.pickCover(work.id); if (updated) onUpdate(updated); })} disabled={!!busy}><FileImage size={15} />更换封面</button></div><div className="detail-info"><div className="detail-id"><span>{work.rjId || '本地作品'}</span><span className="small-badge">{work.metadataStatus === 'synced' ? '资料已匹配' : '本地收藏'}</span></div><h1>{work.title}</h1><p className="detail-circle">{work.circle || '未标注社团'}{work.cvs.length > 0 && <span>声优 · {work.cvs.join(' / ')}</span>}</p><div className="work-tags">{work.tags.map(tag => <button type="button" key={tag} title={`筛选标签：${tag}`} aria-label={`筛选标签：${tag}`} onClick={() => onTag(tag)}>{tag}</button>)}</div><p className="detail-summary">{[work.audioCount > 0 ? `${work.audioCount} 条音轨` : "", work.videoCount > 0 ? `${work.videoCount} 个视频` : ""].filter(Boolean).join(" · ")} <span>·</span> {work.formats.join(' / ') || '音频文件'} <span>·</span> {new Date(work.addedAt).toLocaleDateString('zh-CN')} 加入</p><div className="detail-actions"><button className="button button-primary" disabled={!tracks.length} onClick={() => play()}><Play size={17} fill="currentColor" />播放作品</button><button className={`button ${work.favorite ? 'favorited' : ''}`} onClick={() => void favorite(work)}><Heart size={17} fill={work.favorite ? 'currentColor' : 'none'} />{work.favorite ? '已收藏' : '收藏作品'}</button><button className="button" onClick={onPlaylist}><ListMusic size={17} />加入播放列表</button><IconButton label="在资源管理器中打开"  onClick={() => void api?.showInFolder(work.id).catch(err => notify(err.message))}><FolderOpen size={20} /></IconButton><IconButton label="匹配 DLsite 资料" disabled={!!busy} onClick={() => setMatch(!match)}><RefreshCw size={18} /></IconButton>{work.rjId?.startsWith('RJ') && <IconButton label="打开 DLsite 作品页" onClick={() => void api?.openDLsite(work.rjId!).catch(err => notify(err.message))}><ArrowUpRight size={20} /></IconButton>}</div>{match && <form className="match-form" onSubmit={event => { event.preventDefault(); void run('正在匹配 DLsite 资料…', async () => { if (!api) return; const id = rj.trim().toUpperCase(); if (!/^RJ\d{6,10}$/.test(id)) throw new Error('请输入有效的 RJ 编号，例如 RJ123456。'); onUpdate(await api.updateWork(work.id, { rjId: id })); onUpdate(await api.syncMetadata(work.id)); setMatch(false); notify('作品资料与封面已更新'); }); }}><label>DLsite 编号<input aria-label="DLsite 作品编号" value={rj} onChange={event => setRj(event.target.value)} placeholder="RJ123456" /></label><button className="button" disabled={!!busy}>匹配资料</button></form>}</div></div>
+    <div className="detail-tabs">{work.audioCount > 0 && <button className={tab === 'audio' ? 'selected' : ''} onClick={() => { setTab('audio'); setFolder(null); }}>音轨 <span>{tracks.length}</span></button>}{videos.length > 0 && <button className={tab === 'video' ? 'selected' : ''} onClick={() => { setTab('video'); setFolder(null); }}>视频 <span>{videos.length}</span></button>}<button className={tab === 'files' ? 'selected' : ''} onClick={() => { setTab('files'); setFolder(null); }}>全部文件</button><button className={tab === 'images' ? 'selected' : ''} onClick={() => { setTab('images'); setFolder(null); }}>图片</button><button className={tab === 'about' ? 'selected' : ''} onClick={() => setTab('about')}>作品信息</button></div>
+    {loading ? <div className="loading-state">正在读取作品文件…</div> : error ? <div className="inline-empty"><Folder size={32} /><h2>作品文件暂时无法读取</h2><p>{error}</p></div> : tab === 'about' ? <div className="work-about"><h2>关于这部作品</h2>{work.description && <p>{work.description}</p>}<dl><dt>本地路径</dt><dd>{work.path}</dd><dt>作品编号</dt><dd>{work.rjId || '未匹配'}</dd><dt>收录格式</dt><dd>{work.formats.join('、')}</dd></dl></div> : tab === 'images' ? shown.length ? <div className="image-grid">{shown.map(entry => <button key={entry.path} onClick={() => void openEntry(entry)}><img src={entry.url!} alt={entry.name} loading="lazy" /><span>{entry.name}</span></button>)}</div> : <div className="inline-empty"><FileImage size={32} /><h2>文件夹里没有图片</h2><p>作品封面也可以通过「更换封面」手动选择。</p></div> : <div className="file-browser"><FolderTree entries={entries} activePath={folder} onSelect={setFolder} mode={tab === 'audio' ? 'audio' : tab === 'video' ? 'video' : 'files'} /><div className="track-list"><div className="track-list-header"><span>{folder || (tab === 'audio' ? '全部音轨' : tab === 'video' ? '全部视频' : '作品根目录')}</span>{folder && tab === 'files' && <button className="text-button" onClick={() => setFolder(folder.includes('/') ? folder.slice(0, folder.lastIndexOf('/')) : null)}><ArrowLeft size={13} />上一级</button>}<span>{shown.length} 项</span></div>{shown.map((entry, i) => { const active = player.work?.id === work.id && player.queue[player.index]?.path === entry.path; return <button className={`track-row ${active ? 'selected' : ''}`} key={entry.path} onClick={() => void openEntry(entry)}><span className="track-number">{active && player.playing ? <span className="equalizer"><i /><i /><i /></span> : entry.type === 'audio' ? String(i + 1).padStart(2, '0') : entry.type === 'video' ? <Video size={18} /> : entry.type === 'folder' ? <Folder size={18} /> : entry.type === 'text' ? <FileText size={18} /> : entry.type === 'image' ? <FileImage size={18} /> : <File size={18} />}</span><span className="track-name"><strong>{entry.type === 'audio' ? stripExtension(entry.name) : entry.name}</strong>{entry.parent && <small>{entry.parent}</small>}</span><span className="track-format">{entry.extension.replace(/^\./, '').toUpperCase()}</span><span className="track-size">{entry.type !== 'folder' ? sizeLabel(entry.size) : ''}</span><span className="track-action">{entry.type === 'video' ? <ArrowUpRight size={16} /> : entry.type === 'audio' ? <Play size={15} /> : <ChevronRight size={16} />}</span></button>; })}{!shown.length && <div className="inline-empty"><Music2 size={28} /><p>这个文件夹里没有{tab === 'audio' ? '音轨' : tab === 'video' ? '视频' : '文件'}。</p></div>}</div></div>}
+    {preview && <div className="preview-backdrop" onClick={() => setPreview(null)}><section className={`preview-dialog ${preview.image ? 'image-preview' : ''}`} role="dialog" aria-modal="true" aria-label={preview.title} onClick={event => event.stopPropagation()}><header><h2>{preview.title}</h2><button ref={closePreviewRef} className="icon-button" aria-label="关闭预览" onClick={() => setPreview(null)}><X size={20} /></button></header>{preview.image ? <img src={preview.image} alt={preview.title} /> : <pre>{preview.text}</pre>}</section></div>}
+  </section>;
+}

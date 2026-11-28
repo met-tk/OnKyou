@@ -1,0 +1,34 @@
+'use strict';
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { prepareStorage, APP_ID } = require('../desktop/storage.cjs');
+
+test('portable / installed storage, ownership, test override and junction boundaries', () => {
+  fs.mkdirSync(path.join(__dirname, '..', 'test-results'), { recursive: true });
+  const base = fs.mkdtempSync(path.join(__dirname, '..', 'test-results', 'storage-'));
+  const appDir = path.join(base, 'app');
+  const local = path.join(base, 'local');
+  fs.mkdirSync(appDir); fs.mkdirSync(local);
+  const args = { packaged: true, executable: path.join(appDir, 'Otoha.exe'), projectRoot: base, localAppData: local };
+  assert.equal(prepareStorage({ ...args, override: path.join(base, 'ignored') }).dataDir, path.join(appDir, 'data'));
+  fs.writeFileSync(path.join(appDir, 'installed.json'), JSON.stringify({ appId: APP_ID, installed: true }));
+  const installed = prepareStorage(args);
+  assert.equal(installed.dataDir, path.join(local, 'Otoha'));
+  fs.writeFileSync(path.join(installed.dataDir, 'library.json'), 'preserve');
+  prepareStorage(args);
+  assert.equal(fs.readFileSync(path.join(installed.dataDir, 'library.json'), 'utf8'), 'preserve');
+  assert.equal(prepareStorage({ ...args, testMode: true, override: path.join(base, 'test') }).dataDir, path.join(base, 'test'));
+  fs.unlinkSync(path.join(installed.dataDir, '.otoha-owned'));
+  assert.throws(() => prepareStorage(args), /占用/);
+  fs.writeFileSync(path.join(installed.dataDir, '.otoha-owned'), 'another-app');
+  assert.throws(() => prepareStorage(args), /不属于/);
+  const external = path.join(base, 'media'); fs.mkdirSync(external);
+  fs.writeFileSync(path.join(external, 'original.wav'), 'unchanged');
+  const link = path.join(base, 'redirect'); fs.symlinkSync(external, link, 'junction');
+  assert.throws(() => prepareStorage({ ...args, testMode: true, override: link }), /联接/);
+  assert.equal(fs.readFileSync(path.join(external, 'original.wav'), 'utf8'), 'unchanged');
+  // 仅移除本测试创建的链接，不递归清理目标。
+  fs.unlinkSync(link);
+});

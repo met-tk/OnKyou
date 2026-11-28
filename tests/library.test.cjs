@@ -1,0 +1,405 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const os = require('node:os');
+const { LibraryStore, mediaUrl, dlsiteUrl, trustedUrl, within, parseFolderName } = require('../desktop/library.cjs');
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
+
+async function fixture(t, options = {}) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-test-'));
+  t.after(() => {
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(directory).startsWith('otoha-test-'));
+    return fs.rm(directory, { recursive: true, force: true });
+  });
+  const root = path.join(directory, '音声');
+  await fs.mkdir(root);
+  const write = async (relative, content = 'audio-fixture') => { const target = path.join(root, relative); await fs.mkdir(path.dirname(target), { recursive: true }); await fs.writeFile(target, content); return target; };
+  const store = new LibraryStore(path.join(directory, 'data'), options);
+  await store.init();
+  return { directory, root, write, store };
+}
+
+test('扫描编号作品与匿名作品：深层音轨自然排序、封面优先、嵌套根目录不重复', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('[RJ123456] 雨之声/WAV/track10.wav');
+  await write('[RJ123456] 雨之声/WAV/track2.wav');
+  await write('[RJ123456] 雨之声/cover.png', PNG);
+  await write('[RJ123456] 雨之声/artbook/page1.png', PNG);
+  await write('[RJ123456] 雨之声/readme.txt', '雨の音');
+  await write('没有编号/FLAC/01.flac');
+  await write('没有编号/MP3/01.mp3');
+  await write('.cache/RJ999999/ignored.mp3');
+  await write('cache/ignored.wav');
+  let library = await store.addRoot(root);
+  assert.equal(library.works.length, 2);
+  const work = library.works.find(item => item.rjId === 'RJ123456');
+  assert.equal(work.title, '雨之声');
+  assert.equal(work.audioCount, 2);
+  assert.equal(work.coverUrl, `${mediaUrl(work.id, 'cover.png')}?thumb=1`);
+  const entries = await store.getEntries(work.id);
+  assert.deepEqual(entries.filter(item => item.type === 'audio').map(item => item.path), ['WAV/track2.wav', 'WAV/track10.wav']);
+  assert.equal(await store.getText(work.id, 'readme.txt'), '雨の音');
+  library = await store.addRoot(path.join(root, '[RJ123456] 雨之声'));
+  assert.equal(library.works.length, 2);
+  library = await store.addRoot(root);
+  assert.equal(library.roots.length, 2);
+  library = await store.rescan();
+  assert.equal(library.works.length, 2);
+});
+
+test('规范目录名提取社团与 CV，保留作品名内的普通标签', async t => {
+  assert.deepEqual(parseFolderName('(全年龄)[雨音社][RJ123456] 雨の夜 (CV. 雨声 / 星声)'), { title: '雨の夜', rjId: 'RJ123456', circle: '雨音社', cvs: ['雨声', '星声'] });
+  assert.deepEqual(parseFolderName('[雨音社][RJ123456]【雨音】雨の夜（CV：雨声）'), { title: '【雨音】雨の夜', rjId: 'RJ123456', circle: '雨音社', cvs: ['雨声'] });
+  assert.equal(parseFolderName('【雨声】森林的一天').title, '【雨声】森林的一天');
+  assert.equal(parseFolderName('收藏版 [RJ123456] 雨之声').title, '收藏版  雨之声');
+  const { root, write, store } = await fixture(t);
+  await write('(全年龄)[雨音社][RJ123456] 雨の夜 (CV. 雨声)/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  assert.equal(work.title, '雨の夜');
+  assert.equal(work.circle, '雨音社');
+  assert.deepEqual(work.cvs, ['雨声']);
+  await store.updateWork(work.id, { title: '我的雨声' });
+  assert.equal((await store.rescan()).works[0].title, '我的雨声');
+});
+
+test('收藏、手工信息、封面与播放位置跨重启保存；移出根目录不删除源文件', async t => {
+  const { root, write, store, directory } = await fixture(t);
+  const audio = await write('RJ123456/01.mp3');
+  const cover = await write('chosen.png', PNG);
+  let library = await store.addRoot(root);
+  const work = library.works[0];
+  await store.updateWork(work.id, { favorite: true, title: '我的雨夜', rjId: 'RJ654321', lastPlayedAt: '2026-11-28T00:00:00Z' });
+  await store.setCover(work.id, cover);
+  await store.saveSettings({ volume: 0.42, playbackRate: 1.25, playback: { workId: work.id, trackPath: '01.mp3', currentTime: 12.5 }, theme: 'light-pink' });
+  const restored = new LibraryStore(path.join(directory, 'data'));
+  library = await restored.init();
+  assert.equal(library.works[0].favorite, true);
+  assert.equal(library.works[0].title, '我的雨夜');
+  assert.equal(library.works[0].rjId, 'RJ654321');
+  assert.match(library.works[0].coverUrl, /^oto-media:\/\/cover\//);
+  assert.equal(library.settings.playback.currentTime, 12.5);
+  assert.equal(library.settings.volume, 0.42);
+  assert.equal(library.settings.theme, 'light-pink');
+  assert.ok(!Object.keys(library.works[0]).some(key => key.startsWith('_')));
+  await restored.removeRoot(library.roots[0].id);
+  assert.equal(restored.getLibrary().works.length, 0);
+  assert.equal(restored.getLibrary().settings.playback, null);
+  assert.equal(await fs.readFile(audio, 'utf8'), 'audio-fixture');
+  await assert.rejects(restored.resolveMedia(mediaUrl(work.id, '01.mp3')), /不在音声库/);
+});
+
+test('新用户默认暗粉，旧外观设置保留对应配色，错误主题被拒绝', async t => {
+  const { store, directory } = await fixture(t);
+  assert.equal(store.getLibrary().settings.theme, 'dark-pink');
+  await assert.rejects(store.saveSettings({ theme: 'neon' }), /主题无效/);
+  const file = path.join(directory, 'data', 'library.json');
+  const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+  saved.settings.theme = 'dark';
+  await fs.writeFile(file, JSON.stringify(saved));
+  const formerDark = new LibraryStore(path.join(directory, 'data'));
+  assert.equal((await formerDark.init()).settings.theme, 'dark-green');
+  saved.settings.theme = 'light';
+  await fs.writeFile(file, JSON.stringify(saved));
+  const formerLight = new LibraryStore(path.join(directory, 'data'));
+  assert.equal((await formerLight.init()).settings.theme, 'light-ivory');
+});
+
+test('先添加子目录再添加父目录，匿名作品详情不重复收录子目录音频', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('RJ123456/01.mp3');
+  await write('01.wav');
+  await store.addRoot(path.join(root, 'RJ123456'));
+  const library = await store.addRoot(root);
+  assert.equal(library.works.length, 2);
+  const anonymous = library.works.find(work => !work.rjId);
+  const files = await store.getEntries(anonymous.id);
+  assert.deepEqual(files.filter(entry => entry.type === 'audio').map(entry => entry.path), ['01.wav']);
+});
+
+test('单独导入没有编号的作品时，WAV 与 MP3 格式文件夹归为同一作品', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('WAV/01.wav');
+  await write('MP3/01.mp3');
+  const library = await store.addRoot(root);
+  assert.equal(library.works.length, 1);
+  assert.equal(library.works[0].audioCount, 2);
+  assert.deepEqual(library.works[0].formats, ['MP3', 'WAV']);
+});
+
+test('媒体请求只能访问登记的音频与图片，支持 Range 与 HEAD', async t => {
+  const { root, write, store, directory } = await fixture(t);
+  await write('RJ123456/01.mp3', '0123456789');
+  await write('RJ123456/readme.txt', '私密文本');
+  const library = await store.addRoot(root);
+  const work = library.works[0];
+  await fs.writeFile(path.join(directory, 'secret.txt'), 'outside');
+  await assert.rejects(store.getText(work.id, '../../secret.txt'), /文件夹以外/);
+  await assert.rejects(store.getText(work.id, '..\\secret.txt'), /路径无效/);
+  await assert.rejects(store.getText(work.id, 'C:/Windows/win.ini'), /路径无效/);
+  await assert.rejects(store.resolveMedia(mediaUrl(work.id, 'readme.txt')), /未登记/);
+  await write('RJ123456/late.mp3');
+  await assert.rejects(store.resolveMedia(mediaUrl(work.id, 'late.mp3')), /未登记/);
+  await assert.rejects(store.resolveMedia(`oto-media://work/${work.id}/%2e%2e%2fsecret.txt`), /无效媒体路径/);
+  const url = mediaUrl(work.id, '01.mp3');
+  const response = await store.mediaResponse(new Request(url, { headers: { Range: 'bytes=2-5' } }));
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 2-5/10');
+  assert.equal(await response.text(), '2345');
+  const suffix = await store.mediaResponse(new Request(url, { headers: { Range: 'bytes=-3' } }));
+  assert.equal(await suffix.text(), '789');
+  const invalid = await store.mediaResponse(new Request(url, { headers: { Range: 'bytes=40-' } }));
+  assert.equal(invalid.status, 416);
+  const head = await store.mediaResponse(new Request(url, { method: 'HEAD' }));
+  assert.equal(head.headers.get('content-length'), '10');
+  assert.equal(await head.text(), '');
+  assert.equal(within(root, root + '-sibling'), false);
+  await fs.unlink(path.join(work.path, '01.mp3'));
+  assert.equal((await store.mediaResponse(new Request(url))).status, 404);
+});
+
+test('纯 MP4 作品和混合媒体作品都会入库，视频只从已登记路径播放', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('RJ234567/movie.mp4', '0123456789');
+  await write('RJ345678/01.mp3', 'audio');
+  await write('RJ345678/bonus.mp4', 'video');
+  const library = await store.addRoot(root);
+  assert.equal(library.works.length, 2);
+  const videoOnly = library.works.find(work => work.rjId === 'RJ234567');
+  assert.equal(videoOnly.audioCount, 0);
+  assert.equal(videoOnly.videoCount, 1);
+  assert.deepEqual(videoOnly.formats, ['MP4']);
+  const mixed = library.works.find(work => work.rjId === 'RJ345678');
+  assert.equal(mixed.audioCount, 1);
+  assert.equal(mixed.videoCount, 1);
+  const entry = (await store.getEntries(videoOnly.id)).find(item => item.type === 'video');
+  assert.equal(entry.url, mediaUrl(videoOnly.id, 'movie.mp4'));
+  const response = await store.mediaResponse(new Request(entry.url, { headers: { Range: 'bytes=3-6' } }));
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-type'), 'video/mp4');
+  assert.equal(await response.text(), '3456');
+  await assert.rejects(store.registeredPath(videoOnly.id, 'movie.mp4', ['audio']), /未登记/);
+  await write('RJ234567/unindexed.mp4', 'private');
+  await assert.rejects(store.resolveMedia(mediaUrl(videoOnly.id, 'unindexed.mp4')), /未登记/);
+  assert.equal((await store.mediaResponse(new Request(mediaUrl(videoOnly.id, '../secret.mp4')))).status, 404);
+});
+
+test('批量 DLsite 匹配只接受唯一且名称吻合的候选，已同步作品和模糊候选保持原状', async t => {
+  const calls = [];
+  const searchCard = (id, title, circle = '音声社') => `<li data-list_item_product_id="${id}"><dd class="work_name"><a>${title}</a></dd><dd class="maker_name"><a>${circle}</a></dd></li>`;
+  const { root, write, store } = await fixture(t, { fetch: async url => {
+    calls.push(url);
+    if (url.includes('/fsr/ajax/')) {
+      if (url.includes(encodeURIComponent('唯一的雨夜'))) return Response.json({ search_result: '<li data-list_item_product_id="RJ234567"><dt class="work_name"><a>唯一的雨夜</a></dt><ul><li>特典</li></ul><dd class="maker_name"><a>音声社</a></dd></li>' });
+      if (url.includes(encodeURIComponent('相同的作品'))) return Response.json({ search_result: searchCard('RJ345678', '相同的作品') + searchCard('RJ456789', '相同的作品') });
+      if (url.includes(encodeURIComponent('圈名冲突'))) return Response.json({ search_result: searchCard('RJ567890', '圈名冲突', '错误社团') });
+      if (url.includes(encodeURIComponent('失败的候选'))) return Response.json({ search_result: searchCard('RJ789012', '失败的候选') });
+      if (url.includes(encodeURIComponent('分页候选'))) return Response.json({ search_result: searchCard('RJ890123', '分页候选'), page_info: { count: 31, last_indice: 30 } });
+      if (url.includes(encodeURIComponent('资料冲突'))) return Response.json({ search_result: searchCard('RJ901234', '资料冲突') });
+      return Response.json({ search_result: '' });
+    }
+    const requestedId = new URL(url).searchParams.get('workno') || new URL(url).searchParams.get('product_id');
+    if (requestedId === 'RJ123456') return Response.json([{ product_id: requestedId, work_name: '已有资料', maker_name: '社团' }]);
+    if (requestedId === 'RJ234567') return Response.json([{ product_id: requestedId, work_name: '唯一的雨夜', maker_name: '音声社' }]);
+    if (requestedId === 'RJ901234') return Response.json([{ product_id: requestedId, work_name: '另一部作品', maker_name: '音声社' }]);
+    throw new Error('offline');
+  } });
+  for (const folder of ['RJ123456', '唯一的雨夜', '相同的作品', '圈名冲突', '失败的候选', '分页候选', '资料冲突', 'RJ678901']) await write(`${folder}/01.mp3`);
+  const library = await store.addRoot(root);
+  const byTitle = title => library.works.find(work => work.title === title);
+  const synced = byTitle('RJ123456');
+  await store.syncMetadata(synced.id);
+  await store.updateWork(synced.id, { title: '自定义标题' });
+  const conflict = byTitle('圈名冲突');
+  store.work(conflict.id).circle = '正确社团';
+  const failedCandidate = byTitle('失败的候选');
+  await store.updateWork(failedCandidate.id, { favorite: true });
+  const progress = [];
+  const result = await store.batchSyncMetadata(value => progress.push(value));
+  assert.deepEqual({ total: result.total, matched: result.matched, skipped: result.skipped, failed: result.failed }, { total: 8, matched: 1, skipped: 4, failed: 3 });
+  assert.equal(progress.at(-1).processed, 8);
+  assert.equal(store.work(synced.id).title, '自定义标题');
+  assert.equal(store.work(byTitle('唯一的雨夜').id).rjId, 'RJ234567');
+  assert.equal(store.work(byTitle('唯一的雨夜').id).metadataStatus, 'synced');
+  assert.equal(store.work(byTitle('相同的作品').id).rjId, null);
+  assert.equal(store.work(conflict.id).rjId, null);
+  assert.equal(store.work(conflict.id).circle, '正确社团');
+  assert.equal(store.work(byTitle('分页候选').id).rjId, null);
+  assert.equal(store.work(byTitle('资料冲突').id).rjId, null);
+  assert.equal(store.work(failedCandidate.id).rjId, null);
+  assert.equal(store.work(failedCandidate.id).metadataStatus, 'local');
+  assert.equal(store.work(failedCandidate.id).favorite, true);
+  assert.equal(store.work(failedCandidate.id).title, '失败的候选');
+  assert.equal(store.work(byTitle('RJ678901').id).title, 'RJ678901');
+  assert.equal(result.failures.length, 3);
+  assert.ok(calls.every(url => url.startsWith('https://www.dlsite.com/')));
+  assert.equal(calls.some(url => url.includes('RJ123456') && calls.indexOf(url) > 0), false);
+});
+
+test('标题搜索期间手工关联 RJ 不会被批量匹配覆盖', async t => {
+  let releaseSearch;
+  let searchStarted;
+  const started = new Promise(resolve => { searchStarted = resolve; });
+  const { root, write, store } = await fixture(t, { fetch: async url => {
+    if (url.includes('/fsr/ajax/')) {
+      searchStarted();
+      return new Promise(resolve => { releaseSearch = () => resolve(Response.json({ search_result: '<li data-list_item_product_id="RJ234567"><dd class="work_name"><a>唯一的雨夜</a></dd></li>' })); });
+    }
+    throw new Error('不应请求候选作品资料');
+  } });
+  await write('唯一的雨夜/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  const batch = store.batchSyncMetadata();
+  await started;
+  await store.updateWork(work.id, { rjId: 'RJ345678' });
+  releaseSearch();
+  const result = await batch;
+  assert.equal(result.skipped, 1);
+  assert.equal(result.matched, 0);
+  assert.equal(store.work(work.id).rjId, 'RJ345678');
+});
+
+test('扫描忽略 junction；扫描后替换路径也不能穿过目录联接', async t => {
+  const { root, write, store, directory } = await fixture(t);
+  await write('RJ123456/tracks/01.mp3');
+  const outside = path.join(directory, 'outside');
+  await fs.mkdir(outside);
+  await fs.writeFile(path.join(outside, '01.mp3'), 'private');
+  try { await fs.symlink(outside, path.join(root, 'linked'), process.platform === 'win32' ? 'junction' : 'dir'); }
+  catch (error) { if (error.code === 'EPERM') { t.skip('当前运行账户没有创建链接权限'); return; } throw error; }
+  const library = await store.addRoot(root);
+  assert.equal(library.works.length, 1);
+  const work = library.works[0];
+  await fs.rename(path.join(work.path, 'tracks'), path.join(work.path, 'old-tracks'));
+  await fs.symlink(outside, path.join(work.path, 'tracks'), process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(store.resolveMedia(mediaUrl(work.id, 'tracks/01.mp3')), /符号链接|目录联接/);
+});
+
+test('DLsite JSON 数组资料、可信封面和手工标题共存', async t => {
+  const calls = [];
+  const { root, write, store } = await fixture(t, { fetch: async url => {
+    calls.push(url);
+    if (url.includes('product.json')) return Response.json([{ product_id: 'RJ123456', work_name: '雨の夜', maker_name: '音の庭', creaters: { voice_by: [{ name: '雨音' }] }, genres_replaced: [{ name: '癒し' }], intro_s: '雨音<br>深呼吸', image_main: { url: '//img.dlsite.jp/a.jpg' } }]);
+    return new Response(PNG);
+  } });
+  await write('RJ123456/01.wav');
+  const work = (await store.addRoot(root)).works[0];
+  let updated = await store.syncMetadata(work.id);
+  assert.equal(updated.title, '雨の夜');
+  assert.equal(updated.circle, '音の庭');
+  assert.deepEqual(updated.cvs, ['雨音']);
+  assert.deepEqual(updated.tags, ['癒し']);
+  assert.equal(updated.description, '雨音\n深呼吸');
+  assert.equal(updated.metadataStatus, 'synced');
+  assert.match(updated.coverUrl, /^oto-media:\/\/cover/);
+  assert.equal(calls.length, 2);
+  const media = await store.mediaResponse(new Request(updated.coverUrl));
+  assert.equal(media.status, 200);
+  assert.equal(media.headers.get('content-type'), 'image/png');
+  assert.deepEqual(Buffer.from(await media.arrayBuffer()), PNG);
+  await store.updateWork(work.id, { title: '我的标题' });
+  updated = await store.syncMetadata(work.id);
+  assert.equal(updated.title, '我的标题');
+});
+
+test('DLsite 接口回退、错误图片域名被拒绝、失败不会阻断本地作品', async t => {
+  let failure = false;
+  const calls = [];
+  const { root, write, store } = await fixture(t, { fetch: async url => {
+    calls.push(url);
+    if (failure) throw new Error('offline');
+    if (url.includes('product.json')) return new Response('unavailable', { status: 503 });
+    return Response.json({ RJ123456: { work_name: '回退资料', image_main: 'https://evil.example/cover.png' } });
+  } });
+  await write('RJ123456/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  assert.equal((await store.syncMetadata(work.id)).title, '回退资料');
+  assert.equal(calls.length, 2);
+  assert.equal(store.getLibrary().warnings.length, 1);
+  failure = true;
+  await assert.rejects(store.syncMetadata(work.id), /暂时无法获取/);
+  assert.equal(store.getLibrary().works[0].metadataStatus, 'error');
+  assert.equal((await store.getEntries(work.id)).length, 1);
+  assert.equal(dlsiteUrl('rj123456'), 'https://www.dlsite.com/maniax/work/=/product_id/RJ123456.html');
+  assert.throws(() => dlsiteUrl('https://example.com'), /编号无效/);
+  assert.throws(() => trustedUrl('https://dlsite.com.evil.example/a.jpg'), /官方资料/);
+  assert.throws(() => trustedUrl('http://img.dlsite.jp/a.jpg'), /官方资料/);
+});
+
+test('文本大小和设置边界均校验', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('RJ123456/01.mp3');
+  await write('RJ123456/large.txt', Buffer.alloc(1024 * 1024 + 1));
+  const work = (await store.addRoot(root)).works[0];
+  await assert.rejects(store.getText(work.id, 'large.txt'), /超过 1 MB/);
+  await assert.rejects(store.saveSettings({ volume: 2 }), /超出范围/);
+  await assert.rejects(store.saveSettings({ playback: { workId: work.id, trackPath: '../secret.mp3', currentTime: 10 } }), /文件夹以外/);
+  await assert.rejects(store.updateWork(work.id, { rjId: 'bad' }), /有效作品编号/);
+  await assert.rejects(store.updateWork(work.id, { favorite: true, rjId: 'bad' }), /有效作品编号/);
+  assert.equal(store.getLibrary().works[0].favorite, false);
+});
+
+test('离线文件夹保留收藏，重连后恢复索引；并发写入始终留下完整 JSON', async t => {
+  const { root, write, store, directory } = await fixture(t);
+  await write('RJ123456/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  await store.updateWork(work.id, { favorite: true });
+  const moved = path.join(directory, 'offline');
+  await fs.rename(root, moved);
+  let library = await store.rescan();
+  assert.equal(library.works[0].favorite, true);
+  assert.ok(library.roots[0].error);
+  await assert.rejects(store.getEntries(work.id), /已移动或无法访问/);
+  await fs.rename(moved, root);
+  library = await store.rescan();
+  assert.equal(library.roots[0].error, undefined);
+  assert.equal((await store.getEntries(work.id)).length, 1);
+  await Promise.all(Array.from({ length: 15 }, (_, index) => store.saveSettings({ volume: index / 20 })));
+  const saved = JSON.parse(await fs.readFile(store.stateFile, 'utf8'));
+  assert.equal(saved.settings.volume, 0.7);
+  assert.equal(saved.works[0].favorite, true);
+  assert.ok(!(await fs.readdir(store.dataDir)).some(name => name.endsWith('.tmp')));
+});
+
+test('元数据拒绝错误作品、超大响应和跨域重定向', async t => {
+  let mode = 'wrong-id';
+  const calls = [];
+  const { root, write, store } = await fixture(t, { fetch: async url => {
+    calls.push(url);
+    if (mode === 'wrong-id') return Response.json([{ product_id: 'RJ999999', work_name: '不相干作品' }]);
+    if (mode === 'oversized') return new Response('[]', { headers: { 'Content-Length': String(3 * 1024 * 1024) } });
+    return new Response(null, { status: 302, headers: { Location: 'https://evil.example/metadata' } });
+  } });
+  await write('RJ123456/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  for (const scenario of ['wrong-id', 'oversized', 'redirect']) {
+    mode = scenario;
+    await assert.rejects(store.syncMetadata(work.id), /暂时无法获取/);
+    assert.equal(store.getLibrary().works[0].title, 'RJ123456');
+  }
+  assert.ok(calls.every(url => url.startsWith('https://www.dlsite.com/')));
+});
+
+test('下载封面期间更改 RJ 关联不会写入旧作品资料', async t => {
+  let finishImage;
+  let imageStarted;
+  const started = new Promise(resolve => { imageStarted = resolve; });
+  const { root, write, store } = await fixture(t, { fetch: async url => {
+    if (url.includes('product.json')) return Response.json([{ product_id: 'RJ123456', work_name: '旧作品标题', image_main: { url: '//img.dlsite.jp/a.jpg' } }]);
+    imageStarted();
+    return new Promise(resolve => { finishImage = () => resolve(new Response(PNG)); });
+  } });
+  await write('RJ123456/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  const synchronizing = store.syncMetadata(work.id);
+  await started;
+  await store.updateWork(work.id, { rjId: 'RJ654321' });
+  finishImage();
+  await assert.rejects(synchronizing, /请求期间已更改/);
+  assert.equal(store.getLibrary().works[0].rjId, 'RJ654321');
+  assert.equal(store.getLibrary().works[0].title, 'RJ123456');
+  assert.equal(store.getLibrary().works[0].coverUrl, null);
+});

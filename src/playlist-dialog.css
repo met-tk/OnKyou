@@ -1,0 +1,234 @@
+.playlist-dialog-backdrop {
+  position: fixed;
+  inset: 31px 0 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 22px;
+  background: #100d13d9;
+}
+
+.playlist-dialog {
+  width: min(450px, 100%);
+  max-height: min(680px, calc(100vh - 75px));
+  overflow: auto;
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 22px 70px #0007;
+}
+
+.playlist-dialog-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 22px 25px 19px;
+  border-bottom: 1px solid var(--line);
+}
+
+.playlist-dialog-icon {
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border-radius: 8px;
+  color: var(--accent);
+  background: var(--selected);
+}
+
+.playlist-dialog-head > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.playlist-dialog-head h2 {
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 550;
+}
+
+.playlist-dialog-head p {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.playlist-dialog-content {
+  padding: 22px 25px 25px;
+}
+
+.playlist-dialog-note {
+  color: var(--secondary);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.playlist-dialog-list {
+  display: grid;
+  gap: 6px;
+  max-height: 300px;
+  overflow: auto;
+  margin: 17px -4px 14px;
+  padding: 0 4px;
+}
+
+.playlist-dialog-choice {
+  width: 100%;
+  min-height: 55px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  text-align: left;
+  background: var(--bg);
+}
+
+.playlist-dialog-choice:hover:not(:disabled),
+.playlist-dialog-choice.selected {
+  background: var(--selected);
+}
+
+.playlist-dialog-check {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  border: 1px solid var(--scroll);
+  border-radius: 5px;
+  color: var(--ink);
+}
+
+.playlist-dialog-choice.selected .playlist-dialog-check {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.playlist-dialog-choice-text {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.playlist-dialog-choice-text strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.playlist-dialog-choice-text small {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.playlist-dialog-empty {
+  margin: 22px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.playlist-dialog-add {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 42px;
+  margin-top: 8px;
+  padding: 0 12px;
+  border: 1px dashed var(--scroll);
+  border-radius: 7px;
+  color: var(--accent);
+  font-size: 12px;
+  text-align: left;
+}
+
+.playlist-dialog-add:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.playlist-dialog-form label,
+.playlist-dialog-create label {
+  display: block;
+  margin: 22px 0 8px;
+  color: var(--secondary);
+  font-size: 11px;
+}
+
+.playlist-dialog-form input,
+.playlist-dialog-create input {
+  min-width: 0;
+  width: 100%;
+  height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.playlist-dialog-form input:focus,
+.playlist-dialog-create input:focus {
+  border-color: var(--accent);
+}
+
+.playlist-dialog-create {
+  margin-top: 15px;
+  padding-top: 2px;
+  border-top: 1px solid var(--line);
+}
+
+.playlist-dialog-create label { margin-top: 15px; }
+.playlist-dialog-create-row { display: flex; gap: 9px; }
+.playlist-dialog-create-row .button { flex: 0 0 auto; }
+.playlist-dialog-create .text-button { margin-top: 9px; }
+
+.playlist-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 25px;
+}
+
+.playlist-dialog-warning {
+  margin-bottom: 9px;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.playlist-dialog-danger {
+  color: var(--danger);
+}
+
+.playlist-dialog-danger:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--danger);
+}
+
+.playlist-dialog-error {
+  margin: 0 25px 23px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+@media (max-width: 500px) {
+  .playlist-dialog-backdrop { padding: 12px; }
+  .playlist-dialog-head { padding: 17px; }
+  .playlist-dialog-content { padding: 17px; }
+  .playlist-dialog-create-row { flex-direction: column; }
+}

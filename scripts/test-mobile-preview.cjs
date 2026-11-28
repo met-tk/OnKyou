@@ -1,0 +1,195 @@
+'use strict';
+
+// Browser-level regression for the Android UI. Uses a synthetic native bridge;
+// no real library, paired device, or network service is touched.
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const fs = require('node:fs/promises');
+const { chromium } = require('playwright');
+
+const root = path.resolve(__dirname, '..');
+const mobile = path.join(root, 'mobile');
+const output = path.join(root, 'test-results');
+const url = 'http://127.0.0.1:5176/';
+const workId = 'a'.repeat(24);
+const otherId = 'b'.repeat(24);
+const trackId = 'c'.repeat(24);
+const videoId = 'd'.repeat(24);
+const work = {
+  id: workId, title: '测试音声', rjId: 'RJ123456', circle: '测试社团', cvs: ['声优甲', '声优乙'],
+  tags: ['ASMR', '睡眠'], description: '', coverUrl: null, audioCount: 1, videoCount: 1,
+  formats: ['WAV', 'MP4'], addedAt: '2026-01-01T00:00:00Z', modifiedAt: '2026-01-01T00:00:00Z', favorite: false,
+};
+const fixture = {
+  library: { revision: 1, works: [work, { ...work, id: otherId, title: '另一部作品', cvs: [], tags: ['剧情'], audioCount: 0, videoCount: 0 }], playlists: [{ id: 'late-night', name: '深夜收藏', workIds: [workId] }] },
+  entries: [
+    { id: 'e'.repeat(24), path: '第一章', name: '第一章', parent: '', type: 'folder', size: 0, extension: '', url: null },
+    { id: 'f'.repeat(24), path: '第一章/夜晚', name: '夜晚', parent: '第一章', type: 'folder', size: 0, extension: '', url: null },
+    { id: trackId, path: '第一章/夜晚/01.wav', name: '01.wav', parent: '第一章/夜晚', type: 'audio', size: 100, extension: '.wav', url: `/v1/works/${workId}/tracks/${trackId}` },
+    { id: videoId, path: '第一章/夜晚/特典.mp4', name: '特典.mp4', parent: '第一章/夜晚', type: 'video', size: 200, extension: '.mp4', url: `/v1/works/${workId}/videos/${videoId}` },
+  ],
+  playback: { workId, entryId: trackId, title: '01', artist: '测试社团', coverPath: null, playing: true, error: null, positionMs: 15000, durationMs: 60000, index: 0, count: 1, repeatMode: 0 },
+};
+
+async function ready() {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    try { if ((await fetch(url)).ok) return; } catch {}
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  throw new Error('Mobile Vite preview did not start.');
+}
+
+(async () => {
+  const server = spawn(process.execPath, [path.join(mobile, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '127.0.0.1', '--port', '5176', '--strictPort'], {
+    cwd: mobile, stdio: 'ignore', windowsHide: true,
+  });
+  let browser;
+  try {
+    await ready();
+    await fs.mkdir(output, { recursive: true });
+    browser = await chromium.launch({ headless: true, executablePath: 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe' });
+    for (const width of [390, 360, 320]) {
+      const page = await browser.newPage({ viewport: { width, height: width === 320 ? 568 : 844 }, deviceScaleFactor: 1 });
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await page.addInitScript(data => {
+        window.androidBridge = {};
+        window.__controls = [];
+        window.__minimized = false;
+        const names = ['getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener', 'openVideo', 'play', 'control', 'disconnect', 'pair', 'scan', 'minimize'];
+        window.Capacitor = {
+          PluginHeaders: [{ name: 'OtohaMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
+          nativePromise: async (_plugin, method, options) => {
+            if (method === 'getPairing') return { pairing: { host: '192.168.1.2', port: 38271, deviceId: 'test-device' } };
+            if (method === 'request') {
+              if (options.path === '/v1/library') return { data: data.library };
+              if (options.path === `/v1/works/${data.playback.workId}/entries`) return { data: { entries: data.entries } };
+              return { data: { entries: [] } };
+            }
+            if (method === 'getPlayback') return data.playback;
+            if (method === 'openVideo') { window.__videoOpened = options.path; return {}; }
+            if (method === 'control') { window.__controls.push(options); return {}; }
+            if (method === 'minimize') { window.__minimized = true; return {}; }
+            if (method === 'image') return { fileUri: '' };
+            return {};
+          },
+          nativeCallback: async () => 'test-listener',
+        };
+      }, fixture);
+      await page.goto(url, { waitUntil: 'networkidle' });
+      await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
+      assert.equal(await page.locator('.library-screen .brand-lockup, .library-screen img[src="/icon.png"]').count(), 0, 'library must not repeat app branding');
+      assert.equal(await page.locator('.work-card').count(), 2);
+      assert.match(await page.locator('.work-card').first().innerText(), /声优甲/);
+      await page.screenshot({ path: path.join(output, `mobile-library-${width}.png`) });
+      await page.getByRole('button', { name: '浏览播放列表' }).click();
+      await page.getByRole('dialog', { name: '播放列表' }).waitFor();
+      await page.waitForTimeout(400);
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '关闭播放列表', 'drawer must receive focus');
+      assert.equal(await page.locator('.library-screen').evaluate(element => element.inert), true, 'background must be inert while drawer is open');
+      await page.screenshot({ path: path.join(output, `mobile-playlists-${width}.png`) });
+      await page.getByRole('dialog', { name: '播放列表' }).getByRole('button', { name: /深夜收藏/ }).click();
+      await page.getByRole('heading', { name: '深夜收藏', exact: true }).waitFor();
+      assert.equal(await page.locator('.work-card').count(), 1);
+      assert.equal(await page.locator('.library-screen').evaluate(element => element.inert), false, 'drawer close must restore background focusability');
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '浏览播放列表', 'drawer close must restore trigger focus');
+      await page.getByRole('button', { name: '浏览播放列表' }).click();
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      assert.equal(await page.getByRole('dialog', { name: '播放列表' }).count(), 0, 'back must close the drawer first');
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '浏览播放列表');
+      await page.getByRole('button', { name: '浏览播放列表' }).click();
+      await page.getByRole('dialog', { name: '播放列表' }).getByRole('button', { name: /全部作品/ }).click();
+      assert.equal(await page.locator('.work-card').count(), 2);
+      await page.evaluate(() => {
+        const spacer = document.createElement('div');
+        spacer.id = 'preview-scroll-spacer';
+        spacer.style.height = '1800px';
+        document.querySelector('.library-screen').append(spacer);
+        window.scrollTo(0, 620);
+      });
+      const toolbar = await page.locator('.library-toolbar').boundingBox();
+      const search = await page.locator('.search-field').boundingBox();
+      const playlists = await page.locator('.playlist-trigger').boundingBox();
+      assert(toolbar && search && playlists && toolbar.y >= -1 && toolbar.y < 2, 'search toolbar must stay at the top while scrolling');
+      assert(Math.abs(search.y - playlists.y) <= 1, 'search and playlist trigger must share a row');
+      assert(search.width >= (width === 320 ? 210 : 240), `search field too narrow at ${width}px`);
+      await page.evaluate(() => { document.querySelector('#preview-scroll-spacer').remove(); window.scrollTo(0, 0); });
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('heading', { name: '外观主题' }).waitFor();
+      assert.equal(await page.locator('.theme-choice').count(), 6);
+      await page.screenshot({ path: path.join(output, `mobile-settings-dark-${width}.png`) });
+      for (const [name, id] of [['夜蓝', 'night-blue'], ['墨绿', 'ink-green'], ['亮粉', 'light-pink'], ['雾蓝', 'mist-blue'], ['米白', 'warm-cream'], ['暗粉', 'dark-pink']]) {
+        await page.getByRole('button', { name: new RegExp(`主题：${name}$`) }).click();
+        assert.equal(await page.locator('html').getAttribute('data-theme'), id);
+        const colors = await page.evaluate(() => ({
+          canvas: getComputedStyle(document.documentElement).getPropertyValue('--canvas').trim(),
+          meta: document.querySelector('meta[name="theme-color"]').content,
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        }));
+        assert.equal(colors.meta, colors.canvas, `${id} system bar color does not match the theme`);
+        assert(colors.overflow <= 1, `${id} has horizontal overflow at ${width}px`);
+        if (width === 390) await page.screenshot({ path: path.join(output, `mobile-settings-${id}-${width}.png`) });
+      }
+      await page.getByRole('button', { name: '亮色主题：亮粉' }).click();
+      assert.equal(await page.locator('html').getAttribute('data-theme'), 'light-pink');
+      assert.equal(await page.locator('meta[name="theme-color"]').getAttribute('content'), '#f5eff2');
+      await page.screenshot({ path: path.join(output, `mobile-settings-light-${width}.png`) });
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
+      assert.equal(await page.locator('html').getAttribute('data-theme'), 'light-pink', 'theme must survive restart');
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('button', { name: '暗色主题：暗粉' }).click();
+      await page.getByRole('button', { name: '音声库', exact: true }).last().click();
+      await page.locator('.work-card').first().click();
+      await page.getByRole('button', { name: '#ASMR' }).click();
+      assert.equal(await page.locator('.work-card').count(), 1, 'tag filter must keep only exact matches');
+      await page.screenshot({ path: path.join(output, `mobile-filter-${width}.png`) });
+      await page.locator('.mini-player').click();
+      const seekButtons = page.locator('.player-art .art-seek');
+      assert.equal(await seekButtons.count(), 2, '15-second buttons must flank the cover');
+      for (const button of await seekButtons.all()) {
+        const box = await button.boundingBox();
+        assert(box && box.width >= 48 && box.height >= 48, '15-second touch target is too small');
+      }
+      const controls = await page.locator('.player-controls').boundingBox();
+      assert(controls && controls.x >= -1 && controls.x + controls.width <= width + 1, `player controls overflow at ${width}px`);
+      for (const button of await page.locator('.player-controls button').all()) {
+        const box = await button.boundingBox();
+        assert(box && box.width >= 48 && box.height >= 48, 'player control touch target is too small');
+      }
+      if (width === 320) { await page.locator('.player-controls').scrollIntoViewIfNeeded(); await page.screenshot({ path: path.join(output, 'mobile-player-320.png') }); }
+      await page.getByRole('button', { name: /播放模式：顺序播放/ }).click();
+      assert(await page.evaluate(() => window.__controls.some(item => item.action === 'repeat' && item.value === 1)), 'repeat mode control missing');
+      await page.getByRole('button', { name: '查看所属作品' }).click();
+      const track = page.locator(`[data-entry-id="${trackId}"]`);
+      await track.waitFor({ state: 'visible' });
+      assert.match(await track.getAttribute('class'), /active/, 'current track must remain highlighted');
+      assert.equal(await page.locator('.folder-row[aria-expanded="true"]').count(), 2, 'both parent folders must expand');
+      await page.screenshot({ path: path.join(output, `mobile-located-track-${width}.png`) });
+      await page.locator('.video-row').click();
+      assert.equal(await page.evaluate(() => window.__videoOpened), `/v1/works/${workId}/videos/${videoId}`);
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.locator('.work-hero h1').getByText('测试音声').waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.waitForFunction(() => window.__minimized);
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('button', { name: '断开这台电脑' }).click();
+      await page.getByRole('heading', { name: '连接电脑' }).waitFor();
+      await page.getByRole('button', { name: '设置', exact: true }).click();
+      assert.equal(await page.locator('.theme-choice').count(), 6, 'theme selection must remain available before pairing');
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+      assert(overflow <= 1, `horizontal overflow at ${width}px: ${overflow}`);
+      assert.deepEqual(errors, []);
+      await page.close();
+      console.log(`PASS mobile preview ${width}px: CV, tag, back navigation, repeat, track location, video entry, layout`);
+    }
+  } finally {
+    if (browser) await browser.close();
+    server.kill();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

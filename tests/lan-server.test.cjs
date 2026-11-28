@@ -1,0 +1,155 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs/promises');
+const https = require('node:https');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { LibraryStore } = require('../desktop/library.cjs');
+const { LanServer, getHosts } = require('../desktop/lan-server.cjs');
+
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
+
+async function request(status, pathname, { method = 'GET', token, body, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({ hostname: status.host, port: status.port, path: pathname, method, rejectUnauthorized: false, headers: { ...headers, ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(body ? { 'Content-Type': 'application/json' } : {}) } }, res => {
+      const chunks = [];
+      const cert = res.socket.getPeerCertificate(true);
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), cert }));
+    });
+    req.on('error', reject);
+    req.end(body ? JSON.stringify(body) : undefined);
+  });
+}
+
+test('LAN 服务的配对、只读目录、媒体 Range、撤销和身份持久化', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-test-'));
+  t.after(async () => {
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(directory).startsWith('otoha-lan-test-'));
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const root = path.join(directory, '音声');
+  await fs.mkdir(path.join(root, 'RJ123456', 'WAV'), { recursive: true });
+  await fs.writeFile(path.join(root, 'RJ123456', 'WAV', '01.wav'), '0123456789');
+  await fs.writeFile(path.join(root, 'RJ123456', 'clip.mp4'), 'abcdefghij');
+  await fs.writeFile(path.join(root, 'RJ123456', 'cover.png'), PNG);
+  await fs.writeFile(path.join(root, 'RJ123456', 'readme.txt'), 'private');
+  const dataDir = path.join(directory, 'data');
+  const library = new LibraryStore(dataDir);
+  await library.init();
+  const work = (await library.addRoot(root)).works[0];
+  const server = new LanServer(library, dataDir);
+  t.after(() => server.stop());
+  const status = await server.start({ host: '127.0.0.1', port: 0 });
+  assert.equal(status.active, true);
+  assert.equal(status.deviceCount, 0);
+  assert.match(status.fingerprint, /^[0-9a-f]{64}$/);
+  const pairing = server.createPairing();
+  assert.match(pairing.url, /^otoha:\/\/pair\?host=127\.0\.0\.1&port=\d+&fingerprint=[0-9a-f]{64}&code=\d{8}$/);
+  assert.equal((await request(status, '/v1/library')).status, 401);
+  assert.equal((await request(status, '/v1/pair', { method: 'POST', body: { code: '00000000', deviceName: 'Phone' } })).status, 403);
+  const paired = await request(status, '/v1/pair', { method: 'POST', body: { code: pairing.code, deviceName: 'Android' } });
+  assert.equal(paired.status, 200);
+  const { token, deviceId } = JSON.parse(paired.body);
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(crypto.createHash('sha256').update(paired.cert.raw).digest('hex'), status.fingerprint);
+  assert.equal(new crypto.X509Certificate(paired.cert.raw).checkIP('127.0.0.1'), '127.0.0.1');
+  assert.equal((await request(status, '/v1/pair', { method: 'POST', body: { code: pairing.code, deviceName: 'Replay' } })).status, 403);
+  const response = await request(status, '/v1/library', { token });
+  assert.equal(response.status, 200);
+  const catalogue = JSON.parse(response.body);
+  assert.equal(catalogue.works[0].id, work.id);
+  assert.equal(catalogue.works[0].coverUrl, `/v1/works/${work.id}/cover`);
+  assert.equal(catalogue.works[0].videoCount, 1);
+  assert.equal(catalogue.works[0].path, undefined);
+  assert.equal(catalogue.works[0].rootId, undefined);
+  assert.equal(catalogue.settings, undefined);
+  assert.ok(!response.body.toString().includes(directory));
+  assert.equal((await request(status, '/v1/library', { token, headers: { 'If-None-Match': response.headers.etag } })).status, 304);
+  const entries = JSON.parse((await request(status, `/v1/works/${work.id}/entries`, { token })).body).entries;
+  const track = entries.find(item => item.type === 'audio');
+  const video = entries.find(item => item.type === 'video');
+  assert.equal(track.path, 'WAV/01.wav');
+  assert.equal(track.url, `/v1/works/${work.id}/tracks/${track.id}`);
+  const audio = await request(status, track.url, { token, headers: { Range: 'bytes=2-5' } });
+  assert.equal(audio.status, 206);
+  assert.equal(audio.headers['content-range'], 'bytes 2-5/10');
+  assert.equal(audio.body.toString(), '2345');
+  assert.equal((await request(status, track.url, { method: 'HEAD', token })).headers['content-length'], '10');
+  assert.equal(video.url, `/v1/works/${work.id}/videos/${video.id}`);
+  assert.equal((await request(status, video.url)).status, 401);
+  const clip = await request(status, video.url, { token, headers: { Range: 'bytes=2-5' } });
+  assert.equal(clip.status, 206);
+  assert.equal(clip.headers['content-type'], 'video/mp4');
+  assert.equal(clip.body.toString(), 'cdef');
+  assert.equal((await request(status, video.url, { method: 'HEAD', token })).headers['content-length'], '10');
+  assert.deepEqual((await request(status, catalogue.works[0].coverUrl, { token })).body, PNG);
+  assert.equal((await request(status, `/v1/works/${work.id}/tracks/000000000000000000000000`, { token })).status, 404);
+  assert.equal((await request(status, `/v1/works/${work.id}/readme.txt`, { token })).status, 404);
+  assert.equal((await request(status, '/v1/library', { method: 'POST', token })).status, 405);
+  assert.equal((await request(status, '/v1/library', { token, headers: { Host: 'evil.example' } })).status, 421);
+  await server.stop();
+  const restarted = new LanServer(library, dataDir);
+  t.after(() => restarted.stop());
+  const next = await restarted.start({ host: '127.0.0.1', port: 0 });
+  assert.equal(next.fingerprint, status.fingerprint);
+  assert.equal(next.deviceCount, 1);
+  assert.equal((await request(next, '/v1/library', { token })).status, 200);
+  await restarted.revokeDevice(deviceId);
+  assert.equal((await request(next, '/v1/library', { token })).status, 401);
+  assert.ok(getHosts().every(item => typeof item.name === 'string' && typeof item.address === 'string'));
+  await restarted.stop();
+  assert.equal(restarted.getStatus().active, false);
+  await assert.rejects(request(next, '/v1/library', { token }), /ECONNREFUSED|ECONNRESET/);
+});
+
+test('未完成 TLS 握手的 TCP 连接不会阻止停止服务', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-stop-test-'));
+  const server = new LanServer({}, directory);
+  t.after(async () => {
+    await server.stop();
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const status = await server.start({ host: '127.0.0.1', port: 0 });
+  const socket = net.connect(status.port, status.host);
+  t.after(() => socket.destroy());
+  await new Promise((resolve, reject) => { socket.once('connect', resolve); socket.once('error', reject); });
+  let timeout;
+  await Promise.race([
+    server.stop(),
+    new Promise((_resolve, reject) => { timeout = setTimeout(() => reject(new Error('停止服务被未完成的 TLS 握手阻塞')), 2000); }),
+  ]).finally(() => clearTimeout(timeout));
+  assert.equal(server.getStatus().active, false);
+});
+
+test('撤销设备写盘失败时仍保持原授权，重启后不会发生权限反转', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-revoke-test-'));
+  const server = new LanServer({}, directory);
+  t.after(async () => {
+    await server.stop();
+    assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const status = await server.start({ host: '127.0.0.1', port: 0 });
+  const pairing = server.createPairing();
+  const paired = await request(status, '/v1/pair', { method: 'POST', body: { code: pairing.code, deviceName: 'Android' } });
+  const { token, deviceId } = JSON.parse(paired.body);
+  const mutate = server.mutateDevices.bind(server);
+  server.mutateDevices = async () => { throw new Error('disk full'); };
+  await assert.rejects(server.revokeDevice(deviceId), /disk full/);
+  assert.equal(server.getStatus().deviceCount, 1);
+  assert.equal(server.authenticated({ headers: { authorization: `Bearer ${token}` } }), true);
+  server.mutateDevices = mutate;
+  await server.stop();
+  const restarted = new LanServer({}, directory);
+  t.after(() => restarted.stop());
+  const next = await restarted.start({ host: '127.0.0.1', port: 0 });
+  assert.equal(next.deviceCount, 1);
+  assert.equal(restarted.authenticated({ headers: { authorization: `Bearer ${token}` } }), true);
+});

@@ -1,0 +1,18 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { spawnSync } = require('node:child_process');
+const root = path.resolve(__dirname, '..');
+const version = require('../package.json').version;
+if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('发布版本必须是三段数字。');
+const source = path.join(root, 'release', `Otoha-${version}-portable-win-x64`);
+if (fs.existsSync(path.join(source, 'data'))) throw new Error('发布目录包含用户数据，不能用于生成安装程序。请使用干净的便携构建目录。');
+const iscc = path.join(root, '.tools', 'innosetup', 'app', 'ISCC.exe');
+if (!fs.existsSync(iscc)) throw new Error('请先运行 node scripts/setup-packaging.cjs 准备项目内便携编译器。');
+const result = spawnSync(iscc, ['--quiet', `--define=AppVersion=${version}`, `--define=SourceDir=${source}`, `--define=OutputPath=${path.join(root, 'release')}`, path.join(root, 'installer', 'otoha.iss')], { cwd: root, stdio: 'inherit', windowsHide: true });
+if (result.error || result.status !== 0) throw result.error || new Error(`安装包编译失败 (${result.status})`);
+const names = [`Otoha-${version}-portable-win-x64.zip`, `Otoha-${version}-setup-win-x64.exe`];
+const hashes = names.map(name => `${crypto.createHash('sha256').update(fs.readFileSync(path.join(root, 'release', name))).digest('hex')}  ${name}`);
+fs.writeFileSync(path.join(root, 'release', `Otoha-${version}-SHA256SUMS.txt`), hashes.join('\n') + '\n');
+console.log('发行包和 SHA-256 校验清单已生成。');

@@ -1,0 +1,302 @@
+'use strict';
+
+// End-to-end checks use synthetic media and an isolated portable data directory.
+const { _electron: electron } = require('playwright');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const root = path.resolve(__dirname, '..');
+const output = path.join(root, 'test-results');
+const runDir = path.join(output, `test-data-${Date.now()}`);
+const fixtureRoot = path.join(runDir, 'fixture-library');
+const workDir = path.join(fixtureRoot, 'RJ123456 安静的测试音声');
+const report = { checks: [], pageErrors: [], consoleErrors: [], blockedNetwork: [], screenshots: [] };
+let app, page;
+
+function wav(frequency) {
+  const rate = 22050, samples = rate * 15, buffer = Buffer.alloc(44 + samples * 2);
+  buffer.write('RIFF', 0); buffer.writeUInt32LE(buffer.length - 8, 4); buffer.write('WAVEfmt ', 8);
+  buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
+  buffer.writeUInt32LE(rate, 24); buffer.writeUInt32LE(rate * 2, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34);
+  buffer.write('data', 36); buffer.writeUInt32LE(samples * 2, 40);
+  for (let i = 0; i < samples; i++) buffer.writeInt16LE(Math.round(Math.sin(2 * Math.PI * frequency * i / rate) * 200), 44 + i * 2);
+  return buffer;
+}
+const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+async function snapshot(name) { await page.screenshot({ path: path.join(output, name), animations: 'disabled', scale: 'css' }); report.screenshots.push(name); }
+async function check(name, action) {
+  const started = Date.now();
+  try { await action(); report.checks.push({ name, passed: true, ms: Date.now() - started }); console.log(`PASS ${name}`); }
+  catch (error) { report.checks.push({ name, passed: false, message: error.message }); console.error(`FAIL ${name}: ${error.message}`); throw error; }
+}
+async function poll(fn, predicate, message, timeout = 10000) {
+  const until = Date.now() + timeout;
+  let value;
+  do { value = await fn(); if (predicate(value)) return value; await new Promise(resolve => setTimeout(resolve, 100)); } while (Date.now() < until);
+  assert.fail(`${message}: ${JSON.stringify(value)}`);
+}
+async function range(locator, value) {
+  await locator.evaluate((element, next) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, String(next));
+    element.dispatchEvent(new Event('input', { bubbles: true }));
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  }, value);
+}
+const audioState = () => page.evaluate(() => {
+  const audio = document.querySelector('audio');
+  return audio ? { src: audio.src, time: audio.currentTime, duration: audio.duration, paused: audio.paused, volume: audio.volume, rate: audio.playbackRate, error: audio.error?.message } : null;
+});
+async function launch() {
+  const env = { ...process.env, OTOHA_TEST: '1', OTOHA_DATA_DIR: path.join(runDir, 'app-data') };
+  delete env.ELECTRON_RUN_AS_NODE; delete env.OTOHA_DEV_URL;
+  app = await electron.launch({ args: [root], env });
+  await app.evaluate(({ session }) => session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true })));
+  page = await app.firstWindow();
+  page.on('pageerror', error => report.pageErrors.push(error.message));
+  page.on('console', message => { if (message.type() === 'error') report.consoleErrors.push(message.text()); });
+  page.on('requestfailed', request => { if (/^https?:/.test(request.url())) report.blockedNetwork.push(request.url()); });
+  await page.waitForLoadState('networkidle');
+  await page.reload();
+  await page.locator('.loading-state').waitFor({ state: 'hidden' });
+  await page.evaluate(() => document.fonts.ready);
+}
+async function noOverflow(selector = '.app') {
+  const metrics = await page.locator(selector).evaluate(element => ({ width: element.clientWidth, scroll: element.scrollWidth }));
+  assert(metrics.scroll <= metrics.width + 1, `${selector} overflows: ${JSON.stringify(metrics)}`);
+  const documentMetrics = await page.evaluate(() => ({ width: innerWidth, scroll: document.documentElement.scrollWidth }));
+  assert(documentMetrics.scroll <= documentMetrics.width + 1, `document overflows: ${JSON.stringify(documentMetrics)}`);
+}
+
+(async () => {
+  await fs.mkdir(path.join(workDir, '有SE', 'WAV'), { recursive: true });
+  await fs.mkdir(path.join(workDir, '无SE', 'MP3'), { recursive: true });
+  const trackPaths = [path.join(workDir, '有SE', 'WAV', '01. 测试雨声.wav'), path.join(workDir, '有SE', 'WAV', '02. 测试夜风.wav'), path.join(workDir, '无SE', 'MP3', '03. 无SE测试.wav')];
+  for (let i = 0; i < trackPaths.length; i++) await fs.writeFile(trackPaths[i], wav(180 + i * 60));
+  await fs.copyFile(path.join(root, 'public', 'icon.png'), path.join(workDir, 'cover.png'));
+  await fs.writeFile(path.join(workDir, '作品说明.txt'), '音羽自动化测试\n保留原有目录：有SE / 无SE。\n这里只包含合成测试音频。', 'utf8');
+  const originalHashes = await Promise.all(trackPaths.map(async file => hash(await fs.readFile(file))));
+  await launch();
+  await check('empty library onboarding', async () => {
+    await page.getByRole('button', { name: '添加第一个文件夹', exact: true }).waitFor();
+    assert.equal(await page.locator('.work-card').count(), 0);
+    await snapshot('empty.png');
+  });
+  let work, audioEntries;
+  await check('local import, RJ recognition and decoded cover', async () => {
+    const library = await page.evaluate(folder => window.otoha.addRoot(folder), fixtureRoot);
+    assert.equal(library.works.length, 1); work = library.works[0];
+    assert.equal(work.rjId, 'RJ123456'); assert.equal(work.audioCount, 3); assert.deepEqual(work.formats, ['WAV']);
+    audioEntries = (await page.evaluate(id => window.otoha.getEntries(id), work.id)).filter(entry => entry.type === 'audio');
+    await page.reload(); await page.locator('.work-card').first().waitFor();
+    await page.locator('.work-card img').first().evaluate(image => image.decode());
+    await snapshot('library.png');
+  });
+  await check('search match and empty results', async () => {
+    const search = page.getByRole('textbox', { name: '搜索音声库' });
+    await search.fill('RJ123456'); assert.equal(await page.locator('.work-card').count(), 1);
+    await search.fill('does-not-exist'); assert.equal(await page.locator('.work-card').count(), 0);
+    await search.fill('');
+  });
+  await check('keyboard and mouse-side navigation cross library and work pages', async () => {
+    const detail = async () => {
+      await page.locator('.detail-page').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.detail-page h1').textContent(), work.title);
+      assert.equal(await page.locator('.library-page').count(), 0);
+    };
+    const library = async () => {
+      await page.locator('.library-page').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.work-card').count(), 1);
+      assert.equal(await page.locator('.detail-page').count(), 0);
+    };
+    await library();
+    await page.getByRole('button', { name: `查看 ${work.title}`, exact: true }).first().click();
+    await detail();
+    await page.keyboard.press('Alt+ArrowLeft');
+    await library();
+    await page.keyboard.press('Alt+ArrowRight');
+    await detail();
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].emit('app-command', {}, 'browser-backward'));
+    await library();
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].emit('app-command', {}, 'browser-forward'));
+    await detail();
+    await page.evaluate(() => window.dispatchEvent(new MouseEvent('mousedown', { button: 3, bubbles: true, cancelable: true })));
+    await library();
+    await page.evaluate(() => window.dispatchEvent(new MouseEvent('mousedown', { button: 4, bubbles: true, cancelable: true })));
+    await detail();
+    await page.keyboard.press('Alt+ArrowLeft');
+    await library();
+  });
+  await check('detail, folder filtering and favorites', async () => {
+    await page.getByRole('button', { name: `查看 ${work.title}`, exact: true }).first().click();
+    await page.locator('.track-row').first().waitFor(); assert.equal(await page.locator('.track-row').count(), 3);
+    const tree = page.locator('.folder-tree');
+    await tree.getByRole('button', { name: '收起 有SE', exact: true }).waitFor();
+    assert.equal(await tree.locator('button[title="有SE/WAV"]').count(), 1, 'nested folder should be visible after async load');
+    const guide = await tree.locator('.folder-tree-level').first().evaluate(element => {
+      const style = getComputedStyle(element);
+      return { width: parseFloat(style.borderLeftWidth), color: style.borderLeftColor, display: style.borderLeftStyle };
+    });
+    assert(guide.width > 0 && guide.display === 'solid' && guide.color !== 'rgba(0, 0, 0, 0)', 'nested folders should have a visible branch guide');
+    await tree.getByRole('button', { name: '收起 有SE', exact: true }).click();
+    assert.equal(await tree.locator('button[title="有SE/WAV"]').count(), 0, 'collapse should hide descendants');
+    await tree.getByRole('button', { name: '展开 有SE', exact: true }).click();
+    await page.locator('.folder-tree button[title="有SE/WAV"]').click(); assert.equal(await page.locator('.track-row').count(), 2);
+    await page.locator('.folder-tree button[title="无SE/MP3"]').click(); assert.equal(await page.locator('.track-row').count(), 1);
+    await page.getByRole('button', { name: /全部音轨/ }).click();
+    await page.getByRole('button', { name: '收藏作品', exact: true }).click();
+    await page.getByRole('button', { name: '已收藏', exact: true }).waitFor();
+    await snapshot('detail.png');
+    await page.locator('nav').getByRole('button', { name: /我的收藏/ }).click(); assert.equal(await page.locator('.work-card').count(), 1);
+    await page.getByRole('button', { name: `查看 ${work.title}`, exact: true }).first().click();
+  });
+  let playlistId;
+  await check('playlist creation, indexing, membership and rename', async () => {
+    await page.getByRole('button', { name: '加入播放列表', exact: true }).click();
+    const picker = page.getByRole('dialog', { name: '加入播放列表' });
+    await picker.getByRole('button', { name: '新建播放列表', exact: true }).click();
+    await picker.getByRole('textbox', { name: '列表名称' }).fill('睡前听');
+    await picker.getByRole('button', { name: '创建并加入', exact: true }).click();
+    const created = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists.length === 1 && library.playlists[0].workIds.includes(work.id), 'playlist membership');
+    playlistId = created.playlists[0].id;
+    const membership = picker.getByRole('checkbox', { name: /睡前听/ });
+    assert.equal(await membership.getAttribute('aria-checked'), 'true');
+    await snapshot('playlist-dialog.png');
+    await membership.click();
+    await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].workIds.length === 0, 'remove only index');
+    await membership.click();
+    await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].workIds.includes(work.id), 'restore index');
+    await poll(() => membership.isEnabled(), enabled => enabled, 'playlist operation settled');
+    await page.keyboard.press('Escape'); await picker.waitFor({ state: 'hidden' });
+    await page.locator('nav.playlist-shortcuts').getByRole('button', { name: /睡前听/ }).click();
+    assert.equal(await page.locator('.work-card').count(), 1);
+    await page.getByRole('button', { name: '重命名播放列表', exact: true }).click();
+    const rename = page.getByRole('dialog', { name: '重命名播放列表' });
+    await rename.getByRole('textbox', { name: '列表名称' }).fill('夜间收藏');
+    await rename.getByRole('button', { name: '保存名称', exact: true }).click();
+    await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].name === '夜间收藏', 'renamed playlist');
+    await page.locator('nav').getByRole('button', { name: /全部作品/ }).click();
+    await page.getByRole('button', { name: `查看 ${work.title}`, exact: true }).first().click();
+  });
+  await check('text and image previews, nested directory browsing', async () => {
+    await page.getByRole('button', { name: '全部文件', exact: true }).click();
+    await page.locator('.track-row').filter({ hasText: '作品说明.txt' }).click();
+    assert.match(await page.getByRole('dialog').innerText(), /音羽自动化测试/);
+    await page.keyboard.press('Escape'); await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    await page.locator('.track-row').filter({ hasText: '有SE' }).click();
+    assert.match(await page.locator('.track-list-header').innerText(), /有SE/);
+    await page.getByRole('button', { name: '图片', exact: true }).click();
+    await page.locator('.image-grid button').first().click();
+    await page.getByRole('dialog').locator('img').evaluate(image => image.decode());
+    await page.getByRole('button', { name: '关闭预览', exact: true }).click();
+    await page.locator('.detail-tabs button').filter({ hasText: /^音轨/ }).click();
+  });
+  await check('audio decoding, real playback time, pause and seek', async () => {
+    await page.getByRole('button', { name: '播放作品', exact: true }).click();
+    await poll(audioState, state => state?.duration === 15 && state.time > .4 && !state.paused, 'WAV must play');
+    await page.locator('.player-bar').getByRole('button', { name: '暂停', exact: true }).click();
+    await range(page.locator('.player-bar').getByRole('slider', { name: '播放进度' }), 6.5);
+    await poll(audioState, state => state?.paused && Math.abs(state.time - 6.5) < .1, 'seek while paused');
+    await page.locator('.player-bar').getByRole('button', { name: '播放', exact: true }).click();
+    await poll(audioState, state => state?.time > 6.8 && !state.paused, 'play after seek');
+  });
+  await check('next track, queue, rate, volume, repeat and timer', async () => {
+    await page.locator('.player-bar').getByRole('button', { name: '下一首', exact: true }).click();
+    await poll(() => page.locator('.now-text button').textContent(), text => text === audioEntries[1].name.replace(/\.[^.]+$/, ''), 'next track title');
+    await page.getByRole('button', { name: '播放队列', exact: true }).click();
+    assert.equal(await page.locator('.queue-track').count(), 3);
+    await page.locator('.queue-track').filter({ hasText: '03. 无SE测试' }).click();
+    await poll(() => page.locator('.now-text button').textContent(), text => /03/.test(text), 'queue selects track');
+    await page.getByRole('button', { name: '关闭队列', exact: true }).click();
+    await page.getByRole('combobox', { name: '播放速度', exact: true }).selectOption('1.25');
+    await range(page.getByRole('slider', { name: '音量', exact: true }), .23);
+    await poll(audioState, state => state?.rate === 1.25 && state.volume === .23, 'audio settings must take effect');
+    await page.getByRole('button', { name: '循环模式：关闭', exact: true }).click();
+    await page.getByRole('button', { name: '循环模式：列表循环', exact: true }).waitFor();
+    await page.getByRole('button', { name: '睡眠定时', exact: true }).click();
+    await page.getByRole('button', { name: '15 分钟后暂停', exact: true }).click();
+    await page.getByRole('button', { name: '睡眠定时：剩余 15 分钟', exact: true }).waitFor();
+  });
+  await check('focus mode and minimum window without horizontal overflow', async () => {
+    await page.getByRole('button', { name: '专注播放', exact: true }).click();
+    await page.locator('.focus-player').waitFor(); await noOverflow('.focus-player'); await snapshot('focus.png');
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 700));
+    await page.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 720);
+    report.minimumViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, scale: devicePixelRatio }));
+    await noOverflow('.focus-player'); await snapshot('narrow-focus.png');
+    await page.keyboard.press('Escape'); await noOverflow(); await snapshot('narrow.png');
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 960));
+  });
+  await check('six gentle light and dark appearances', async () => {
+    await page.getByRole('button', { name: '偏好设置', exact: true }).click();
+    for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {
+      await page.getByRole('button', { name: `${label}主题`, exact: true }).click();
+      assert.equal(await page.locator('html').getAttribute('data-theme'), id);
+      assert.equal(await page.getByRole('button', { name: `${label}主题`, exact: true }).getAttribute('aria-pressed'), 'true');
+    }
+    await page.getByRole('button', { name: '亮粉主题', exact: true }).click();
+    await page.locator('nav').getByRole('button', { name: /全部作品/ }).click(); await snapshot('light.png');
+    await page.getByRole('button', { name: '偏好设置', exact: true }).click();
+    await page.getByRole('button', { name: '暗粉主题', exact: true }).click();
+  });
+  let saved;
+  await check('persist non-null progress before restart', async () => {
+    const pause = page.locator('.player-bar').getByRole('button', { name: '暂停', exact: true });
+    if (await pause.count()) await pause.click();
+    await range(page.locator('.player-bar').getByRole('slider', { name: '播放进度' }), 7.3);
+    saved = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.settings.playback && Math.abs(library.settings.playback.currentTime - 7.3) < .1, 'saved playback');
+    assert.equal(saved.settings.playback.workId, work.id); assert.match(saved.settings.playback.trackPath, /03/);
+    assert.equal(saved.works[0].favorite, true);
+    await app.close(); app = null;
+  });
+  await check('restart restores library, favorite, exact track, position and settings', async () => {
+    await launch(); await page.locator('.work-card').first().waitFor();
+    const restored = await page.evaluate(() => window.otoha.getLibrary());
+    assert.equal(restored.roots[0].path, fixtureRoot); assert.equal(restored.works[0].favorite, true);
+    assert.equal(restored.playlists[0].id, playlistId); assert.equal(restored.playlists[0].name, '夜间收藏');
+    assert.deepEqual(restored.playlists[0].workIds, [work.id]);
+    assert.deepEqual(restored.settings.playback, saved.settings.playback);
+    assert.equal(restored.settings.volume, .23); assert.equal(restored.settings.playbackRate, 1.25);
+    await poll(audioState, state => state?.paused && Math.abs(state.time - 7.3) < .1 && state.duration === 15, 'restored actual audio position');
+    assert.match(await page.locator('.now-text button').textContent(), /03/);
+    await page.locator('nav').getByRole('button', { name: /我的收藏/ }).click(); assert.equal(await page.locator('.work-card').count(), 1);
+  });
+  await check('deleting a playlist leaves indexed works and media intact', async () => {
+    await page.locator('nav.playlist-shortcuts').getByRole('button', { name: /夜间收藏/ }).click();
+    await page.getByRole('button', { name: '删除播放列表', exact: true }).click();
+    const confirmation = page.getByRole('dialog', { name: '删除播放列表' });
+    assert.match(await confirmation.innerText(), /原始文件不会删除/);
+    await confirmation.getByRole('button', { name: '删除列表', exact: true }).click();
+    const remaining = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists.length === 0, 'playlist deletion');
+    assert.equal(remaining.works.length, 1);
+    assert.equal(await page.locator('.work-card').count(), 1);
+  });
+  await check('mobile access pairs by QR and stays in the tray after closing the window', async () => {
+    await page.locator('nav').getByRole('button', { name: '手机收听', exact: true }).click();
+    await page.getByRole('heading', { name: '手机收听', exact: true }).waitFor();
+    const status = await page.evaluate(() => window.otoha.startLan('127.0.0.1'));
+    assert.equal(status.active, true);
+    await page.locator('.lan-hero.is-active').waitFor({ timeout: 8000 });
+    await page.getByRole('button', { name: '生成配对码', exact: true }).click();
+    await page.locator('.lan-qr img').waitFor();
+    assert.match(await page.locator('.lan-qr img').getAttribute('src'), /^data:image\/png;base64,/);
+    assert.match(await page.locator('.lan-code').textContent(), /^\d{8}$/);
+    await snapshot('mobile-access.png');
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false);
+    assert.equal((await page.evaluate(() => window.otoha.getLanStatus())).active, true);
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show());
+    await page.getByRole('button', { name: '停止手机访问', exact: true }).click();
+    await page.locator('.lan-hero:not(.is-active)').waitFor();
+    assert.equal((await page.evaluate(() => window.otoha.getLanStatus())).active, false);
+  });
+  await check('source WAV files unchanged and no renderer errors or external requests', async () => {
+    assert.deepEqual(await Promise.all(trackPaths.map(async file => hash(await fs.readFile(file)))), originalHashes);
+    assert.deepEqual(report.pageErrors, []); assert.deepEqual(report.consoleErrors, []); assert.deepEqual(report.blockedNetwork, []);
+  });
+})().catch(error => { report.failure = error.stack; process.exitCode = 1; }).finally(async () => {
+  if (app) await app.close().catch(error => { report.closeError = error.message; });
+  await fs.mkdir(output, { recursive: true });
+  await fs.writeFile(path.join(output, 'ui-report.json'), JSON.stringify(report, null, 2));
+  console.log(JSON.stringify({ passed: report.checks.filter(item => item.passed).length, total: report.checks.length, report: 'test-results/ui-report.json', failure: report.failure }));
+});
