@@ -3,17 +3,21 @@ package app.otoha.mobile;
 import com.getcapacitor.BridgeActivity;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.EdgeToEdge;
 
 public class MainActivity extends BridgeActivity {
     private int systemBarBackground = Color.rgb(29, 23, 32);
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        EdgeToEdge.enable(this);
         registerPlugin(OtohaMobilePlugin.class);
         super.onCreate(savedInstanceState);
         setSystemBarBackground(systemBarBackground);
@@ -28,7 +32,14 @@ public class MainActivity extends BridgeActivity {
     public void setSystemBarBackground(int color) {
         systemBarBackground = color;
         Window window = getWindow();
+        window.setBackgroundDrawable(new ColorDrawable(color));
         window.getDecorView().setBackgroundColor(color);
+        if (bridge != null && bridge.getWebView() != null) {
+            bridge.getWebView().setBackgroundColor(color);
+            if (bridge.getWebView().getParent() instanceof View) {
+                ((View) bridge.getWebView().getParent()).setBackgroundColor(color);
+            }
+        }
         if (Build.VERSION.SDK_INT < 35) {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             window.setStatusBarColor(color);

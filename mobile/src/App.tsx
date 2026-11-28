@@ -6,6 +6,7 @@ import {
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { getImage, getJson, native, type LibraryResponse, type MobileEntry, type MobileWork, type Pairing, type PlaybackState, type QueueTrack } from './api';
+import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'favorites' | string;
 type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings';
@@ -427,6 +428,7 @@ function App() {
             : <button className="connect-action" onClick={() => setScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>}
           {error && <p className="error-box" role="alert">{error}</p>}
         </section>
+        <footer className="settings-version">版本 {appVersion}</footer>
       </div>
     </main>}
 
