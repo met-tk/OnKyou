@@ -43,6 +43,8 @@ export interface PlaybackState {
   index: number;
   count: number;
   repeatMode: number;
+  sleepMode?: 'off' | 'timer' | 'track';
+  sleepRemainingMs?: number;
 }
 export interface QueueTrack {
   workId: string;
@@ -95,6 +97,7 @@ interface NativeApi {
   openCreatorProfile(): Promise<void>;
   minimize(): Promise<void>;
   control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat'; value?: number }): Promise<void>;
+  setSleep(options: { mode: 'off' | 'timer' | 'track'; minutes?: number }): Promise<void>;
   getPlayback(): Promise<PlaybackState>;
   addListener(event: 'playback', callback: (state: PlaybackState) => void): Promise<{ remove(): Promise<void> }>;
 }
@@ -102,7 +105,7 @@ interface NativeApi {
 export const native = registerPlugin<NativeApi>('OtohaMobile');
 
 export function validApiPath(path: string): boolean {
-  return /^\/v1\/(?:library|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
+  return /^\/v1\/(?:library|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+(?:\/thumb)?|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
 }
 
 export async function getJson<T>(path: string): Promise<T> {

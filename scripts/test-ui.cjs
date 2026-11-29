@@ -242,6 +242,16 @@ async function noOverflow(selector = '.app') {
     await page.getByRole('button', { name: '睡眠定时', exact: true }).click();
     await page.getByRole('button', { name: '15 分钟后暂停', exact: true }).click();
     await page.getByRole('button', { name: '睡眠定时：剩余 15 分钟', exact: true }).waitFor();
+    await page.getByRole('button', { name: '睡眠定时：剩余 15 分钟', exact: true }).click();
+    await page.getByRole('button', { name: '播完当前音轨后暂停', exact: true }).click();
+    await page.getByRole('button', { name: '睡眠定时：播完当前音轨后暂停', exact: true }).waitFor();
+    await page.getByRole('button', { name: '睡眠定时：播完当前音轨后暂停', exact: true }).click();
+    await page.getByRole('spinbutton', { name: '自定义睡眠定时分钟' }).fill('20');
+    await page.getByRole('button', { name: '确定', exact: true }).click();
+    await page.getByRole('button', { name: '睡眠定时：剩余 20 分钟', exact: true }).waitFor();
+    await page.getByRole('button', { name: '睡眠定时：剩余 20 分钟', exact: true }).click();
+    await page.getByRole('button', { name: '关闭定时', exact: true }).click();
+    await page.getByRole('button', { name: '睡眠定时', exact: true }).waitFor();
   });
   await check('focus mode, scrolling subtitles and minimum window without horizontal overflow', async () => {
     await page.getByRole('button', { name: '专注播放', exact: true }).click();
@@ -264,7 +274,7 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    assert.match(await page.locator('.about-version-line').innerText(), /v0\.8\.0/);
+    assert.match(await page.locator('.about-version-line').innerText(), /v0\.9\.0/);
     const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
     assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {

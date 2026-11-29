@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import type { FileEntry, LibraryAPI, Settings, Work } from './types';
 import { defaultSettings } from './defaults';
 
+const SLEEP_FADE_MS = 3000;
+export type SleepMode = 'off' | 'timer' | 'track';
+
 export const timeLabel = (value: number) => {
   if (!Number.isFinite(value)) return '0:00';
   const seconds = Math.max(0, Math.floor(value));
@@ -12,10 +15,13 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
   if (!audio.current) audio.current = new Audio();
   const [work, setWork] = useState<Work | null>(null), [queue, setQueue] = useState<FileEntry[]>([]), [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(false), [position, setPosition] = useState(0), [duration, setDuration] = useState(0);
-  const [settings, setSettings] = useState<Settings>(defaultSettings), [sleepUntil, setSleepUntil] = useState<number | null>(null);
+  const [settings, setSettings] = useState<Settings>(defaultSettings);
+  const [sleepMode, setSleepMode] = useState<SleepMode>('off');
+  const [sleepUntil, setSleepUntil] = useState<number | null>(null);
   const [sleepRemaining, setSleepRemaining] = useState(0);
-  const latest = useRef({ api, work, queue, index, settings });
-  latest.current = { api, work, queue, index, settings };
+  const [sleepRemainingMs, setSleepRemainingMs] = useState(0);
+  const latest = useRef({ api, work, queue, index, settings, sleepMode });
+  latest.current = { api, work, queue, index, settings, sleepMode };
   const pendingSeek = useRef(0), playToken = useRef(0);
   const savePosition = () => {
     const s = latest.current;
@@ -45,6 +51,14 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
   const next = (direction = 1, ended = false) => {
     const s = latest.current, element = audio.current!;
     if (!s.queue.length) return;
+    if (ended && s.sleepMode === 'track') {
+      element.pause();
+      setPlaying(false);
+      savePosition();
+      setSleepMode('off');
+      setSleepUntil(null);
+      return;
+    }
     if (ended && s.settings.repeat === 'one') { element.currentTime = 0; void element.play(); return; }
     if (direction < 0 && element.currentTime > 3) { element.currentTime = 0; return; }
     let at = s.index + direction;
@@ -92,10 +106,30 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
   }, [api]);
   useEffect(() => { audio.current!.volume = settings.volume; audio.current!.playbackRate = settings.playbackRate; }, [settings.volume, settings.playbackRate]);
   useEffect(() => {
-    if (!sleepUntil) { setSleepRemaining(0); return; }
-    const tick = () => { const left = Math.max(0, sleepUntil - Date.now()); setSleepRemaining(Math.ceil(left / 60000)); if (!left) { audio.current!.pause(); setSleepUntil(null); } };
-    tick(); const interval = setInterval(tick, 1000); return () => clearInterval(interval);
-  }, [sleepUntil]);
+    if (sleepMode !== 'timer' || !sleepUntil) {
+      setSleepRemaining(0);
+      setSleepRemainingMs(0);
+      audio.current!.volume = latest.current.settings.volume;
+      return;
+    }
+    const tick = () => {
+      const left = Math.max(0, sleepUntil - Date.now());
+      setSleepRemainingMs(left);
+      setSleepRemaining(Math.ceil(left / 60000));
+      const targetVolume = latest.current.settings.volume;
+      if (!left) {
+        audio.current!.pause();
+        audio.current!.volume = targetVolume;
+        setSleepMode('off');
+        setSleepUntil(null);
+        return;
+      }
+      audio.current!.volume = left <= SLEEP_FADE_MS ? targetVolume * (left / SLEEP_FADE_MS) : targetVolume;
+    };
+    tick();
+    const interval = setInterval(tick, 200);
+    return () => clearInterval(interval);
+  }, [sleepMode, sleepUntil]);
   const patchSettings = (patch: Partial<Settings>) => { setSettings(s => ({ ...s, ...patch })); void api?.saveSettings(patch).catch(error => onError(error.message)); };
   const toggle = () => { const element = audio.current!; if (!element.src) return; if (element.paused) void element.play().catch(() => onError('无法播放此音轨，请重新选择文件。')); else element.pause(); };
   const seek = (value: number) => { if (Number.isFinite(value) && duration) { audio.current!.currentTime = Math.max(0, Math.min(duration, value)); setPosition(value); savePosition(); } };
@@ -109,6 +143,24 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
     navigator.mediaSession.setActionHandler('nexttrack', () => nextRef.current(1));
     return () => { ['play', 'pause', 'previoustrack', 'nexttrack'].forEach(action => navigator.mediaSession.setActionHandler(action as MediaSessionAction, null)); };
   }, [work, index, queue]);
-  return { work, queue, index, playing, position, duration, settings, start, next, toggle, seek, patchSettings, stop, sleepRemaining, sleepUntil, setSleep: (minutes: number) => setSleepUntil(minutes ? Date.now() + minutes * 60000 : null), jump: (at: number) => { savePosition(); setIndex(at); load(queue[at]); } };
+  return {
+    work, queue, index, playing, position, duration, settings, start, next, toggle, seek, patchSettings, stop,
+    sleepMode, sleepRemaining, sleepRemainingMs, sleepUntil,
+    setSleep: (minutes: number) => {
+      const safe = Math.floor(minutes);
+      if (!Number.isFinite(safe) || safe <= 0) {
+        setSleepMode('off');
+        setSleepUntil(null);
+        return;
+      }
+      setSleepMode('timer');
+      setSleepUntil(Date.now() + Math.min(240, Math.max(1, safe)) * 60000);
+    },
+    setSleepTrackEnd: () => {
+      setSleepMode('track');
+      setSleepUntil(null);
+    },
+    jump: (at: number) => { savePosition(); setIndex(at); load(queue[at]); },
+  };
 }
 export type Player = ReturnType<typeof usePlayer>;

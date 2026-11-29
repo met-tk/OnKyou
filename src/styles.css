@@ -218,11 +218,15 @@ input[type='range']:disabled { opacity: .4; cursor: default; }
 .speed-select-menu .select-popover { top: auto; bottom: calc(100% + 9px); }
 .volume-slider { width: 64px; margin-right: 5px !important; }
 .sleep-control { position: relative; }
-.sleep-popover { position: absolute; bottom: 49px; right: -50px; width: 173px; background: var(--surface); border-radius: 10px; padding: 13px; box-shadow: 0 14px 45px #0005; }
+.sleep-popover { position: absolute; bottom: 49px; right: -50px; width: 214px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 13px; box-shadow: 0 14px 45px #0005; }
 .sleep-popover strong { display: block; font-size: 12px; margin: 2px 6px 9px; }
-.sleep-popover button { display: block; width: 100%; text-align: left; font-size: 11px; color: var(--secondary); padding: 9px 6px; border-radius: 5px; }
-.sleep-popover button:hover { background: var(--hover); color: var(--accent); }
-.sleep-popover small { color: var(--accent); display: block; margin: 8px 6px 0; }
+.sleep-popover > button { display: block; width: 100%; text-align: left; font-size: 11px; color: var(--secondary); padding: 8px 6px; border-radius: 5px; }
+.sleep-popover > button:hover, .sleep-popover > button.selected { background: var(--hover); color: var(--accent); }
+.sleep-custom-form { display: flex; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.sleep-custom-form input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--rail); color: var(--text); font-size: 11px; }
+.sleep-custom-form button { flex-shrink: 0; height: 28px; padding: 0 10px; border-radius: 6px; background: var(--accent); color: var(--ink); font-size: 11px; font-weight: 600; }
+.sleep-custom-form button:disabled { opacity: .45; }
+.sleep-popover small { color: var(--accent); display: block; margin: 8px 6px 0; font-variant-numeric: tabular-nums; }
 .welcome { min-height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; text-align: center; padding: 25px 0 40px; }
 .welcome-art { width: 285px; height: 165px; margin-bottom: 28px; position: relative; }
 .record { position: absolute; top: 0; left: 112px; width: 165px; height: 165px; background: repeating-radial-gradient(circle at center, var(--rail) 0, var(--rail) 3px, var(--line) 4px, var(--rail) 5px); border-radius: 50%; display: grid; place-items: center; box-shadow: 4px 12px 25px #0004; }

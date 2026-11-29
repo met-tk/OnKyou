@@ -9,10 +9,10 @@ const { SUBTITLE, isSubtitleExtension, decodeTextBuffer, parseSubtitle, matchSub
 
 const AUDIO = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma']);
 const VIDEO = new Set(['.mp4']);
-const IMAGE = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif']);
+const IMAGE = new Set(['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.gif', '.bmp', '.avif']);
 const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.ass', '.ssa']);
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
-const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
+const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
 const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1 };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
@@ -495,11 +495,12 @@ class LibraryStore {
       let stat = await fsp.stat(file);
       if (!stat.isFile()) throw new Error('媒体文件已失效。');
       let etag;
-      if (requestUrl.searchParams.get('thumb') === '1' && IMAGE.has(path.extname(file).toLowerCase())) {
+      const thumbMode = requestUrl.searchParams.get('thumb');
+      if ((thumbMode === '1' || thumbMode === 'gallery') && IMAGE.has(path.extname(file).toLowerCase())) {
         const id = requestUrl.pathname.split('/')[1];
         const work = this.work(id);
         const selectedCover = requestUrl.hostname === 'cover' || (requestUrl.hostname === 'work' && work._localCover && requestUrl.pathname === new URL(mediaUrl(id, work._localCover)).pathname);
-        if (selectedCover) {
+        if (thumbMode === 'gallery' || selectedCover) {
           const thumbnail = await this.coverThumbnail(id, file, stat).catch(() => null);
           if (thumbnail) {
             const thumbnailStat = await fsp.stat(thumbnail.file).catch(() => null);

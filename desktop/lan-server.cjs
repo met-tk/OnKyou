@@ -323,6 +323,12 @@ class LanServer {
         const entry = entries.find(item => item.type === expected && entryId(workId, item.path) === parts[4]);
         if (entry) media = mediaUrl(workId, entry.path);
       } catch { /* missing work or entry */ }
+    } else if (parts.length === 6 && parts[3] === 'images' && WORK_ID.test(parts[4]) && parts[5] === 'thumb') {
+      try {
+        const entries = await this.library.getEntries(workId);
+        const entry = entries.find(item => item.type === 'image' && entryId(workId, item.path) === parts[4]);
+        if (entry) media = `${mediaUrl(workId, entry.path)}?thumb=gallery`;
+      } catch { /* missing work or entry */ }
     }
     if (!media) { json(res, 404, { error: '媒体不存在。' }); return; }
     const headers = new Headers();

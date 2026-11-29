@@ -54,4 +54,13 @@ test('封面缩略图按源文件版本缓存；原图预览与音频路径不�
   const fallback = await store.mediaResponse(new Request(work.coverUrl));
   assert.equal(fallback.headers.get('content-type'), 'image/png');
   assert.deepEqual(Buffer.from(await fallback.arrayBuffer()), await fs.readFile(cover));
+
+  store.createThumbnail = async () => { calls++; return thumbnail; };
+  const galleryPage = await store.mediaResponse(new Request(`${mediaUrl(work.id, 'page.png')}?thumb=gallery`));
+  assert.equal(galleryPage.status, 200);
+  assert.equal(galleryPage.headers.get('content-type'), 'image/jpeg');
+  assert.deepEqual(Buffer.from(await galleryPage.arrayBuffer()), thumbnail);
+  assert.equal(calls, 3);
+  const galleryEtag = galleryPage.headers.get('etag');
+  assert.equal((await store.mediaResponse(new Request(`${mediaUrl(work.id, 'page.png')}?thumb=gallery`, { headers: { 'If-None-Match': galleryEtag } }))).status, 304);
 });

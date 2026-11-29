@@ -51,7 +51,10 @@ import okhttp3.Response;
 @OptIn(markerClass = UnstableApi.class)
 public final class OtohaMobilePlugin extends Plugin {
     private static final String CREATOR_URL = "https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0";
+    private static final long MAX_IMAGE_BYTES = 16_000_000L;
+    private static final long MAX_IMAGE_CACHE_BYTES = 128_000_000L;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
+    private final Object coverCacheLock = new Object();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ListenableFuture<MediaController> controllerFuture;
     private MediaController controller;
@@ -63,14 +66,18 @@ public final class OtohaMobilePlugin extends Plugin {
     private final Runnable playbackTick = new Runnable() {
         @Override public void run() {
             boolean active = controller != null && controller.isPlaying();
-            if (active) emitPlayback();
+            if (active || !"off".equals(PlaybackService.getSleepMode())) emitPlayback();
             handler.postDelayed(this, active ? 250 : 1000);
         }
     };
 
-    @Override public void load() { handler.postDelayed(playbackTick, 1000); }
+    @Override public void load() {
+        PlaybackService.setSleepListener(this::emitPlayback);
+        handler.postDelayed(playbackTick, 1000);
+    }
 
     @Override protected void handleOnDestroy() {
+        PlaybackService.setSleepListener(null);
         handler.removeCallbacks(playbackTick);
         releaseController();
         io.shutdown();
@@ -146,6 +153,7 @@ public final class OtohaMobilePlugin extends Plugin {
 
     @PluginMethod public void disconnect(PluginCall call) {
         handler.post(() -> {
+            PlaybackService.clearSleep();
             if (controller != null) { controller.stop(); controller.clearMediaItems(); }
             releaseController();
             getContext().stopService(new Intent(getContext(), PlaybackService.class));
@@ -189,7 +197,7 @@ public final class OtohaMobilePlugin extends Plugin {
     @PluginMethod public void image(PluginCall call) {
         String path = call.getString("path");
         String revision = call.getString("revision", "0");
-        if (!LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+)$")) { call.reject("无效的封面地址"); return; }
+        if (!LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+(?:/thumb)?)$")) { call.reject("无效的图片地址"); return; }
         if (revision.length() > 128) { call.reject("无效的音声库版本"); return; }
         io.execute(() -> {
             try {
@@ -300,6 +308,23 @@ public final class OtohaMobilePlugin extends Plugin {
         withController(call, media -> call.resolve(playbackState(media)));
     }
 
+    @PluginMethod public void setSleep(PluginCall call) {
+        String mode = call.getString("mode", "off");
+        Integer minutes = call.getInt("minutes", 0);
+        if (!"off".equals(mode) && !"timer".equals(mode) && !"track".equals(mode)) {
+            call.reject("未知的睡眠定时模式"); return;
+        }
+        int safeMinutes = minutes == null ? 0 : minutes;
+        if ("timer".equals(mode) && (safeMinutes < 1 || safeMinutes > 240)) {
+            call.reject("定时时长需在 1 到 240 分钟之间"); return;
+        }
+        handler.post(() -> {
+            PlaybackService.setSleep(mode, safeMinutes);
+            notifyListeners("playback", controller != null ? playbackState(controller) : emptyPlayback());
+            call.resolve();
+        });
+    }
+
     private synchronized void resetActiveClient() {
         activeClient = null;
         activeClientKey = null;
@@ -345,6 +370,7 @@ public final class OtohaMobilePlugin extends Plugin {
     private void emitPlayback() {
         if (Looper.myLooper() != Looper.getMainLooper()) { handler.post(this::emitPlayback); return; }
         if (controller != null) notifyListeners("playback", playbackState(controller));
+        else if (!"off".equals(PlaybackService.getSleepMode())) notifyListeners("playback", emptyPlayback());
     }
 
     private JSObject playbackState(MediaController media) {
@@ -362,7 +388,9 @@ public final class OtohaMobilePlugin extends Plugin {
                 .put("durationMs", Math.max(0, media.getDuration()))
                 .put("index", Math.max(0, media.getCurrentMediaItemIndex()))
                 .put("repeatMode", media.getRepeatMode())
-                .put("count", media.getMediaItemCount());
+                .put("count", media.getMediaItemCount())
+                .put("sleepMode", PlaybackService.getSleepMode())
+                .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs());
     }
 
     private JSObject emptyPlayback() {
@@ -370,6 +398,8 @@ public final class OtohaMobilePlugin extends Plugin {
                 .put("artist", "").put("coverPath", JSONObject.NULL).put("playing", false)
                 .put("error", JSONObject.NULL)
                 .put("positionMs", 0).put("durationMs", 0).put("index", 0).put("count", 0)
+                .put("sleepMode", PlaybackService.getSleepMode())
+                .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs())
                 .put("repeatMode", getContext().getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE)
                         .getInt("repeatMode", Player.REPEAT_MODE_OFF));
     }
@@ -385,7 +415,7 @@ public final class OtohaMobilePlugin extends Plugin {
     private File cacheImage(String path, String revision) throws Exception {
         JSONObject pairing = new PairingStore(getContext()).load();
         if (pairing == null) throw new IllegalStateException("请先与电脑配对");
-        if (revision.length() > 128 || !LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+)$")) throw new IllegalArgumentException("无效的封面地址");
+        if (revision.length() > 128 || !LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+(?:/thumb)?)$")) throw new IllegalArgumentException("无效的图片地址");
         byte[] digest = MessageDigest.getInstance("SHA-256").digest((pairing.getString("fingerprint") + ":" + revision + ":" + path).getBytes(StandardCharsets.UTF_8));
         StringBuilder name = new StringBuilder();
         for (byte value : digest) name.append(String.format("%02x", value & 0xff));
@@ -397,7 +427,7 @@ public final class OtohaMobilePlugin extends Plugin {
             try (Response response = pairedClient().get(path)) {
                 if (response.body() == null) throw new IOException("图片内容为空");
                 long size = response.body().contentLength();
-                if (size > 4_000_000) throw new IOException("图片过大");
+                if (size > MAX_IMAGE_BYTES) throw new IOException("图片过大");
                 String type = response.header("Content-Type", "").split(";")[0].trim().toLowerCase();
                 if (!type.matches("image/(?:jpeg|png|webp|gif|bmp|avif)")) throw new IOException("不支持的图片类型");
                 String extension = type.equals("image/jpeg") ? "jpg" : type.substring("image/".length());
@@ -409,7 +439,7 @@ public final class OtohaMobilePlugin extends Plugin {
                     int count;
                     while ((count = input.read(chunk)) != -1) {
                         readSize += count;
-                        if (readSize > 4_000_000) throw new IOException("图片过大");
+                        if (readSize > MAX_IMAGE_BYTES) throw new IOException("图片过大");
                         output.write(chunk, 0, count);
                     }
                     if (readSize == 0) throw new IOException("图片内容为空");
@@ -420,8 +450,10 @@ public final class OtohaMobilePlugin extends Plugin {
                 if (!temporary.renameTo(image)) { temporary.delete(); throw new IOException("无法保存封面缓存"); }
             }
         }
-        image.setLastModified(System.currentTimeMillis());
-        trimCovers(directory);
+        synchronized (coverCacheLock) {
+            image.setLastModified(System.currentTimeMillis());
+            trimCovers(directory);
+        }
         return image;
     }
 
@@ -430,9 +462,15 @@ public final class OtohaMobilePlugin extends Plugin {
         if (files == null) return;
         long total = 0;
         for (File file : files) total += file.length();
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
-        for (File file : files) {
-            if (total <= 64_000_000) break;
+        long[][] order = new long[files.length][2];
+        for (int i = 0; i < files.length; i++) {
+            order[i][0] = i;
+            order[i][1] = files[i].lastModified();
+        }
+        Arrays.sort(order, Comparator.comparingLong(item -> item[1]));
+        for (long[] entry : order) {
+            if (total <= MAX_IMAGE_CACHE_BYTES) break;
+            File file = files[(int) entry[0]];
             long size = file.length();
             if (file.delete()) total -= size;
         }

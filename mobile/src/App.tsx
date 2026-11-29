@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Disc3, Heart, Video,
+  ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Disc3, Heart, Image as ImageIcon, Moon, Video,
   ListMusic, LoaderCircle, Music2, Pause, Play, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine,
   Search, Settings2, SkipBack, SkipForward, Unplug, Wifi, X, Check, Palette,
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import { getImage, getJson, native, type LibraryResponse, type MobileEntry, type MobileSubtitleOption, type MobileWork, type Pairing, type PlaybackState, type QueueTrack, type SubtitleContentResponse, type TrackSubtitlesResponse } from './api';
+import ImageLightbox from './ImageLightbox';
+import MarqueeText from './MarqueeText';
+import SleepSheet, { formatSleepClock } from './SleepSheet';
 import SubtitleView from './SubtitleView';
 import { version as appVersion } from '../package.json';
 
@@ -63,6 +66,7 @@ function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) {
 const initialPlayback: PlaybackState = {
   workId: null, entryId: null, title: '', artist: '', coverPath: null,
   playing: false, error: null, positionMs: 0, durationMs: 0, index: 0, count: 0, repeatMode: 0,
+  sleepMode: 'off', sleepRemainingMs: 0,
 };
 
 function formatTime(ms: number) {
@@ -98,10 +102,12 @@ function useCover(path: string | null, revision: string | number) {
   return { element, source };
 }
 
-function Cover({ path, title, className = '', revision = 0 }: { path: string | null; title: string; className?: string; revision?: string | number }) {
+function Cover({ path, title, className = '', revision = 0, fallback = 'disc' }: { path: string | null; title: string; className?: string; revision?: string | number; fallback?: 'disc' | 'image' }) {
   const { element, source } = useCover(path, revision);
   return <div className={`cover ${className}`} ref={element}>
-    {source ? <img src={source} alt={`${title}封面`} /> : <div className="cover-fallback"><Disc3 size={38} strokeWidth={1.25} /></div>}
+    {source
+      ? <img src={source} alt={fallback === 'image' ? title : `${title}封面`} />
+      : <div className="cover-fallback">{fallback === 'image' ? <ImageIcon size={28} strokeWidth={1.25} /> : <Disc3 size={38} strokeWidth={1.25} />}</div>}
   </div>;
 }
 
@@ -138,6 +144,10 @@ function App() {
   const [subtitleContentLoading, setSubtitleContentLoading] = useState(false);
   const [subtitleError, setSubtitleError] = useState('');
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
+  const [workTab, setWorkTab] = useState<'files' | 'images'>('files');
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [sleepSheetOpen, setSleepSheetOpen] = useState(false);
+  const [sleepCustomMinutes, setSleepCustomMinutes] = useState('');
   const playlistTrigger = useRef<HTMLButtonElement>(null);
   const playlistDrawer = useRef<HTMLElement>(null);
   const playlistClose = useRef<HTMLButtonElement>(null);
@@ -234,7 +244,9 @@ function App() {
 
   useEffect(() => {
     const onBack = () => {
-      if (playlistDrawerOpen) setPlaylistDrawerOpen(false);
+      if (lightboxIndex !== null) setLightboxIndex(null);
+      else if (sleepSheetOpen) setSleepSheetOpen(false);
+      else if (playlistDrawerOpen) setPlaylistDrawerOpen(false);
       else if (screen === 'settings') setScreen(settingsReturnScreen);
       else if (screen === 'player' && subtitleOpen) setSubtitleOpen(false);
       else if (screen === 'player') setScreen(playerReturnScreen);
@@ -249,11 +261,13 @@ function App() {
       }
       else void native.minimize().catch(failure => setError(errorMessage(failure)));
     };
-    const onKeyDown = (event: KeyboardEvent) => { if (event.key === 'Escape' && playlistDrawerOpen) { event.preventDefault(); onBack(); } };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && (sleepSheetOpen || playlistDrawerOpen)) { event.preventDefault(); onBack(); }
+    };
     window.addEventListener('otoha:back', onBack);
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('otoha:back', onBack); window.removeEventListener('keydown', onKeyDown); };
-  }, [screen, pairing, work, tagFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen, subtitleOpen]);
+  }, [screen, pairing, work, tagFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen]);
 
   useEffect(() => {
     if (screen !== 'player' || !pairing || !playback.workId || !playback.entryId) {
@@ -364,11 +378,15 @@ function App() {
     subtitleListCache.current.clear();
     subtitleContentCache.current.clear();
     setSubtitleOpen(false);
+    setSleepSheetOpen(false);
+    setLightboxIndex(null);
     setPairing(null); setLibrary(null); setWork(null); setEntries([]);
     setScreen('connection'); setOnline(false); setError(''); setPlayback(initialPlayback);
   };
 
   const openWork = async (selected: MobileWork, activeEntryId?: string) => {
+    setLightboxIndex(null);
+    setWorkTab('files');
     if (!activeEntryId) {
       setWork(selected); setEntries([]); setExpanded(new Set()); setFocusEntryId(null);
       setError(''); setScreen('work');
@@ -449,6 +467,19 @@ function App() {
   };
 
   const audioEntries = useMemo(() => entries.filter(entry => entry.type === 'audio' && entry.url && entry.extension.toLowerCase() !== '.wma'), [entries]);
+  const imageEntries = useMemo(() => entries.filter(entry => entry.type === 'image' && entry.url), [entries]);
+  const applySleep = async (mode: 'off' | 'timer' | 'track', minutes?: number) => {
+    try {
+      await native.setSleep({ mode, minutes });
+      setPlayback(previous => ({
+        ...previous,
+        sleepMode: mode,
+        sleepRemainingMs: mode === 'timer' && minutes ? minutes * 60_000 : 0,
+      }));
+      setError('');
+      setSleepSheetOpen(false);
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
   const playTrack = async (selected: MobileEntry) => {
     if (!work) return;
     const tracks: QueueTrack[] = audioEntries.map(entry => ({
@@ -497,6 +528,14 @@ function App() {
       <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
       <span className="track-extension">MP4</span>
     </button>;
+    if (entry.type === 'image' && entry.url) {
+      const imageIndex = imageEntries.findIndex(item => item.id === entry.id);
+      return <button key={entry.id} data-entry-id={entry.id} className="track-row image-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}>
+        <span className="track-icon"><ImageIcon size={17} /></span>
+        <span className="track-name">{entry.name}</span>
+        <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'IMG'}</span>
+      </button>;
+    }
     if (entry.type !== 'audio') return null;
     if (entry.extension.toLowerCase() === '.wma') return <div key={entry.id} className="track-row unsupported" style={{ paddingLeft: `${19 + depth * 16}px` }}>
       <span className="track-icon"><Music2 size={16} /></span>
@@ -504,9 +543,10 @@ function App() {
       <span className="track-extension">WMA · 请在电脑端收听</span>
     </div>;
     const active = playback.workId === work?.id && playback.entryId === entry.id;
+    const trackTitle = entry.name.replace(/\.[^.]+$/, '');
     return <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => playTrack(entry)}>
       <span className="track-icon">{active && playback.playing ? <Music2 size={17} /> : <Play size={15} fill="currentColor" />}</span>
-      <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
+      {active ? <MarqueeText className="track-name" text={trackTitle} /> : <span className="track-name">{trackTitle}</span>}
       <span className="track-extension">{entry.extension.replace('.', '').toUpperCase()}</span>
     </button>;
   });
@@ -520,6 +560,9 @@ function App() {
   const title = shelf === 'all' ? '音声库' : shelf === 'favorites' ? '收藏' : library?.playlists.find(list => list.id === shelf)?.name ?? '播放列表';
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
   const repeatLabel = ['顺序播放', '单曲循环', '列表循环'][repeatMode];
+  const sleepMode = playback.sleepMode === 'timer' || playback.sleepMode === 'track' ? playback.sleepMode : 'off';
+  const sleepRemainingMs = typeof playback.sleepRemainingMs === 'number' ? playback.sleepRemainingMs : 0;
+  const sleepLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)} 后暂停` : sleepMode === 'track' ? '播完本曲暂停' : '睡眠定时';
 
   return <div className="app-shell">
     {screen === 'connection' && <main className="connection-screen">
@@ -569,7 +612,7 @@ function App() {
     {screen === 'work' && <main className="work-screen">
       <header className="subbar"><button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button><span>作品详情</span><div className="subbar-spacer" /></header>
       {work && <><div className="work-hero"><Cover path={work.coverUrl} title={work.title} className="hero-cover" revision={library?.revision} /><h1>{work.title}</h1><p>{work.circle || work.rjId || '未知社团'}</p><div className="work-meta"><span>{work.audioCount} 条音轨</span>{work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}{work.rjId && <span>{work.rjId}</span>}{work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}</div>{work.tags?.length > 0 && <div className="work-tags" aria-label="ジャンル标签">{work.tags.map(tag => <button key={tag} onClick={() => filterByTag(tag)}>#{tag}</button>)}</div>}</div>
-        <section className="track-section"><div className="section-heading"><h2>音轨与文件夹</h2><span>{audioEntries.length + entries.filter(entry => entry.type === 'video').length} 项</span></div>{error && <p className="error-box" role="alert">{error}</p>}{entries.length ? <div className="track-tree">{renderTree()}</div> : !error && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}</section>
+        <section className="track-section"><div className="section-heading"><h2>音轨与文件夹</h2><span>{imageEntries.length > 0 ? `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 媒体 · ${imageEntries.length} 图` : `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 项`}</span></div>{imageEntries.length > 0 && <div className="work-tabs" role="tablist" aria-label="作品内容分类"><button type="button" role="tab" aria-selected={workTab === 'files'} className={workTab === 'files' ? 'selected' : ''} onClick={() => setWorkTab('files')}>目录</button><button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button></div>}{error && <p className="error-box" role="alert">{error}</p>}{entries.length ? (workTab === 'images' && imageEntries.length > 0 ? <div className="work-image-grid">{imageEntries.map((item, idx) => <button key={item.id} type="button" className="work-image-card" onClick={() => setLightboxIndex(idx)}><Cover path={`${item.url}/thumb`} title={item.name} fallback="image" revision={library?.revision} /><span>{item.name}</span></button>)}</div> : <div className="track-tree">{renderTree()}</div>) : !error && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}</section>
       </>}
     </main>}
 
@@ -606,7 +649,7 @@ function App() {
           </>
         )}
       </div>
-      <div className="player-title"><h1>{playback.title || '尚未播放'}</h1><p>{playback.artist}</p></div>
+      <div className="player-title"><MarqueeText as="h1" text={playback.title || '尚未播放'} />{playback.artist ? <MarqueeText as="p" text={playback.artist} /> : <p />}</div>
       {error && <div className="player-error" role="alert"><span>{error}</span></div>}
       {playback.error && <div className="player-error" role="alert"><span>{playback.error}</span><button onClick={() => control('retry')}>重试播放</button></div>}
       <div className="seek-area"><input type="range" aria-label="播放进度" min="0" max={Math.max(1, playback.durationMs)} value={seekPosition ?? playback.positionMs} onChange={event => setSeekPosition(Number(event.target.value))} onPointerUp={event => { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); }} onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); } }} /><div><span>{formatTime(seekPosition ?? playback.positionMs)}</span><span>{formatTime(playback.durationMs)}</span></div></div>
@@ -617,14 +660,33 @@ function App() {
         <button aria-label="下一首" onClick={() => control('next')}><SkipForward size={25} fill="currentColor" /></button>
         <button className="work-control" aria-label={locatingTrack ? '正在查找所属作品' : '查看所属作品'} title="查看所属作品" onClick={viewCurrentWork} disabled={!playback.workId || locatingTrack}>{locatingTrack ? <LoaderCircle className="spin" size={23} /> : <Disc3 size={23} />}</button>
       </div>
-      <div className="player-extras"><button onClick={() => { const next = speed === 1 ? 1.25 : speed === 1.25 ? 1.5 : speed === 1.5 ? 2 : 1; setSpeed(next); control('speed', next); }} aria-label="播放速度">{speed.toFixed(speed === 1 ? 0 : speed === 1.5 ? 1 : 2)}× 速度</button><span>{playback.count ? `${playback.index + 1} / ${playback.count}` : ''}</span></div>
+      <div className="player-extras"><button onClick={() => { const next = speed === 1 ? 1.25 : speed === 1.25 ? 1.5 : speed === 1.5 ? 2 : 1; setSpeed(next); control('speed', next); }} aria-label="播放速度">{speed.toFixed(speed === 1 ? 0 : speed === 1.5 ? 1 : 2)}× 速度</button><button type="button" className={`player-sleep-btn ${sleepMode !== 'off' ? 'active' : ''}`} aria-label={sleepLabel} onClick={() => setSleepSheetOpen(true)}><Moon size={14} /><span>{sleepLabel}</span></button><span>{playback.count ? `${playback.index + 1} / ${playback.count}` : ''}</span></div>
     </main>}
 
     {screen === 'connection' && pairing && <button className="connection-back" onClick={() => setScreen('library')}><X size={18} />返回音声库</button>}
-    {screen !== 'connection' && playback.entryId && screen !== 'player' && <button className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} onClick={openPlayer}><Cover path={playback.coverPath} title={playback.title} revision={library?.revision} /><span className="mini-info"><strong>{playback.title}</strong><small>{playback.artist}</small></span><span className="mini-control" onClick={event => { event.stopPropagation(); control(playback.playing ? 'pause' : 'play'); }}>{playback.playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}</span></button>}
+    {screen !== 'connection' && playback.entryId && screen !== 'player' && <button className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} onClick={openPlayer}><Cover path={playback.coverPath} title={playback.title} revision={library?.revision} /><span className="mini-info"><MarqueeText as="strong" text={playback.title} /><small>{playback.artist}</small></span><span className="mini-control" onClick={event => { event.stopPropagation(); control(playback.playing ? 'pause' : 'play'); }}>{playback.playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}</span></button>}
     {(screen === 'library' || (screen === 'settings' && pairing)) && <nav className="bottom-nav" aria-label="主导航"><button className={screen === 'library' ? 'active' : ''} aria-current={screen === 'library' ? 'page' : undefined} onClick={() => setScreen('library')}><Disc3 size={21} /><span>音声库</span></button><button className={screen === 'settings' ? 'active' : ''} aria-current={screen === 'settings' ? 'page' : undefined} onClick={() => openSettings('library')}><Settings2 size={21} /><span>设置</span></button></nav>}
     {screen === 'work' && playback.entryId && <div className="work-bottom-space" />}
     {playlistDrawerOpen && screen === 'library' && <div className="playlist-layer"><button className="playlist-backdrop" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)} /><aside ref={playlistDrawer} className="playlist-drawer" role="dialog" aria-modal="true" aria-label="播放列表"><header><div><ListMusic size={20} /><h2>播放列表</h2></div><button ref={playlistClose} className="icon-button" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)}><X size={22} /></button></header><div className="playlist-drawer-content"><button className={`playlist-item ${shelf === 'all' ? 'selected' : ''}`} onClick={() => selectShelf('all')}><Disc3 size={19} /><span>全部作品</span><small>{library?.works.length ?? 0}</small>{shelf === 'all' && <Check size={17} />}</button><button className={`playlist-item ${shelf === 'favorites' ? 'selected' : ''}`} onClick={() => selectShelf('favorites')}><Heart size={19} /><span>收藏</span><small>{library?.works.filter(item => item.favorite).length ?? 0}</small>{shelf === 'favorites' && <Check size={17} />}</button><h3>我的播放列表</h3>{library?.playlists.length ? library.playlists.map(list => <button key={list.id} className={`playlist-item ${shelf === list.id ? 'selected' : ''}`} onClick={() => selectShelf(list.id)}><ListMusic size={19} /><span>{list.name}</span><small>{list.workIds.length}</small>{shelf === list.id && <Check size={17} />}</button>) : <p className="playlist-empty">还没有播放列表，可在电脑端创建。</p>}</div></aside></div>}
+    <SleepSheet
+      open={sleepSheetOpen}
+      sleepMode={sleepMode}
+      sleepRemainingMs={sleepRemainingMs}
+      customMinutes={sleepCustomMinutes}
+      onCustomMinutesChange={setSleepCustomMinutes}
+      onSelect={(mode, minutes) => void applySleep(mode, minutes)}
+      onClose={() => setSleepSheetOpen(false)}
+      error={error}
+    />
+    {lightboxIndex !== null && imageEntries.length > 0 && (
+      <ImageLightbox
+        images={imageEntries}
+        index={lightboxIndex}
+        revision={library?.revision ?? 0}
+        onChangeIndex={setLightboxIndex}
+        onClose={() => setLightboxIndex(null)}
+      />
+    )}
   </div>;
 }
 

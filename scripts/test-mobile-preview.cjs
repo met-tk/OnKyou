@@ -16,8 +16,12 @@ const workId = 'a'.repeat(24);
 const otherId = 'b'.repeat(24);
 const trackId = 'c'.repeat(24);
 const videoId = 'd'.repeat(24);
+const img1Id = '9'.repeat(24);
+const img2Id = '8'.repeat(24);
 const subCnId = '1'.repeat(24);
 const subJaId = '2'.repeat(24);
+const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const LONG_TITLE = '01_这是一个非常长非常长用于验证移动端播放器主标题与迷你播放器自动滚动显示完整内容的测试音轨标题_Extended_Mix';
 const work = {
   id: workId, title: '测试音声', rjId: 'RJ123456', circle: '测试社团', cvs: ['声优甲', '声优乙'],
   tags: ['ASMR', '睡眠'], description: '', coverUrl: null, audioCount: 1, videoCount: 1,
@@ -28,8 +32,10 @@ const fixture = {
   entries: [
     { id: 'e'.repeat(24), path: '第一章', name: '第一章', parent: '', type: 'folder', size: 0, extension: '', url: null },
     { id: 'f'.repeat(24), path: '第一章/夜晚', name: '夜晚', parent: '第一章', type: 'folder', size: 0, extension: '', url: null },
-    { id: trackId, path: '第一章/夜晚/01.wav', name: '01.wav', parent: '第一章/夜晚', type: 'audio', size: 100, extension: '.wav', url: `/v1/works/${workId}/tracks/${trackId}` },
+    { id: trackId, path: `第一章/夜晚/${LONG_TITLE}.wav`, name: `${LONG_TITLE}.wav`, parent: '第一章/夜晚', type: 'audio', size: 100, extension: '.wav', url: `/v1/works/${workId}/tracks/${trackId}` },
     { id: videoId, path: '第一章/夜晚/特典.mp4', name: '特典.mp4', parent: '第一章/夜晚', type: 'video', size: 200, extension: '.mp4', url: `/v1/works/${workId}/videos/${videoId}` },
+    { id: img1Id, path: '第一章/夜晚/插画01.jpg', name: '插画01.jpg', parent: '第一章/夜晚', type: 'image', size: 300, extension: '.jpg', url: `/v1/works/${workId}/images/${img1Id}` },
+    { id: img2Id, path: '封面差分.jfif', name: '封面差分.jfif', parent: '', type: 'image', size: 320, extension: '.jfif', url: `/v1/works/${workId}/images/${img2Id}` },
     { id: subCnId, path: '第一章/夜晚/01.zh.lrc', name: '01.zh.lrc', parent: '第一章/夜晚', type: 'text', size: 120, extension: '.lrc', url: `/v1/works/${workId}/subtitles/${subCnId}` },
     { id: subJaId, path: '第一章/夜晚/01.ja.lrc', name: '01.ja.lrc', parent: '第一章/夜晚', type: 'text', size: 120, extension: '.lrc', url: `/v1/works/${workId}/subtitles/${subJaId}` },
   ],
@@ -66,7 +72,8 @@ const fixture = {
       ],
     },
   },
-  playback: { workId, entryId: trackId, title: '01', artist: '测试社团', coverPath: null, playing: true, error: null, positionMs: 15000, durationMs: 60000, index: 0, count: 1, repeatMode: 0 },
+  playback: { workId, entryId: trackId, title: LONG_TITLE, artist: '测试社团', coverPath: null, playing: true, error: null, positionMs: 15000, durationMs: 60000, index: 0, count: 1, repeatMode: 0, sleepMode: 'off', sleepRemainingMs: 0 },
+  tinyPng: TINY_PNG,
 };
 
 async function ready() {
@@ -93,9 +100,10 @@ async function ready() {
       await page.addInitScript(data => {
         window.androidBridge = {};
         window.__controls = [];
+        window.__sleepCalls = [];
         window.__minimized = false;
         window.__creatorOpened = false;
-        const names = ['getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener', 'openVideo', 'openCreatorProfile', 'play', 'control', 'disconnect', 'pair', 'scan', 'minimize'];
+        const names = ['getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener', 'openVideo', 'openCreatorProfile', 'play', 'control', 'setSleep', 'disconnect', 'pair', 'scan', 'minimize'];
         window.Capacitor = {
           PluginHeaders: [{ name: 'OtohaMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
           nativePromise: async (_plugin, method, options) => {
@@ -112,8 +120,9 @@ async function ready() {
             if (method === 'openVideo') { window.__videoOpened = options.path; return {}; }
             if (method === 'openCreatorProfile') { window.__creatorOpened = true; return {}; }
             if (method === 'control') { window.__controls.push(options); return {}; }
+            if (method === 'setSleep') { window.__sleepCalls.push(options); return {}; }
             if (method === 'minimize') { window.__minimized = true; return {}; }
-            if (method === 'image') return { fileUri: '' };
+            if (method === 'image') return { fileUri: data.tinyPng };
             return {};
           },
           nativeCallback: async () => 'test-listener',
@@ -160,7 +169,7 @@ async function ready() {
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('heading', { name: '外观主题' }).waitFor();
       assert.equal(await page.locator('.theme-choice').count(), 6);
-      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.8\.0/);
+      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.9\.0/);
       const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
       assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
       await creatorLink.click();
@@ -204,7 +213,23 @@ async function ready() {
       await page.getByRole('button', { name: '#ASMR' }).click();
       assert.equal(await page.locator('.work-card').count(), 1, 'tag filter must keep only exact matches');
       await page.screenshot({ path: path.join(output, `mobile-filter-${width}.png`) });
+      await page.locator('.mini-player .marquee-box.is-scrolling').waitFor({ state: 'visible' });
       await page.locator('.mini-player').click();
+      await page.locator('.player-title h1.marquee-box.is-scrolling').waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '睡眠定时' }).click();
+      await page.getByRole('dialog', { name: '睡眠定时' }).waitFor({ state: 'visible' });
+      await page.getByRole('dialog', { name: '睡眠定时' }).getByRole('button', { name: '15 分钟', exact: true }).click();
+      assert(await page.evaluate(() => window.__sleepCalls.some(item => item.mode === 'timer' && item.minutes === 15)), 'preset sleep timer must call native setSleep');
+      await page.getByRole('button', { name: '15:00 后暂停' }).click();
+      await page.getByRole('dialog', { name: '睡眠定时' }).getByRole('button', { name: /播完当前音轨后暂停/ }).click();
+      assert(await page.evaluate(() => window.__sleepCalls.some(item => item.mode === 'track')), 'track-end sleep timer must call native setSleep');
+      await page.getByRole('button', { name: '播完本曲暂停' }).click();
+      await page.getByLabel('自定义分钟（1~240）').fill('45');
+      await page.getByRole('button', { name: '开始定时', exact: true }).click();
+      assert(await page.evaluate(() => window.__sleepCalls.some(item => item.mode === 'timer' && item.minutes === 45)), 'custom sleep timer must call native setSleep');
+      await page.getByRole('button', { name: '45:00 后暂停' }).click();
+      await page.getByRole('button', { name: '关闭定时', exact: true }).click();
+      assert(await page.evaluate(() => window.__sleepCalls.some(item => item.mode === 'off')), 'cancel sleep timer must call native setSleep off');
       const seekButtons = page.locator('.player-art .art-seek');
       assert.equal(await seekButtons.count(), 2, '15-second buttons must flank the cover');
       for (const button of await seekButtons.all()) {
@@ -246,6 +271,17 @@ async function ready() {
       await page.screenshot({ path: path.join(output, `mobile-located-track-${width}.png`) });
       await page.locator('.video-row').click();
       assert.equal(await page.evaluate(() => window.__videoOpened), `/v1/works/${workId}/videos/${videoId}`);
+      await page.getByRole('tab', { name: '图片 (2)' }).click();
+      assert.equal(await page.locator('.work-image-card').count(), 2, 'work gallery tab must display all work images');
+      await page.locator('.work-image-card').first().click();
+      await page.getByRole('dialog', { name: /图片查看：/ }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '下一张图片', exact: true }).click();
+      await page.getByText('2 / 2').waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '放大查看', exact: true }).click();
+      await page.getByRole('button', { name: '还原大小', exact: true }).waitFor({ state: 'visible' });
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.locator('.lightbox-overlay').waitFor({ state: 'detached' });
+      await page.getByRole('tab', { name: '目录', exact: true }).click();
       await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
       await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
       await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));

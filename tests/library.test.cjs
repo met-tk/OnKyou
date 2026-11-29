@@ -418,3 +418,19 @@ test('下载封面期间更改 RJ 关联不会写入旧作品资料', async t =>
   assert.equal(store.getLibrary().works[0].title, 'RJ123456');
   assert.equal(store.getLibrary().works[0].coverUrl, null);
 });
+
+test('支持 .jfif 图片格式并作为作品图片索引与本地封面', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('RJ777888/01.mp3', 'audio');
+  await write('RJ777888/cover.jfif', PNG);
+  await write('RJ777888/extra.JFIF', PNG);
+  const work = (await store.addRoot(root)).works[0];
+  assert.equal(work.coverUrl, `${mediaUrl(work.id, 'cover.jfif')}?thumb=1`);
+  const entries = await store.getEntries(work.id);
+  const images = entries.filter(item => item.type === 'image');
+  assert.equal(images.length, 2);
+  assert.ok(images.every(item => item.extension.toLowerCase() === '.jfif'));
+  const res = await store.mediaResponse(new Request(mediaUrl(work.id, 'extra.JFIF')));
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'image/jpeg');
+});

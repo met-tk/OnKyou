@@ -33,6 +33,7 @@ Content-Type: application/json
 | `GET` 或 `HEAD /v1/works/:workId/tracks/:entryId` | 音轨原文件，支持单段 `Range`、`206`、`416`。 |
 | `GET` 或 `HEAD /v1/works/:workId/videos/:entryId` | 已索引的 MP4 视频原文件，支持单段 `Range`、`206`、`416`。 |
 | `GET` 或 `HEAD /v1/works/:workId/images/:entryId` | 已索引的作品图片。 |
+| `GET` 或 `HEAD /v1/works/:workId/images/:entryId/thumb` | 已索引作品图片的缩略图（用于移动端图片浏览）。 |
 | `GET /v1/works/:workId/tracks/:entryId/subtitles` | 当前音轨匹配及作品内可用的字幕列表（`matched`、`score`、`label`、`url` 等）。 |
 | `GET /v1/works/:workId/subtitles/:entryId` | 已索引的字幕文件解析内容（`{id, path, name, format, timed, cues}`，限制 1 MB 以内）。 |
 
