@@ -9,7 +9,7 @@ const offline: LanStatus = { active: false, host: null, port: null, fingerprint:
 
 export default function LanSettings({ api, notify }: { api: LibraryAPI | null; notify: (message: string) => void }) {
   const [hosts, setHosts] = useState<LanHost[]>([]);
-  const [host, setHost] = useState('');
+  const [host, setHost] = useState('auto');
   const [status, setStatus] = useState<LanStatus>(offline);
   const [devices, setDevices] = useState<LanDevice[]>([]);
   const [pairing, setPairing] = useState<LanPairing | null>(null);
@@ -23,7 +23,9 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
       const [nextStatus, nextHosts, nextDevices] = await Promise.all([api.getLanStatus(), api.getLanHosts(), api.listLanDevices()]);
       setStatus(nextStatus);
       setHosts(nextHosts);
-      setHost(previous => nextStatus.host || (nextHosts.some(item => item.address === previous) ? previous : nextHosts[0]?.address || ''));
+      setHost(previous => nextStatus.active
+        ? (nextStatus.mode === 'auto' ? 'auto' : nextStatus.host || 'auto')
+        : (previous || 'auto'));
       setDevices(nextDevices);
       if (!nextStatus.active) { setPairing(null); setQr(''); }
       setError('');
@@ -93,7 +95,7 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
     <div className="section-heading"><div><h1>手机收听</h1></div></div>
     <div className={`lan-hero ${status.active ? 'is-active' : ''}`}>
       <span className="lan-hero-icon">{status.active ? <Wifi size={25} /> : <WifiOff size={25} />}</span>
-      <div><strong>{status.active ? '手机访问已开启' : '尚未开启手机访问'}</strong><p>{status.active ? `正在 ${status.host}:${status.port} 提供只读音声库` : '开启后，手机可扫码连接并直接收听。'}</p></div>
+      <div><strong>{status.active ? '手机访问已开启' : '尚未开启手机访问'}</strong><p>{status.active ? (status.host ? `正在 ${status.host}:${status.port} 提供只读音声库` : '正在等待局域网连接恢复…') : '开启后，手机可扫码连接并直接收听。可在偏好设置中启用开机常驻同步。'}</p></div>
       <span className="lan-state"><span />{status.active ? '运行中' : '已关闭'}</span>
     </div>
     {error && <p className="lan-error" role="alert">{error}</p>}
@@ -101,10 +103,10 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
       <div className="lan-card">
         <div className="lan-card-head"><Laptop2 size={20} /><div><h2>电脑服务</h2></div></div>
         <div className="lan-field"><span>连接网络</span>
-          <SelectMenu label="连接网络" value={host} onChange={setHost} disabled={working || status.active || !supported || !hosts.length} options={hosts.length ? hosts.map(item => ({ value: item.address, label: `${item.name} · ${item.address}` })) : [{ value: '', label: '未找到可用的局域网地址' }]} />
+          <SelectMenu label="连接网络" value={host} onChange={setHost} disabled={working || status.active || !supported} options={[{ value: 'auto', label: '自动适应局域网（推荐）' }, ...hosts.map(item => ({ value: item.address, label: `${item.name} · ${item.address}` }))]} />
         </div>
-        <p className="lan-help">请选择与手机同网段的 Wi-Fi 或以太网地址，避免 VPN、虚拟网卡、访客或公共网络。电脑休眠、断网或退出音羽时，播放会停止。</p>
-        <button className={status.active ? 'button lan-stop' : 'button button-primary lan-start'} onClick={() => void (status.active ? stop() : start())} disabled={working || !supported || !status.active && !host}>
+        <p className="lan-help">默认「自动适应局域网」会在电脑更换 Wi-Fi 或重新分配内网 IP 时保持已配对手机不断连；如需固定某张网卡，也可手动选择。可在「偏好设置」开启开机常驻同步。</p>
+        <button className={status.active ? 'button lan-stop' : 'button button-primary lan-start'} onClick={() => void (status.active ? stop() : start())} disabled={working || !supported || (!status.active && !host)}>
           {status.active ? <WifiOff size={16} /> : <Wifi size={16} />}{status.active ? '停止手机访问' : '开启手机访问'}
         </button>
       </div>

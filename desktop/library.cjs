@@ -14,9 +14,20 @@ const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
 const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1 };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto' };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
+const isPrivateIPv4 = value => {
+  if (typeof value !== 'string') return false;
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
+  if (!match || match.slice(1).some(part => part.length > 1 && part.startsWith('0'))) return false;
+  const octets = match.slice(1).map(Number);
+  if (octets.some(octet => octet < 0 || octet > 255)) return false;
+  const [a, b] = octets;
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+};
+const validLanHost = value => value === 'auto' || value === '127.0.0.1' || isPrivateIPv4(value);
+const savedLanHost = value => validLanHost(value) ? value : DEFAULT_SETTINGS.lanHost;
 const MAX_PLAYLISTS = 200;
 const MAX_PLAYLIST_WORKS = 5000;
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
@@ -154,7 +165,20 @@ class LibraryStore {
     try {
       const saved = JSON.parse(await fsp.readFile(this.stateFile, 'utf8'));
       if (!Array.isArray(saved.roots) || !Array.isArray(saved.works)) throw new Error('invalid data');
-      this.state = { ...this.state, ...saved, playlists: savedPlaylists(saved.playlists), settings: { ...DEFAULT_SETTINGS, ...saved.settings, theme: savedTheme(saved.settings?.theme), libraryZoom: savedZoom(saved.settings?.libraryZoom) }, warnings: [] };
+      this.state = {
+        ...this.state,
+        ...saved,
+        playlists: savedPlaylists(saved.playlists),
+        settings: {
+          ...DEFAULT_SETTINGS,
+          ...saved.settings,
+          theme: savedTheme(saved.settings?.theme),
+          libraryZoom: savedZoom(saved.settings?.libraryZoom),
+          backgroundSync: Boolean(saved.settings?.backgroundSync),
+          lanHost: savedLanHost(saved.settings?.lanHost),
+        },
+        warnings: [],
+      };
     } catch (error) {
       if (error.code !== 'ENOENT') {
         const backup = `${this.stateFile}.damaged-${Date.now()}.json`;
@@ -406,6 +430,14 @@ class LibraryStore {
     if ('libraryZoom' in patch) {
       if (!Number.isFinite(patch.libraryZoom) || patch.libraryZoom < 0.6 || patch.libraryZoom > 1.6) throw new Error('缩放比例超出范围。');
       updated.libraryZoom = Math.round(patch.libraryZoom * 100) / 100;
+    }
+    if ('backgroundSync' in patch) {
+      if (typeof patch.backgroundSync !== 'boolean') throw new Error('常驻同步设置无效。');
+      updated.backgroundSync = patch.backgroundSync;
+    }
+    if ('lanHost' in patch) {
+      if (!validLanHost(patch.lanHost)) throw new Error('局域网监听地址无效。');
+      updated.lanHost = patch.lanHost;
     }
     if ('playback' in patch) {
       const item = patch.playback;

@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const dgram = require('node:dgram');
 const fs = require('node:fs/promises');
 const https = require('node:https');
 const net = require('node:net');
@@ -183,4 +184,57 @@ test('撤销设备写盘失败时仍保持原授权，重启后不会发生权�
   const next = await restarted.start({ host: '127.0.0.1', port: 0 });
   assert.equal(next.deviceCount, 1);
   assert.equal(restarted.authenticated({ headers: { authorization: `Bearer ${token}` } }), true);
+});
+
+test('切换监听模式保留证书指纹与已配对设备；auto 模式拦截恶意 Host 与未授权 UDP 探测', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-persist-test-'));
+  const dataDir = path.join(directory, 'data');
+  const library = new LibraryStore(dataDir);
+  await library.init();
+  const server = new LanServer(library, dataDir);
+  t.after(async () => {
+    await server.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const first = await server.start({ host: '127.0.0.1', port: 0, discoveryPort: 0 });
+  const pairing = server.createPairing();
+  const paired = await request(first, '/v1/pair', { method: 'POST', body: { code: pairing.code, deviceName: 'Android' } });
+  const { token } = JSON.parse(paired.body);
+  await server.stop();
+
+  const switched = new LanServer(library, dataDir);
+  t.after(() => switched.stop());
+  const next = await switched.start({ host: 'auto', port: 0, discoveryPort: 0 });
+  assert.equal(next.fingerprint, first.fingerprint);
+  assert.equal(next.deviceCount, 1);
+  assert.equal(next.mode, 'auto');
+  assert.equal((await request({ host: '127.0.0.1', port: next.port }, '/v1/library', { token })).status, 200);
+  assert.equal((await request({ host: '127.0.0.1', port: next.port }, '/v1/library', { token, headers: { Host: 'evil.example' } })).status, 421);
+
+  const discoveryPort = switched.discoveryPort();
+  assert.ok(Number.isInteger(discoveryPort) && discoveryPort > 0);
+  const udp = dgram.createSocket('udp4');
+  t.after(() => new Promise(resolve => { try { udp.close(resolve); } catch { resolve(); } }));
+  await new Promise(resolve => udp.bind(0, '127.0.0.1', resolve));
+
+  const badProbe = Buffer.from(JSON.stringify({ type: 'otoha-discover', fingerprint: '0'.repeat(64) }));
+  const gotBadReply = await new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false), 200);
+    udp.once('message', () => { clearTimeout(timer); resolve(true); });
+    udp.send(badProbe, discoveryPort, '127.0.0.1');
+  });
+  assert.equal(gotBadReply, false);
+
+  const goodProbe = Buffer.from(JSON.stringify({ type: 'otoha-discover', fingerprint: next.fingerprint }));
+  const reply = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('UDP 发现超时')), 1500);
+    udp.once('message', message => {
+      clearTimeout(timer);
+      resolve(JSON.parse(message.toString('utf8')));
+    });
+    udp.send(goodProbe, discoveryPort, '127.0.0.1');
+  });
+  assert.equal(reply.type, 'otoha-here');
+  assert.equal(reply.port, next.port);
+  assert.equal(reply.fingerprint, next.fingerprint);
 });

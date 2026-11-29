@@ -16,6 +16,7 @@ type Shelf = 'all' | 'favorites' | string;
 type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings';
 type ThemeId = 'dark-pink' | 'night-blue' | 'ink-green' | 'light-pink' | 'mist-blue' | 'warm-cream';
 type GridColumns = 1 | 2 | 3;
+type LibraryFilter = { kind: 'tag' | 'circle' | 'cv'; value: string } | null;
 
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 
@@ -121,7 +122,7 @@ function App() {
   const [theme, setTheme] = useState<ThemeId>(readTheme);
   const [shelf, setShelf] = useState<Shelf>('all');
   const [query, setQuery] = useState('');
-  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>(null);
   const [work, setWork] = useState<MobileWork | null>(null);
   const [entries, setEntries] = useState<MobileEntry[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -151,7 +152,7 @@ function App() {
   const playlistTrigger = useRef<HTMLButtonElement>(null);
   const playlistDrawer = useRef<HTMLElement>(null);
   const playlistClose = useRef<HTMLButtonElement>(null);
-  const tagReturn = useRef<{ work: MobileWork; entries: MobileEntry[]; expanded: Set<string> } | null>(null);
+  const filterReturn = useRef<{ screen: 'work' | 'player'; work: MobileWork | null; entries: MobileEntry[]; expanded: Set<string>; playerReturnScreen: 'library' | 'work' } | null>(null);
   const subtitleListCache = useRef<Map<string, MobileSubtitleOption[]>>(new Map());
   const subtitleContentCache = useRef<Map<string, SubtitleContentResponse>>(new Map());
 
@@ -189,6 +190,9 @@ function App() {
       setLibrary(value);
       setOnline(true);
       setError('');
+      if (Capacitor.isNativePlatform()) {
+        native.getPairing().then(({ pairing: latest }) => { if (latest) setPairing(latest); }).catch(() => {});
+      }
     } catch (failure) {
       setOnline(false);
       setError(errorMessage(failure));
@@ -251,13 +255,15 @@ function App() {
       else if (screen === 'player' && subtitleOpen) setSubtitleOpen(false);
       else if (screen === 'player') setScreen(playerReturnScreen);
       else if (screen === 'work' || (screen === 'connection' && pairing)) setScreen('library');
-      else if (screen === 'library' && tagFilter && tagReturn.current) {
-        setWork(tagReturn.current.work);
-        setEntries(tagReturn.current.entries);
-        setExpanded(tagReturn.current.expanded);
-        setTagFilter(null);
-        tagReturn.current = null;
-        setScreen('work');
+      else if (screen === 'library' && libraryFilter && filterReturn.current) {
+        const saved = filterReturn.current;
+        setWork(saved.work);
+        setEntries(saved.entries);
+        setExpanded(saved.expanded);
+        setPlayerReturnScreen(saved.playerReturnScreen);
+        setLibraryFilter(null);
+        filterReturn.current = null;
+        setScreen(saved.screen);
       }
       else void native.minimize().catch(failure => setError(errorMessage(failure)));
     };
@@ -267,7 +273,7 @@ function App() {
     window.addEventListener('otoha:back', onBack);
     window.addEventListener('keydown', onKeyDown);
     return () => { window.removeEventListener('otoha:back', onBack); window.removeEventListener('keydown', onKeyDown); };
-  }, [screen, pairing, work, tagFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen]);
+  }, [screen, pairing, work, libraryFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen]);
 
   useEffect(() => {
     if (screen !== 'player' || !pairing || !playback.workId || !playback.entryId) {
@@ -441,17 +447,28 @@ function App() {
     finally { setLocatingTrack(false); }
   };
 
-  const filterByTag = (tag: string) => {
-    if (work) tagReturn.current = { work, entries, expanded: new Set(expanded) };
-    setShelf('all'); setQuery(''); setTagFilter(tag); setScreen('library');
+  const filterLibrary = (kind: 'tag' | 'circle' | 'cv', value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    if (screen === 'work' || screen === 'player') {
+      filterReturn.current = {
+        screen,
+        work,
+        entries,
+        expanded: new Set(expanded),
+        playerReturnScreen,
+      };
+    }
+    setSubtitleOpen(false);
+    setShelf('all'); setQuery(''); setLibraryFilter({ kind, value: trimmed }); setScreen('library');
   };
 
-  const clearTagFilter = () => { tagReturn.current = null; setTagFilter(null); };
+  const clearLibraryFilter = () => { filterReturn.current = null; setLibraryFilter(null); };
 
   const selectShelf = (next: Shelf) => {
     setShelf(next);
     setQuery('');
-    clearTagFilter();
+    clearLibraryFilter();
     setPlaylistDrawerOpen(false);
   };
 
@@ -554,9 +571,19 @@ function App() {
   const filteredWorks = useMemo(() => {
     const selected = library?.works.filter(item => shelf === 'all' ? true : shelf === 'favorites' ? item.favorite : library.playlists.find(list => list.id === shelf)?.workIds.includes(item.id)) ?? [];
     const normalized = query.trim().toLocaleLowerCase();
-    return selected.filter(item => (!tagFilter || item.tags?.includes(tagFilter)) &&
-      (!normalized || [item.title, item.circle, item.rjId, ...(item.cvs ?? [])].some(value => value?.toLocaleLowerCase().includes(normalized))));
-  }, [library, shelf, query, tagFilter]);
+    return selected.filter(item => {
+      const matchesFilter = !libraryFilter
+        || (libraryFilter.kind === 'tag' && item.tags?.includes(libraryFilter.value))
+        || (libraryFilter.kind === 'circle' && item.circle === libraryFilter.value)
+        || (libraryFilter.kind === 'cv' && item.cvs?.includes(libraryFilter.value));
+      return matchesFilter && (!normalized || [item.title, item.circle, item.rjId, ...(item.cvs ?? [])].some(value => value?.toLocaleLowerCase().includes(normalized)));
+    });
+  }, [library, shelf, query, libraryFilter]);
+  const currentPlayerWork = useMemo(() => {
+    if (!playback.workId) return null;
+    return library?.works.find(item => item.id === playback.workId) ?? (work?.id === playback.workId ? work : null);
+  }, [library, playback.workId, work]);
+  const filterPrefix = libraryFilter?.kind === 'circle' ? '社团' : libraryFilter?.kind === 'cv' ? '声优' : 'ジャンル';
   const title = shelf === 'all' ? '音声库' : shelf === 'favorites' ? '收藏' : library?.playlists.find(list => list.id === shelf)?.name ?? '播放列表';
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
   const repeatLabel = ['顺序播放', '单曲循环', '列表循环'][repeatMode];
@@ -578,10 +605,10 @@ function App() {
     {screen === 'library' && <main className="library-screen">
       <header className="library-toolbar"><label className="search-field"><Search size={19} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索作品、社团或 RJ 号" /><span className="sr-only">搜索音声库</span></label><button ref={playlistTrigger} className="playlist-trigger" aria-label="浏览播放列表" aria-expanded={playlistDrawerOpen} onClick={() => setPlaylistDrawerOpen(true)}><ListMusic size={22} /></button></header>
       <section className="page-intro"><h1>{title}</h1><p>{library ? `${filteredWorks.length} 部作品` : '正在读取电脑音声库'}</p></section>
-      {tagFilter && <div className="active-filter"><span>ジャンル：{tagFilter}</span><button onClick={clearTagFilter} aria-label={`清除 ${tagFilter} 筛选`}><X size={16} />清除</button></div>}
+      {libraryFilter && <div className="active-filter"><span>{filterPrefix}：{libraryFilter.value}</span><button onClick={clearLibraryFilter} aria-label={`清除 ${libraryFilter.value} 筛选`}><X size={16} />清除</button></div>}
       {error && <div className="inline-error" role="alert"><span>{error}</span><button onClick={refresh}>重试</button></div>}
       {!library && !error && <div className="loading-state"><LoaderCircle className="spin" size={26} />正在读取音声库</div>}
-      {library && filteredWorks.length === 0 && <div className="empty-state"><Disc3 size={39} strokeWidth={1.2} /><h2>{tagFilter || query ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>{!tagFilter && !query && <p>{shelf === 'all' ? '请在电脑端添加文件夹。' : '请在电脑端整理收藏和播放列表。'}</p>}</div>}
+      {library && filteredWorks.length === 0 && <div className="empty-state"><Disc3 size={39} strokeWidth={1.2} /><h2>{libraryFilter || query ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>{!libraryFilter && !query && <p>{shelf === 'all' ? '请在电脑端添加文件夹。' : '请在电脑端整理收藏和播放列表。'}</p>}</div>}
       {filteredWorks.length > 0 && <div className="work-grid" data-columns={columns}>{filteredWorks.map(item => <button className="work-card" key={item.id} onClick={() => openWork(item)}><Cover path={item.coverUrl} title={item.title} revision={library?.revision} /><span className="work-title">{item.title}</span><span className="work-circle">{item.circle || item.rjId || `${item.audioCount} 条音轨`}</span>{item.cvs?.length > 0 && <span className="work-cvs">{item.cvs.join('、')}</span>}</button>)}</div>}
       {library && <div className="library-footer"><button onClick={refresh} disabled={refreshing}><RotateCw size={15} className={refreshing ? 'spin' : ''} />刷新音声库</button></div>}
     </main>}
@@ -611,7 +638,7 @@ function App() {
 
     {screen === 'work' && <main className="work-screen">
       <header className="subbar"><button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button><span>作品详情</span><div className="subbar-spacer" /></header>
-      {work && <><div className="work-hero"><Cover path={work.coverUrl} title={work.title} className="hero-cover" revision={library?.revision} /><h1>{work.title}</h1><p>{work.circle || work.rjId || '未知社团'}</p><div className="work-meta"><span>{work.audioCount} 条音轨</span>{work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}{work.rjId && <span>{work.rjId}</span>}{work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}</div>{work.tags?.length > 0 && <div className="work-tags" aria-label="ジャンル标签">{work.tags.map(tag => <button key={tag} onClick={() => filterByTag(tag)}>#{tag}</button>)}</div>}</div>
+      {work && <><div className="work-hero"><Cover path={work.coverUrl} title={work.title} className="hero-cover" revision={library?.revision} /><h1>{work.title}</h1><div className="work-credits" aria-label="作品社团与声优">{work.circle ? <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></button> : <span className="credit-fallback">{work.rjId || '未知社团'}</span>}{work.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}</div><div className="work-meta"><span>{work.audioCount} 条音轨</span>{work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}{work.rjId && <span>{work.rjId}</span>}{work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}</div>{work.tags?.length > 0 && <div className="work-tags" aria-label="ジャンル标签">{work.tags.map(tag => <button key={tag} onClick={() => filterLibrary('tag', tag)}>#{tag}</button>)}</div>}</div>
         <section className="track-section"><div className="section-heading"><h2>音轨与文件夹</h2><span>{imageEntries.length > 0 ? `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 媒体 · ${imageEntries.length} 图` : `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 项`}</span></div>{imageEntries.length > 0 && <div className="work-tabs" role="tablist" aria-label="作品内容分类"><button type="button" role="tab" aria-selected={workTab === 'files'} className={workTab === 'files' ? 'selected' : ''} onClick={() => setWorkTab('files')}>目录</button><button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button></div>}{error && <p className="error-box" role="alert">{error}</p>}{entries.length ? (workTab === 'images' && imageEntries.length > 0 ? <div className="work-image-grid">{imageEntries.map((item, idx) => <button key={item.id} type="button" className="work-image-card" onClick={() => setLightboxIndex(idx)}><Cover path={`${item.url}/thumb`} title={item.name} fallback="image" revision={library?.revision} /><span>{item.name}</span></button>)}</div> : <div className="track-tree">{renderTree()}</div>) : !error && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}</section>
       </>}
     </main>}
@@ -649,7 +676,7 @@ function App() {
           </>
         )}
       </div>
-      <div className="player-title"><MarqueeText as="h1" text={playback.title || '尚未播放'} />{playback.artist ? <MarqueeText as="p" text={playback.artist} /> : <p />}</div>
+      <div className="player-title"><MarqueeText as="h1" text={playback.title || '尚未播放'} />{currentPlayerWork && (currentPlayerWork.circle || currentPlayerWork.cvs?.length > 0) ? <div className="player-credits" aria-label="作品社团与声优">{currentPlayerWork.circle && <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', currentPlayerWork.circle)} aria-label={`按社团筛选：${currentPlayerWork.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{currentPlayerWork.circle}</span></button>}{currentPlayerWork.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}</div> : playback.artist ? <MarqueeText as="p" text={playback.artist} /> : <p />}</div>
       {error && <div className="player-error" role="alert"><span>{error}</span></div>}
       {playback.error && <div className="player-error" role="alert"><span>{playback.error}</span><button onClick={() => control('retry')}>重试播放</button></div>}
       <div className="seek-area"><input type="range" aria-label="播放进度" min="0" max={Math.max(1, playback.durationMs)} value={seekPosition ?? playback.positionMs} onChange={event => setSeekPosition(Number(event.target.value))} onPointerUp={event => { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); }} onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); } }} /><div><span>{formatTime(seekPosition ?? playback.positionMs)}</span><span>{formatTime(playback.durationMs)}</span></div></div>

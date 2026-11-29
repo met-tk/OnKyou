@@ -169,7 +169,7 @@ async function ready() {
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('heading', { name: '外观主题' }).waitFor();
       assert.equal(await page.locator('.theme-choice').count(), 6);
-      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.9\.0/);
+      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.10\.0/);
       const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
       assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
       await creatorLink.click();
@@ -210,6 +210,8 @@ async function ready() {
       await page.getByRole('button', { name: '音声库', exact: true }).last().click();
       assert.equal(await page.locator('.work-grid').getAttribute('data-columns'), '2', '2-column layout must restore');
       await page.locator('.work-card').first().click();
+      await page.getByRole('button', { name: '按社团筛选：测试社团' }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '按声优筛选：声优甲' }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: '#ASMR' }).click();
       assert.equal(await page.locator('.work-card').count(), 1, 'tag filter must keep only exact matches');
       await page.screenshot({ path: path.join(output, `mobile-filter-${width}.png`) });
@@ -285,6 +287,19 @@ async function ready() {
       await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
       await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
       await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.locator('.work-hero h1').getByText('测试音声').waitFor();
+      await page.getByRole('button', { name: '按社团筛选：测试社团' }).click();
+      await page.locator('.active-filter').getByText('社团：测试社团').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.work-card').count(), 2, 'circle filter must match both works from same circle');
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.locator('.work-hero h1').getByText('测试音声').waitFor();
+      await page.locator('.mini-player').click();
+      await page.locator('.player-credits').getByRole('button', { name: '按声优筛选：声优甲' }).click();
+      await page.locator('.active-filter').getByText('声优：声优甲').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.work-card').count(), 1, 'CV filter must match works with selected CV');
+      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.locator('.player-credits').getByRole('button', { name: '按社团筛选：测试社团' }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '收起播放器' }).click();
       await page.locator('.work-hero h1').getByText('测试音声').waitFor();
       await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
       await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();

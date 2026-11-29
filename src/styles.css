@@ -260,6 +260,11 @@ input[type='range']:disabled { opacity: .4; cursor: default; }
 .setting-row h3 { font-size: 13px; margin-bottom: 8px; }
 .setting-row p { font-size: 11px; color: var(--muted); }
 .setting-row .select-menu { min-width: 120px; }
+.toggle-switch { position: relative; flex-shrink: 0; width: 46px; height: 26px; padding: 3px; border-radius: 999px; border: 1px solid var(--line); background: var(--rail); transition: background-color .18s, border-color .18s; }
+.toggle-switch.is-on { background: var(--accent); border-color: var(--accent); }
+.toggle-switch:disabled { opacity: .45; cursor: not-allowed; }
+.toggle-thumb { display: block; width: 18px; height: 18px; border-radius: 50%; background: var(--text); transition: transform .18s, background-color .18s; }
+.toggle-switch.is-on .toggle-thumb { transform: translateX(20px); background: var(--ink); }
 .theme-setting { align-items: stretch; flex-direction: column; gap: 16px; }
 .theme-setting h3 { margin: 0; }
 .theme-groups { display: grid; gap: 18px; width: min(100%, 650px); }

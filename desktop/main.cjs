@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, shell, Menu, Tray } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeImage, powerMonitor, protocol, shell, Menu, Tray } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -9,6 +9,7 @@ const { prepareStorage } = require('./storage.cjs');
 const { LanServer } = require('./lan-server.cjs');
 
 const testMode = process.argv.includes('--test-mode') || process.env.OTOHA_TEST === '1';
+const startHidden = !testMode && process.argv.includes('--background');
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 const { dataDir } = prepareStorage({ packaged: app.isPackaged, executable: process.execPath, projectRoot: path.join(__dirname, '..'), localAppData: process.env.LOCALAPPDATA, testMode, override: process.env.OTOHA_DATA_DIR });
 // 所有应用数据集中存放，安装版卸载时可按归属标记完整清理。
@@ -31,8 +32,81 @@ let mainWindow;
 let library;
 let lanServer;
 let tray;
+let syncRetryTimer = null;
+let syncLastError = '';
 const videoWindows = new Set();
 let readyToQuit = false;
+
+function applyLoginItem(enabled) {
+  if (!app.isPackaged || testMode || process.platform !== 'win32') return false;
+  app.setLoginItemSettings({ openAtLogin: Boolean(enabled), path: process.execPath, args: ['--background'] });
+  return Boolean(enabled);
+}
+
+function getOpenAtLogin() {
+  if (!app.isPackaged || testMode || process.platform !== 'win32') return false;
+  return Boolean(app.getLoginItemSettings({ path: process.execPath, args: ['--background'] }).openAtLogin);
+}
+
+function syncDesiredHost() {
+  const preferred = library?.getLibrary().settings.lanHost || 'auto';
+  if (preferred === 'auto' || preferred === '127.0.0.1') return preferred;
+  return lanServer.getHosts().some(item => item.address === preferred) ? preferred : 'auto';
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+  const status = lanServer?.getStatus() || { active: false };
+  const background = Boolean(library?.getLibrary().settings.backgroundSync);
+  const label = status.active
+    ? status.host ? `手机同步运行中 (${status.host}:${status.port})` : '等待局域网连接…'
+    : background ? '开机常驻同步等待网络…' : '手机访问已开启';
+  tray.setToolTip(`音羽 · ${label}`);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label, enabled: false },
+    { type: 'separator' },
+    { label: '打开音羽', click: () => void showMainWindow().catch(console.error) },
+    { label: '停止手机访问', click: () => void (async () => { await showMainWindow(); await stopLan(); })().catch(console.error) },
+    { type: 'separator' },
+    { label: '退出音羽', click: () => app.quit() },
+  ]));
+}
+
+async function startBackgroundSyncServer() {
+  if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
+  if (readyToQuit || !library?.getLibrary().settings.backgroundSync) return lanServer.getStatus();
+  try {
+    const status = await lanServer.start({ host: syncDesiredHost() });
+    if (readyToQuit || !library?.getLibrary().settings.backgroundSync) {
+      await lanServer.stop().catch(() => {});
+      return lanServer.getStatus();
+    }
+    syncLastError = '';
+    ensureTray();
+    updateTrayMenu();
+    return status;
+  } catch (error) {
+    if (readyToQuit || !library?.getLibrary().settings.backgroundSync) return lanServer.getStatus();
+    syncLastError = error instanceof Error ? error.message : String(error);
+    ensureTray();
+    updateTrayMenu();
+    syncRetryTimer = setTimeout(() => { void startBackgroundSyncServer().catch(() => {}); }, 15_000);
+    return lanServer.getStatus();
+  }
+}
+
+function getBackgroundSyncStatus() {
+  const settings = library.getLibrary().settings;
+  const lanStatus = lanServer.getStatus();
+  return {
+    enabled: Boolean(settings.backgroundSync),
+    openAtLogin: app.isPackaged && !testMode ? getOpenAtLogin() : Boolean(settings.backgroundSync),
+    preferredHost: settings.lanHost || 'auto',
+    active: Boolean(lanStatus.active),
+    lanStatus,
+    lastError: syncLastError,
+  };
+}
 
 async function showMainWindow() {
   if (!mainWindow) await createWindow();
@@ -42,19 +116,20 @@ async function showMainWindow() {
 }
 
 function ensureTray() {
-  if (tray) return;
-  tray = new Tray(path.join(__dirname, '..', 'dist', 'icon.ico'));
-  tray.setToolTip('音羽 · 手机访问已开启');
-  tray.setContextMenu(Menu.buildFromTemplate([
-    { label: '打开音羽', click: () => void showMainWindow().catch(console.error) },
-    { label: '停止手机访问', click: () => void (async () => { await showMainWindow(); await stopLan(); })().catch(console.error) },
-    { type: 'separator' },
-    { label: '退出音羽', click: () => app.quit() },
-  ]));
-  tray.on('double-click', () => void showMainWindow().catch(console.error));
+  if (!tray) {
+    tray = new Tray(path.join(__dirname, '..', 'dist', 'icon.ico'));
+    tray.on('double-click', () => void showMainWindow().catch(console.error));
+  }
+  updateTrayMenu();
 }
 
 async function stopLan() {
+  if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
+  syncLastError = '';
+  if (library?.getLibrary().settings.backgroundSync) {
+    await library.saveSettings({ backgroundSync: false }).catch(() => {});
+    applyLoginItem(false);
+  }
   if (!lanServer) return { active: false };
   await lanServer.stop();
   tray?.destroy();
@@ -78,8 +153,32 @@ function registerIpc(initialized) {
   handle('getLibrary', () => library.getLibrary());
   handle('getLanHosts', () => lanServer.getHosts());
   handle('getLanStatus', () => lanServer.getStatus());
-  handle('startLan', async host => { const status = await lanServer.start({ host }); ensureTray(); return status; });
+  handle('startLan', async host => {
+    const targetHost = host || 'auto';
+    const status = await lanServer.start({ host: targetHost });
+    await library.saveSettings({ lanHost: targetHost }).catch(() => {});
+    syncLastError = '';
+    ensureTray();
+    return status;
+  });
   handle('stopLan', () => stopLan());
+  handle('getBackgroundSyncStatus', () => getBackgroundSyncStatus());
+  handle('setBackgroundSync', async (enabled, preferredHost) => {
+    if (typeof enabled !== 'boolean') throw new Error('常驻同步参数无效。');
+    const patch = { backgroundSync: enabled };
+    if (preferredHost !== undefined) patch.lanHost = preferredHost;
+    await library.saveSettings(patch);
+    applyLoginItem(enabled);
+    if (enabled) await startBackgroundSyncServer();
+    else {
+      if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
+      syncLastError = '';
+      await lanServer.stop();
+      tray?.destroy();
+      tray = null;
+    }
+    return getBackgroundSyncStatus();
+  });
   handle('createLanPairing', () => lanServer.createPairing());
   handle('listLanDevices', () => lanServer.listDevices());
   handle('revokeLanDevice', id => lanServer.revokeDevice(id));
@@ -132,7 +231,7 @@ function registerIpc(initialized) {
   });
   handle('pickCover', async id => {
     library.work(id);
-    const chosen = await dialog.showOpenDialog(mainWindow, { title: '选择作品封面', buttonLabel: '使用此封面', properties: ['openFile'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'avif'] }] });
+    const chosen = await dialog.showOpenDialog(mainWindow, { title: '选择作品封面', buttonLabel: '使用此封面', properties: ['openFile'], filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'jfif', 'png', 'webp', 'gif', 'bmp', 'avif'] }] });
     return chosen.canceled || !chosen.filePaths[0] ? null : library.setCover(id, chosen.filePaths[0]);
   });
   handle('saveSettings', patch => library.saveSettings(patch));
@@ -169,8 +268,9 @@ async function createWindow() {
       mainWindow?.webContents.send('otoha:navigate', command === 'browser-backward' ? 'back' : 'forward');
   });
   mainWindow.on('close', event => {
-    if (!readyToQuit && lanServer?.getStatus().active) {
+    if (!readyToQuit && (lanServer?.getStatus().active || library?.getLibrary().settings.backgroundSync)) {
       event.preventDefault();
+      ensureTray();
       mainWindow.hide();
     }
   });
@@ -192,14 +292,26 @@ else {
       return bounded.toJPEG(82);
     } });
     lanServer = new LanServer(library, dataDir);
-    const initialized = library.init();
+    const initialized = Promise.all([library.init(), lanServer.loadPersisted()]);
     protocol.handle('oto-media', async request => {
       try { await initialized; return library.mediaResponse(request); }
       catch { return new Response('音声库初始化失败。', { status: 503 }); }
     });
     registerIpc(initialized);
-    // 立即显示界面的加载状态；数据操作等待同一个扫描任务，窗口控制始终可用。
-    await Promise.all([initialized, createWindow()]);
+    await initialized;
+    if (library.getLibrary().settings.backgroundSync) {
+      applyLoginItem(true);
+      await startBackgroundSyncServer().catch(() => {});
+      ensureTray();
+    }
+    powerMonitor.on('resume', () => {
+      if (library?.getLibrary().settings.backgroundSync && !lanServer?.getStatus().active) {
+        void startBackgroundSyncServer().catch(() => {});
+      }
+    });
+    if (!(startHidden && library.getLibrary().settings.backgroundSync)) {
+      await createWindow();
+    }
   }).catch(error => {
     console.error(error);
     if (!testMode) dialog.showErrorBox('音羽启动失败', `无法打开音声库：${error.message}\n请确认应用所在文件夹可写。`);
@@ -211,8 +323,11 @@ app.on('before-quit', event => {
   if (readyToQuit || !library) return;
   event.preventDefault();
   readyToQuit = true;
+  if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
+  tray?.destroy();
+  tray = null;
   Promise.allSettled([library.writeQueue, lanServer?.stop()]).finally(() => app.quit());
 });
 
-app.on('window-all-closed', () => { if (!lanServer?.getStatus().active) app.quit(); });
+app.on('window-all-closed', () => { if (!lanServer?.getStatus().active && !library?.getLibrary().settings.backgroundSync) app.quit(); });
 app.on('activate', () => { if (!mainWindow && library) createWindow().catch(console.error); });

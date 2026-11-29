@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const dgram = require('node:dgram');
 const fs = require('node:fs/promises');
 const https = require('node:https');
 const net = require('node:net');
@@ -15,12 +16,20 @@ const WORK_ID = /^[0-9a-f]{24}$/;
 const DEVICE_LIMIT = 16;
 const PAIR_LIFETIME_MS = 5 * 60 * 1000;
 const DEFAULT_PORT = 38271;
+const DISCOVERY_PORT = 38272;
+const CERT_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const PUBLIC_WORK_FIELDS = ['id', 'title', 'rjId', 'circle', 'cvs', 'tags', 'description', 'audioCount', 'videoCount', 'formats', 'addedAt', 'modifiedAt', 'favorite', 'lastPlayedAt', 'metadataStatus'];
 
 function privateIPv4(host) {
   if (net.isIP(host) !== 4) return false;
   const [a, b] = host.split('.').map(Number);
   return a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168;
+}
+
+function normalizeRemoteIp(address = '') {
+  if (address === '::1') return '127.0.0.1';
+  if (address.startsWith('::ffff:')) return address.slice(7);
+  return address;
 }
 
 function getHosts() {
@@ -33,7 +42,9 @@ function entryId(workId, relative) {
   return crypto.createHash('sha256').update(`${workId}\0${relative}`).digest('hex').slice(0, 24);
 }
 
-function certificate(host) {
+function certificate(hosts = []) {
+  const list = Array.isArray(hosts) ? hosts : [hosts];
+  const ips = [...new Set(['127.0.0.1', ...getHosts().map(item => item.address), ...list.filter(item => net.isIP(item) === 4)])];
   const keys = forge.pki.rsa.generateKeyPair({ bits: 2048, e: 0x10001 });
   const cert = forge.pki.createCertificate();
   cert.publicKey = keys.publicKey;
@@ -46,10 +57,15 @@ function certificate(host) {
     { name: 'basicConstraints', cA: false },
     { name: 'keyUsage', digitalSignature: true, keyEncipherment: true },
     { name: 'extKeyUsage', serverAuth: true },
-    { name: 'subjectAltName', altNames: [{ type: 7, ip: host }] },
+    { name: 'subjectAltName', altNames: ips.map(ip => ({ type: 7, ip })) },
   ]);
   cert.sign(keys.privateKey, forge.md.sha256.create());
-  return { host, key: forge.pki.privateKeyToPem(keys.privateKey), cert: forge.pki.certificateToPem(cert) };
+  return { host: ips[1] || ips[0] || '127.0.0.1', key: forge.pki.privateKeyToPem(keys.privateKey), cert: forge.pki.certificateToPem(cert) };
+}
+
+function validSavedDevices(saved) {
+  if (!Array.isArray(saved)) return null;
+  return saved.filter(item => item && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.pairedAt === 'string' && /^[0-9a-f]{64}$/.test(item.tokenHash)).slice(0, DEVICE_LIMIT);
 }
 
 async function writeJson(file, value) {
@@ -91,20 +107,64 @@ class LanServer {
     this.library = library;
     this.directory = path.join(dataDir, 'lan');
     this.server = null;
+    this.discoverySocket = null;
+    this.discoveryBoundPort = null;
+    this.listenMode = 'fixed';
+    this.fixedHost = null;
     this.host = null;
     this.port = null;
     this.fingerprint = null;
     this.devices = [];
     this.pairing = null;
     this.pairAttempts = new Map();
+    this.discoveryAttempts = new Map();
     this.writeQueue = Promise.resolve();
     this.starting = null;
     this.sockets = new Set();
   }
 
   getHosts() { return getHosts(); }
-  getStatus() { return { active: Boolean(this.server?.listening), host: this.host, port: this.port, fingerprint: this.fingerprint, deviceCount: this.devices.length }; }
+
+  currentHost() {
+    if (!this.server?.listening) return null;
+    if (this.listenMode === 'fixed') return this.fixedHost;
+    return getHosts()[0]?.address || null;
+  }
+
+  bestHostForPeer(peerIp) {
+    if (this.listenMode === 'fixed') return this.fixedHost;
+    const hosts = getHosts().map(item => item.address);
+    if (peerIp === '127.0.0.1') return hosts[0] || '127.0.0.1';
+    const prefix24 = peerIp.split('.').slice(0, 3).join('.') + '.';
+    const prefix16 = peerIp.split('.').slice(0, 2).join('.') + '.';
+    return hosts.find(ip => ip.startsWith(prefix24)) || hosts.find(ip => ip.startsWith(prefix16)) || hosts[0] || null;
+  }
+
+  discoveryPort() { return this.discoveryBoundPort; }
+
+  getStatus() {
+    const active = Boolean(this.server?.listening);
+    const host = this.currentHost();
+    return {
+      active,
+      host,
+      mode: this.listenMode,
+      port: active ? this.port : null,
+      fingerprint: active ? this.fingerprint : null,
+      deviceCount: this.devices.length,
+      waitingForNetwork: active && !host,
+    };
+  }
+
   listDevices() { return this.devices.map(({ id, name, pairedAt }) => ({ id, name, pairedAt })); }
+
+  async loadPersisted() {
+    if (this.server?.listening) return;
+    const deviceFile = path.join(this.directory, 'devices.json');
+    const saved = await readJson(deviceFile).catch(() => null);
+    const valid = validSavedDevices(saved);
+    if (valid) this.devices = valid;
+  }
 
   start(options = {}) {
     if (this.starting) return this.starting;
@@ -114,31 +174,45 @@ class LanServer {
     return job;
   }
 
-  async _start({ host, port = DEFAULT_PORT } = {}) {
-    if (this.server?.listening) return this.getStatus();
-    if (host !== '127.0.0.1' && !getHosts().some(item => item.address === host)) throw new Error('请选择当前电脑的内网 IPv4 地址。');
+  async _start({ host = 'auto', port = DEFAULT_PORT, discovery, discoveryPort } = {}) {
+    const requestedMode = host === 'auto' ? 'auto' : 'fixed';
+    const requestedHost = requestedMode === 'fixed' ? host : null;
+    if (this.server?.listening) {
+      if (this.listenMode === requestedMode && (requestedMode === 'auto' || this.fixedHost === requestedHost)) return this.getStatus();
+      await this._stopServerOnly();
+    }
+    if (requestedMode === 'fixed' && requestedHost !== '127.0.0.1' && !getHosts().some(item => item.address === requestedHost)) {
+      throw new Error('请选择当前电脑的内网 IPv4 地址。');
+    }
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('端口无效。');
     await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
     const identityFile = path.join(this.directory, 'identity.json');
     const deviceFile = path.join(this.directory, 'devices.json');
-    let identity = await readJson(identityFile);
+    let identity = null;
     let replaced = false;
     try {
-      if (!identity || identity.host !== host || new crypto.X509Certificate(identity.cert).checkIP(host) !== host || new Date(new crypto.X509Certificate(identity.cert).validTo).getTime() < Date.now() + 24 * 60 * 60 * 1000) replaced = true;
-    } catch { replaced = true; }
+      identity = await readJson(identityFile);
+      const parsedCert = identity && typeof identity.cert === 'string' && typeof identity.key === 'string' ? new crypto.X509Certificate(identity.cert) : null;
+      if (!parsedCert || new Date(parsedCert.validTo).getTime() < Date.now() + CERT_RENEW_WINDOW_MS) replaced = true;
+      else crypto.createPrivateKey(identity.key);
+    } catch (error) {
+      if (error && ['EACCES', 'EPERM', 'EBUSY', 'EMFILE', 'ENFILE'].includes(error.code)) throw error;
+      replaced = true;
+    }
     if (replaced) {
-      identity = certificate(host);
+      identity = certificate(requestedHost ? [requestedHost] : []);
       await writeJson(identityFile, identity);
       await writeJson(deviceFile, []);
     }
     const saved = replaced ? [] : await readJson(deviceFile);
     if (saved !== null && !Array.isArray(saved)) throw new Error('配对设备记录已损坏。');
-    this.devices = (saved || []).filter(item => item && typeof item.id === 'string' && typeof item.name === 'string' && typeof item.pairedAt === 'string' && /^[0-9a-f]{64}$/.test(item.tokenHash)).slice(0, DEVICE_LIMIT);
+    this.devices = validSavedDevices(saved || []) || [];
+    const bindAddress = requestedMode === 'auto' ? '0.0.0.0' : requestedHost;
     const server = https.createServer({ key: identity.key, cert: identity.cert, maxHeaderSize: 8192 }, (req, res) => { this.handle(req, res).catch(() => { if (!res.headersSent) json(res, 500, { error: '服务暂时不可用。' }); else res.destroy(); }); });
-    server.headersTimeout = 10_000;
+    server.headersTimeout = 65_000;
     server.requestTimeout = 30_000;
-    server.keepAliveTimeout = 5_000;
-    server.maxConnections = 32;
+    server.keepAliveTimeout = 60_000;
+    server.maxConnections = 64;
     server.on('connection', socket => {
       this.sockets.add(socket);
       socket.once('close', () => this.sockets.delete(socket));
@@ -147,23 +221,104 @@ class LanServer {
     try {
       await new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(port, host, () => { server.off('error', reject); resolve(); });
+        server.listen(port, bindAddress, () => { server.off('error', reject); resolve(); });
       });
     } catch (error) { server.close(); throw error; }
     this.server = server;
-    this.host = host;
+    this.listenMode = requestedMode;
+    this.fixedHost = requestedHost;
+    this.host = this.currentHost();
     this.port = server.address().port;
     this.fingerprint = new crypto.X509Certificate(identity.cert).fingerprint256.replaceAll(':', '').toLowerCase();
     this.pairing = null;
+
+    const enableDiscovery = discovery !== false && !(requestedMode === 'fixed' && requestedHost === '127.0.0.1' && discoveryPort === undefined);
+    if (enableDiscovery) {
+      const bindUdpHost = requestedMode === 'fixed' && requestedHost === '127.0.0.1' ? '127.0.0.1' : '0.0.0.0';
+      const targetDiscoveryPort = Number.isInteger(discoveryPort) && discoveryPort >= 0 && discoveryPort <= 65535 ? discoveryPort : DISCOVERY_PORT;
+      await this.startDiscovery(bindUdpHost, targetDiscoveryPort);
+    }
     return this.getStatus();
   }
 
-  async stop() {
-    if (this.starting) await this.starting.catch(() => {});
+  discoveryAllowed(address) {
+    const now = Date.now();
+    if (this.discoveryAttempts.size > 256) {
+      for (const [key, entry] of this.discoveryAttempts) {
+        if (entry.until < now) this.discoveryAttempts.delete(key);
+      }
+    }
+    const attempt = this.discoveryAttempts.get(address);
+    if (!attempt || attempt.until < now) { this.discoveryAttempts.set(address, { count: 1, until: now + 10_000 }); return true; }
+    attempt.count += 1;
+    return attempt.count <= 20;
+  }
+
+  async startDiscovery(bindAddress, port) {
+    const socket = dgram.createSocket('udp4');
+    socket.on('error', () => {
+      if (this.discoverySocket === socket) {
+        this.discoverySocket = null;
+        this.discoveryBoundPort = null;
+      }
+      try { socket.close(); } catch { /* ignore */ }
+    });
+    socket.on('message', (message, rinfo) => {
+      try {
+        if (!this.server?.listening || !this.fingerprint || message.length > 512) return;
+        const senderIp = normalizeRemoteIp(rinfo.address);
+        if (senderIp !== '127.0.0.1' && !privateIPv4(senderIp)) return;
+        if (!this.discoveryAllowed(senderIp)) return;
+        const packet = JSON.parse(message.toString('utf8'));
+        if (!packet || typeof packet !== 'object' || packet.type !== 'otoha-discover' || typeof packet.fingerprint !== 'string' || !/^[0-9a-f]{64}$/i.test(packet.fingerprint)) return;
+        const expected = Buffer.from(this.fingerprint, 'hex');
+        const provided = Buffer.from(packet.fingerprint.toLowerCase(), 'hex');
+        if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) return;
+        const replyHost = this.bestHostForPeer(senderIp);
+        if (!replyHost) return;
+        const response = Buffer.from(JSON.stringify({
+          type: 'otoha-here',
+          host: replyHost,
+          port: this.port,
+          fingerprint: this.fingerprint,
+        }), 'utf8');
+        socket.send(response, rinfo.port, rinfo.address, () => {});
+      } catch { /* ignore invalid discovery datagrams */ }
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        const onListenError = error => reject(error);
+        socket.once('error', onListenError);
+        socket.bind(port, bindAddress, () => {
+          socket.off('error', onListenError);
+          resolve();
+        });
+      });
+      this.discoverySocket = socket;
+      this.discoveryBoundPort = socket.address().port;
+    } catch {
+      try { socket.close(); } catch { /* ignore */ }
+      this.discoverySocket = null;
+      this.discoveryBoundPort = null;
+    }
+  }
+
+  async _stopServerOnly() {
+    const discovery = this.discoverySocket;
+    this.discoverySocket = null;
+    this.discoveryBoundPort = null;
+    if (discovery) {
+      await new Promise(resolve => {
+        try { discovery.close(resolve); }
+        catch { resolve(); }
+      });
+    }
     const server = this.server;
     if (!server) return;
     this.server = null;
     this.pairing = null;
+    this.listenMode = 'fixed';
+    this.fixedHost = null;
     this.host = null;
     this.port = null;
     this.fingerprint = null;
@@ -171,16 +326,23 @@ class LanServer {
       server.close(resolve);
       for (const socket of this.sockets) socket.destroy();
     });
+  }
+
+  async stop() {
+    if (this.starting) await this.starting.catch(() => {});
+    await this._stopServerOnly();
     await this.writeQueue.catch(() => {});
   }
 
   createPairing() {
     if (!this.server?.listening) throw new Error('请先开启手机访问。');
+    const host = this.currentHost();
+    if (!host) throw new Error('当前未检测到可用的局域网地址，请确认电脑已连接 Wi-Fi 或以太网。');
     if (this.devices.length >= DEVICE_LIMIT) throw new Error('已达到配对设备上限，请先撤销旧设备。');
     const code = crypto.randomInt(0, 100_000_000).toString().padStart(8, '0');
     const expiresAt = new Date(Date.now() + PAIR_LIFETIME_MS).toISOString();
     this.pairing = { code, expiresAt: Date.parse(expiresAt) };
-    const url = `otoha://pair?host=${encodeURIComponent(this.host)}&port=${this.port}&fingerprint=${this.fingerprint}&code=${code}`;
+    const url = `otoha://pair?host=${encodeURIComponent(host)}&port=${this.port}&fingerprint=${this.fingerprint}&code=${code}`;
     return { url, code, expiresAt };
   }
 
@@ -218,10 +380,21 @@ class LanServer {
     return attempt.count <= 5;
   }
 
+  validRequestHost(hostHeader, remoteAddress) {
+    if (typeof hostHeader !== 'string') return false;
+    const remoteIp = normalizeRemoteIp(remoteAddress || '');
+    if (remoteIp !== '127.0.0.1' && !privateIPv4(remoteIp)) return false;
+    if (this.listenMode === 'fixed') return hostHeader === `${this.fixedHost}:${this.port}`;
+    const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(hostHeader);
+    if (!match || Number(match[2]) !== this.port) return false;
+    const hostIp = match[1];
+    return hostIp === '127.0.0.1' || getHosts().some(item => item.address === hostIp);
+  }
+
   async handle(req, res) {
-    if (req.headers.host !== `${this.host}:${this.port}` || req.headers.origin) { json(res, 421, { error: '请求来源无效。' }); return; }
+    if (!this.validRequestHost(req.headers.host, req.socket.remoteAddress) || 'origin' in req.headers) { json(res, 421, { error: '请求来源无效。' }); return; }
     let url;
-    try { url = new URL(req.url, `https://${this.host}:${this.port}`); }
+    try { url = new URL(req.url, `https://${req.headers.host}`); }
     catch { json(res, 400, { error: '地址无效。' }); return; }
     const pathname = url.pathname;
     if (pathname === '/v1/pair') {

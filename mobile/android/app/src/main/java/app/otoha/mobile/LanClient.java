@@ -5,12 +5,21 @@ import android.net.Uri;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
+import java.net.SocketTimeoutException;
 import java.security.MessageDigest;
+import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
@@ -25,7 +34,25 @@ import okhttp3.RequestBody;
 import okhttp3.Response;
 
 final class LanClient {
-    private static final Pattern IPV4 = Pattern.compile("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}");
+    static final class HttpStatusException extends IOException {
+        final int status;
+        HttpStatusException(int status, String message) {
+            super(message);
+            this.status = status;
+        }
+    }
+
+    static final class DiscoveryResult {
+        final String host;
+        final int port;
+        DiscoveryResult(String host, int port) {
+            this.host = host;
+            this.port = port;
+        }
+    }
+
+    private static final int DISCOVERY_PORT = 38272;
+    private static final Pattern IPV4 = Pattern.compile("(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}");
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
     private final JSONObject pairing;
@@ -59,6 +86,18 @@ final class LanClient {
         tls.init(null, new TrustManager[]{trust}, null);
         client = new OkHttpClient.Builder()
                 .sslSocketFactory(tls.getSocketFactory(), trust)
+                .hostnameVerifier((hostname, session) -> {
+                    if (hostname == null || !isPrivateOrLoopbackHost(hostname)) return false;
+                    try {
+                        Certificate[] certs = session.getPeerCertificates();
+                        if (certs == null || certs.length == 0) return false;
+                        byte[] actual = MessageDigest.getInstance("SHA-256").digest(certs[0].getEncoded());
+                        return MessageDigest.isEqual(expected, actual);
+                    } catch (Exception failure) {
+                        return false;
+                    }
+                })
+                .retryOnConnectionFailure(true)
                 .connectTimeout(8, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
                 .followRedirects(false)
@@ -117,9 +156,76 @@ final class LanClient {
         if (!response.isSuccessful()) {
             int status = response.code();
             response.close();
-            throw new IOException("电脑请求失败（" + status + "）");
+            throw new HttpStatusException(status, "电脑请求失败（" + status + "）");
         }
         return response;
+    }
+
+    static DiscoveryResult discover(String expectedFingerprint) {
+        if (expectedFingerprint == null || !FINGERPRINT.matcher(expectedFingerprint).matches()) return null;
+        String normalized = expectedFingerprint.toLowerCase(Locale.ROOT);
+        byte[] expectedBytes = hexBytes(normalized);
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setBroadcast(true);
+            socket.setSoTimeout(350);
+            byte[] probe = new JSONObject()
+                    .put("type", "otoha-discover")
+                    .put("fingerprint", normalized)
+                    .toString()
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            Set<InetAddress> targets = new LinkedHashSet<>();
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface iface = interfaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback()) continue;
+                for (InterfaceAddress addr : iface.getInterfaceAddresses()) {
+                    InetAddress broadcast = addr.getBroadcast();
+                    if (broadcast instanceof Inet4Address) targets.add(broadcast);
+                }
+            }
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            for (InetAddress target : targets) {
+                try {
+                    socket.send(new DatagramPacket(probe, probe.length, target, DISCOVERY_PORT));
+                } catch (IOException ignored) { /* Continue to other interfaces */ }
+            }
+            long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1200);
+            byte[] buffer = new byte[1024];
+            while (System.nanoTime() < deadline) {
+                DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                try {
+                    socket.receive(packet);
+                    String raw = new String(packet.getData(), packet.getOffset(), packet.getLength(), java.nio.charset.StandardCharsets.UTF_8);
+                    JSONObject reply = new JSONObject(raw);
+                    if (!"otoha-here".equals(reply.optString("type"))) continue;
+                    String replyFp = reply.optString("fingerprint", "").toLowerCase(Locale.ROOT);
+                    if (!FINGERPRINT.matcher(replyFp).matches()) continue;
+                    if (!MessageDigest.isEqual(expectedBytes, hexBytes(replyFp))) continue;
+                    String host = reply.optString("host", "");
+                    int port = reply.optInt("port", -1);
+                    if (port < 1 || port > 65535) continue;
+                    validateHost(host);
+                    return new DiscoveryResult(host, port);
+                } catch (SocketTimeoutException timeout) {
+                    // Continue polling until deadline.
+                } catch (Exception ignored) {
+                    // Ignore malformed replies.
+                }
+            }
+        } catch (Exception ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    private static boolean isPrivateOrLoopbackHost(String host) {
+        if (host == null || !IPV4.matcher(host).matches()) return false;
+        try {
+            InetAddress address = InetAddress.getByName(host);
+            return address instanceof Inet4Address && (address.isSiteLocalAddress() || address.isLoopbackAddress());
+        } catch (Exception failure) {
+            return false;
+        }
     }
 
     private static void validateHost(String host) throws Exception {

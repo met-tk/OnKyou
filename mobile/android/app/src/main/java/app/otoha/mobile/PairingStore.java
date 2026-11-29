@@ -6,12 +6,16 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
+import java.security.InvalidKeyException;
 import java.security.KeyStore;
 
+import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
+import javax.crypto.IllegalBlockSizeException;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
@@ -30,15 +34,17 @@ final class PairingStore {
         if (blob == null) return null;
         try {
             byte[] encrypted = Base64.decode(blob, Base64.NO_WRAP);
-            if (encrypted.length <= 12) throw new IllegalStateException("Invalid pairing");
+            if (encrypted.length <= 12) throw new IllegalArgumentException("Invalid pairing");
             byte[] iv = new byte[12];
             System.arraycopy(encrypted, 0, iv, 0, iv.length);
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));
             byte[] plaintext = cipher.doFinal(encrypted, iv.length, encrypted.length - iv.length);
             return new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
-        } catch (Exception failure) {
+        } catch (BadPaddingException | IllegalBlockSizeException | InvalidKeyException | IllegalArgumentException | JSONException corrupted) {
             clear();
+            return null;
+        } catch (Exception transientFailure) {
             return null;
         }
     }

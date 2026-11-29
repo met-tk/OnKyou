@@ -185,7 +185,7 @@ async function noOverflow(selector = '.app') {
     const created = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists.length === 1 && library.playlists[0].workIds.includes(work.id), 'playlist membership');
     playlistId = created.playlists[0].id;
     const membership = picker.getByRole('checkbox', { name: /睡前听/ });
-    assert.equal(await membership.getAttribute('aria-checked'), 'true');
+    await poll(() => membership.getAttribute('aria-checked'), value => value === 'true', 'membership checked');
     await snapshot('playlist-dialog.png');
     await membership.click();
     await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].workIds.length === 0, 'remove only index');
@@ -274,7 +274,7 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    assert.match(await page.locator('.about-version-line').innerText(), /v0\.9\.0/);
+    assert.match(await page.locator('.about-version-line').innerText(), /v0\.10\.0/);
     const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
     assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {
@@ -337,6 +337,22 @@ async function noOverflow(selector = '.app') {
     await page.getByRole('button', { name: '停止手机访问', exact: true }).click();
     await page.locator('.lan-hero:not(.is-active)').waitFor();
     assert.equal((await page.evaluate(() => window.otoha.getLanStatus())).active, false);
+  });
+  await check('background sync preference persists, runs in tray and turns off cleanly', async () => {
+    await page.getByRole('button', { name: '偏好设置', exact: true }).click();
+    const toggle = page.getByRole('switch', { name: '开机常驻同步服务', exact: true });
+    await toggle.waitFor({ state: 'visible' });
+    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
+    await toggle.click();
+    await poll(() => page.evaluate(() => window.otoha.getBackgroundSyncStatus()), status => status?.enabled === true && status?.active === true, 'background sync starts lan server');
+    await poll(() => toggle.getAttribute('aria-checked'), value => value === 'true', 'background sync aria-checked true');
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false);
+    assert.equal((await page.evaluate(() => window.otoha.getBackgroundSyncStatus())).active, true);
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show());
+    await toggle.click();
+    await poll(() => page.evaluate(() => window.otoha.getBackgroundSyncStatus()), status => status?.enabled === false && status?.active === false, 'background sync stops cleanly');
+    await poll(() => toggle.getAttribute('aria-checked'), value => value === 'false', 'background sync aria-checked false');
   });
   await check('source WAV files unchanged and no renderer errors or external requests', async () => {
     assert.deepEqual(await Promise.all(trackPaths.map(async file => hash(await fs.readFile(file)))), originalHashes);

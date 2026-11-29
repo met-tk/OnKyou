@@ -7,6 +7,7 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.OptIn;
@@ -53,8 +54,12 @@ public final class OtohaMobilePlugin extends Plugin {
     private static final String CREATOR_URL = "https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0";
     private static final long MAX_IMAGE_BYTES = 16_000_000L;
     private static final long MAX_IMAGE_CACHE_BYTES = 128_000_000L;
+    private static final long REDISCOVER_COOLDOWN_MS = 5_000L;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final Object coverCacheLock = new Object();
+    private final Object rediscoverLock = new Object();
+    private long lastRediscoverAttemptMs = -REDISCOVER_COOLDOWN_MS;
+    private long pairingEpoch = 0L;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ListenableFuture<MediaController> controllerFuture;
     private MediaController controller;
@@ -135,10 +140,14 @@ public final class OtohaMobilePlugin extends Plugin {
                 if (token.length() < 24 || deviceId.length() < 8) throw new IOException("电脑返回的授权内容无效");
                 pairing.remove("code");
                 pairing.put("token", token).put("deviceId", deviceId);
-                new PairingStore(getContext()).save(pairing);
+                synchronized (this) {
+                    pairingEpoch++;
+                    activeClient = null;
+                    activeClientKey = null;
+                    new PairingStore(getContext()).save(pairing);
+                }
                 handler.post(() -> {
                     releaseController();
-                    resetActiveClient();
                     getContext().stopService(new Intent(getContext(), PlaybackService.class));
                     call.resolve(publicPairing(pairing));
                 });
@@ -157,8 +166,12 @@ public final class OtohaMobilePlugin extends Plugin {
             if (controller != null) { controller.stop(); controller.clearMediaItems(); }
             releaseController();
             getContext().stopService(new Intent(getContext(), PlaybackService.class));
-            new PairingStore(getContext()).clear();
-            resetActiveClient();
+            synchronized (this) {
+                pairingEpoch++;
+                activeClient = null;
+                activeClientKey = null;
+                new PairingStore(getContext()).clear();
+            }
             call.resolve();
         });
     }
@@ -187,7 +200,7 @@ public final class OtohaMobilePlugin extends Plugin {
         String path = call.getString("path");
         if (!LanClient.validPath(path)) { call.reject("无效的音声库地址"); return; }
         io.execute(() -> {
-            try (Response response = pairedClient().get(path)) {
+            try (Response response = executeGetWithReconnect(path)) {
                 if (response.body() == null) throw new IOException("电脑没有返回内容");
                 call.resolve(new JSObject().put("data", new JSONObject(response.body().string())));
             } catch (Exception failure) { call.reject(failure.getMessage()); }
@@ -341,6 +354,67 @@ public final class OtohaMobilePlugin extends Plugin {
         return activeClient;
     }
 
+    private Response executeGetWithReconnect(String path) throws Exception {
+        final LanClient client;
+        final long requestEpoch;
+        synchronized (this) {
+            client = pairedClient();
+            requestEpoch = pairingEpoch;
+        }
+        try {
+            return client.get(path);
+        } catch (LanClient.HttpStatusException statusFailure) {
+            throw statusFailure;
+        } catch (IOException networkFailure) {
+            if (tryRediscoverComputer(client, requestEpoch)) {
+                return pairedClient().get(path);
+            }
+            throw networkFailure;
+        }
+    }
+
+    private boolean tryRediscoverComputer(LanClient failedClient, long requestEpoch) {
+        synchronized (rediscoverLock) {
+            final LanClient current;
+            final boolean epochChanged;
+            synchronized (this) {
+                current = activeClient;
+                epochChanged = pairingEpoch != requestEpoch;
+            }
+            if (epochChanged) return false;
+            if (current != null && current != failedClient) return true;
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastRediscoverAttemptMs < REDISCOVER_COOLDOWN_MS) return false;
+            lastRediscoverAttemptMs = now;
+            try {
+                PairingStore store = new PairingStore(getContext());
+                JSONObject pairing = store.load();
+                if (pairing == null) return false;
+                String fingerprint = pairing.optString("fingerprint", "");
+                LanClient.DiscoveryResult found = LanClient.discover(fingerprint);
+                if (found == null) return false;
+                JSONObject candidatePairing = new JSONObject(pairing.toString());
+                candidatePairing.put("host", found.host);
+                candidatePairing.put("port", found.port);
+                LanClient probe = new LanClient(candidatePairing);
+                try (Response verification = probe.get("/v1/library")) {
+                    if (!verification.isSuccessful()) return false;
+                }
+                synchronized (this) {
+                    if (pairingEpoch != requestEpoch || activeClient != failedClient) {
+                        return false;
+                    }
+                    store.save(candidatePairing);
+                    activeClient = probe;
+                    activeClientKey = candidatePairing.getString("host") + ":" + candidatePairing.getInt("port") + ":" + fingerprint + ":" + candidatePairing.getString("token");
+                }
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+    }
+
     private void withController(PluginCall call, ControllerAction action) {
         handler.post(() -> {
             if (new PairingStore(getContext()).load() == null) { call.reject("请先与电脑配对"); return; }
@@ -424,7 +498,7 @@ public final class OtohaMobilePlugin extends Plugin {
         File[] cached = directory.listFiles((dir, fileName) -> fileName.startsWith(name + ".") && fileName.matches("[0-9a-f]{64}\\.(?:jpg|png|webp|gif|bmp|avif)"));
         File image = cached != null && cached.length > 0 ? cached[0] : null;
         if (image == null || image.length() == 0) {
-            try (Response response = pairedClient().get(path)) {
+            try (Response response = executeGetWithReconnect(path)) {
                 if (response.body() == null) throw new IOException("图片内容为空");
                 long size = response.body().contentLength();
                 if (size > MAX_IMAGE_BYTES) throw new IOException("图片过大");

@@ -240,6 +240,8 @@ begin
     end;
   end;
   if Step = usPostUninstall then begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.音羽');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.Otoha');
     if UninstallLock <> InvalidHandle then begin CloseHandle(UninstallLock); UninstallLock := InvalidHandle; end;
     RemoveDir(ExpandConstant('{app}'));
   end;

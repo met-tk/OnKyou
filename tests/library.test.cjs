@@ -434,3 +434,14 @@ test('支持 .jfif 图片格式并作为作品图片索引与本地封面', asyn
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('content-type'), 'image/jpeg');
 });
+
+test('常驻同步与局域网监听设置校验并跨重启保存', async t => {
+  const { store, directory } = await fixture(t);
+  await assert.rejects(store.saveSettings({ backgroundSync: 'yes' }), /常驻同步/);
+  await assert.rejects(store.saveSettings({ lanHost: '8.8.8.8' }), /监听地址/);
+  await store.saveSettings({ backgroundSync: true, lanHost: '192.168.1.25' });
+  const reloaded = new LibraryStore(path.join(directory, 'data'));
+  const state = await reloaded.init();
+  assert.equal(state.settings.backgroundSync, true);
+  assert.equal(state.settings.lanHost, '192.168.1.25');
+});
