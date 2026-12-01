@@ -70,7 +70,7 @@ async function validateInputs() {
   assert.throws(() => target(root), /拒绝操作/);
   assert.throws(() => target('other-project'), /拒绝操作/);
   await checkPlainPath(root);
-  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/subtitles.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
+  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/subtitles.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/sync-daemon.cjs', 'desktop/sync-client.cjs', 'desktop/single-instance.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
   for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
 }
 
@@ -100,7 +100,7 @@ async function packageApp() {
     const appDirectory = path.join(stagedApp, 'resources', 'app');
     await fs.mkdir(path.join(appDirectory, 'desktop'), { recursive: true });
     await fs.cp(path.join(root, 'dist'), path.join(appDirectory, 'dist'), { recursive: true });
-    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'subtitles.cjs', 'lan-server.cjs', 'storage.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
+    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'subtitles.cjs', 'lan-server.cjs', 'storage.cjs', 'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
     await fs.mkdir(path.join(appDirectory, 'node_modules'));
     await fs.cp(path.join(root, 'node_modules', 'node-forge'), path.join(appDirectory, 'node_modules', 'node-forge'), { recursive: true, dereference: true });
     await fs.writeFile(path.join(appDirectory, 'package.json'), JSON.stringify({ name: manifest.name, version: manifest.version, description: manifest.description, private: true, main: 'desktop/main.cjs' }, null, 2) + '\n');
@@ -123,8 +123,8 @@ async function packageApp() {
 
 手机收听
 在「手机收听」中开启局域网服务，并用音羽 Android 版扫描二维码配对。手机与电脑需处于同一局域网。
-关闭主窗口时音羽会留在系统托盘继续服务；托盘菜单可停止服务或真正退出。手机端首版只浏览和收听，不修改电脑音声库。
-电脑休眠、断网、停止服务或退出音羽会中断实时播放。
+开启后同步服务会在后台独立运行，退出音羽软件后手机仍可正常连接收听；仅在「偏好设置 - 手机同步」中关闭后才会停止服务。手机端首版只浏览和收听，不修改电脑音声库。
+电脑休眠、断网或在偏好设置中停止同步服务会中断实时播放。
 
 数据与备份
 收藏、播放列表、设置、播放进度、封面缓存和 Chromium 缓存都保存在 Otoha.exe 旁边的 data 文件夹。

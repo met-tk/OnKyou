@@ -519,4 +519,22 @@ class LanServer {
   }
 }
 
-module.exports = { LanServer, getHosts, entryId };
+async function readPersistedDevices(dataDir) {
+  const deviceFile = path.join(path.resolve(dataDir), 'lan', 'devices.json');
+  const saved = await readJson(deviceFile).catch(() => null);
+  const valid = validSavedDevices(saved) || [];
+  return valid.map(({ id, name, pairedAt }) => ({ id, name, pairedAt }));
+}
+
+async function revokePersistedDevice(dataDir, id) {
+  const deviceFile = path.join(path.resolve(dataDir), 'lan', 'devices.json');
+  const saved = await readJson(deviceFile);
+  if (saved !== null && !Array.isArray(saved)) throw new Error('配对设备记录已损坏。');
+  const devices = validSavedDevices(saved || []) || [];
+  const next = devices.filter(item => item.id !== id);
+  if (next.length === devices.length) throw new Error('配对设备不存在。');
+  await writeJson(deviceFile, next);
+  return next.map(({ id: deviceId, name, pairedAt }) => ({ id: deviceId, name, pairedAt }));
+}
+
+module.exports = { LanServer, getHosts, entryId, readPersistedDevices, revokePersistedDevice };

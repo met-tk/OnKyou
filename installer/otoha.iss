@@ -200,10 +200,10 @@ begin
   if HasEntries(ExpandConstant('{app}')) and not InstalledMarker then begin Result := '安装目录已被其他文件占用。请先备份或移走该目录。'; Exit; end;
   if DirExists(DataPath) and not ValidData then begin Result := '数据目录缺少有效归属标记或经过目录联接。请先备份该目录，再重试。'; Exit; end;
   if not NotDowngrade then begin Result := '已安装的版本更新，不能降级覆盖。'; Exit; end;
-  if not AppClosed then begin Result := '音羽仍在运行，或无法核实进程状态。请退出已安装的音羽后点击重试。'; Exit; end;
+  if not AppClosed then begin Result := '音羽仍在运行，或无法核实进程状态。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后点击重试。'; Exit; end;
   if FileExists(ExpandConstant('{app}\Otoha.exe')) then begin
     Handle := CreateFileW(ExpandConstant('{app}\Otoha.exe'), $80000000, 4, 0, 3, 0, 0);
-    if Handle = InvalidHandle then Result := '音羽仍在运行，或程序文件被占用。请退出已安装的音羽后点击重试。'
+    if Handle = InvalidHandle then Result := '音羽仍在运行，或程序文件被占用。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后点击重试。'
     else CloseHandle(Handle);
   end;
 end;
@@ -220,11 +220,11 @@ begin
     { Share DELETE allows uninstall, but prevents a new app instance from starting. }
     UninstallLock := CreateFileW(ExpandConstant('{app}\Otoha.exe'), $80000000, 4, 0, 3, 0, 0);
     Result := UninstallLock <> InvalidHandle;
-    if not Result then SuppressibleMsgBox('音羽仍在运行，或程序文件被占用。请退出已安装的音羽后重新卸载。', mbError, MB_OK, IDOK);
+    if not Result then SuppressibleMsgBox('音羽仍在运行，或程序文件被占用。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后重新卸载。', mbError, MB_OK, IDOK);
   end;
   if Result and not AppClosed then begin
     Result := False;
-    SuppressibleMsgBox('音羽仍在运行，或无法核实进程状态。请退出已安装的音羽后重新卸载。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('音羽仍在运行，或无法核实进程状态。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后重新卸载。', mbError, MB_OK, IDOK);
     if UninstallLock <> InvalidHandle then begin CloseHandle(UninstallLock); UninstallLock := InvalidHandle; end;
   end;
 end;
@@ -240,6 +240,7 @@ begin
     end;
   end;
   if Step = usPostUninstall then begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'com.otoha.desktop');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.音羽');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.Otoha');
     if UninstallLock <> InvalidHandle then begin CloseHandle(UninstallLock); UninstallLock := InvalidHandle; end;

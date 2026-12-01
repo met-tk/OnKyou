@@ -4,15 +4,42 @@
 const { _electron: electron } = require('playwright');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const https = require('node:https');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { SyncDaemonClient } = require('../desktop/sync-client.cjs');
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, 'test-results');
 const runDir = path.join(output, `test-data-${Date.now()}`);
+const appDataDir = path.join(runDir, 'app-data');
+const syncClient = new SyncDaemonClient({ dataDir: appDataDir });
 const fixtureRoot = path.join(runDir, 'fixture-library');
 const workDir = path.join(fixtureRoot, 'RJ123456 安静的测试音声');
 const report = { checks: [], pageErrors: [], consoleErrors: [], blockedNetwork: [], screenshots: [] };
 let app, page;
+
+function httpsRequest(port, pathname, { method = 'GET', token, body } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: '127.0.0.1',
+      port,
+      path: pathname,
+      method,
+      rejectUnauthorized: false,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+      },
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks) }));
+    });
+    req.on('error', reject);
+    req.end(body ? JSON.stringify(body) : undefined);
+  });
+}
 
 function wav(frequency) {
   const rate = 22050, samples = rate * 15, buffer = Buffer.alloc(44 + samples * 2);
@@ -48,7 +75,7 @@ const audioState = () => page.evaluate(() => {
   return audio ? { src: audio.src, time: audio.currentTime, duration: audio.duration, paused: audio.paused, volume: audio.volume, rate: audio.playbackRate, error: audio.error?.message } : null;
 });
 async function launch() {
-  const env = { ...process.env, OTOHA_TEST: '1', OTOHA_DATA_DIR: path.join(runDir, 'app-data') };
+  const env = { ...process.env, OTOHA_TEST: '1', OTOHA_DATA_DIR: appDataDir };
   delete env.ELECTRON_RUN_AS_NODE; delete env.OTOHA_DEV_URL;
   app = await electron.launch({ args: [root], env });
   await app.evaluate(({ session }) => session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true })));
@@ -274,7 +301,7 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    assert.match(await page.locator('.about-version-line').innerText(), /v0\.10\.0/);
+    assert.match(await page.locator('.about-version-line').innerText(), /v0\.11\.0/);
     const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
     assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {
@@ -319,40 +346,62 @@ async function noOverflow(selector = '.app') {
     assert.equal(remaining.works.length, 1);
     assert.equal(await page.locator('.work-card').count(), 1);
   });
-  await check('mobile access pairs by QR and stays in the tray after closing the window', async () => {
+  let pairedToken = '';
+  let syncPort = 0;
+  await check('single instance guard keeps exactly one main window across duplicate launches', async () => {
+    const electronExe = require('electron');
+    const env = { ...process.env, OTOHA_TEST: '1', OTOHA_DATA_DIR: appDataDir };
+    delete env.ELECTRON_RUN_AS_NODE; delete env.OTOHA_DEV_URL;
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), 1);
+    const extras = [0, 1].map(() => spawn(electronExe, [root], { env, stdio: 'ignore' }));
+    const codes = await Promise.all(extras.map(proc => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { try { proc.kill(); } catch {} reject(new Error('重复实例未及时退出')); }, 8000);
+      proc.once('exit', code => { clearTimeout(timer); resolve(code); });
+    })));
+    assert.deepEqual(codes, [0, 0]);
+    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), 1);
+  });
+  await check('mobile access pairs by QR, removes stop button and keeps running after app exit', async () => {
     await page.locator('aside.sidebar').getByRole('button', { name: '手机收听', exact: true }).click();
     await page.getByRole('heading', { name: '手机收听', exact: true }).waitFor();
     const status = await page.evaluate(() => window.otoha.startLan('127.0.0.1'));
     assert.equal(status.active, true);
-    await page.locator('.lan-hero.is-active').waitFor({ timeout: 8000 });
+    syncPort = status.port;
+    await page.locator('.lan-hero.is-active').waitFor({ timeout: 10000 });
+    assert.equal(await page.getByRole('button', { name: '停止手机访问', exact: true }).count(), 0);
+    await page.getByRole('button', { name: '前往偏好设置关闭服务', exact: true }).waitFor();
     await page.getByRole('button', { name: '生成配对码', exact: true }).click();
     await page.locator('.lan-qr img').waitFor();
     assert.match(await page.locator('.lan-qr img').getAttribute('src'), /^data:image\/png;base64,/);
-    assert.match(await page.locator('.lan-code').textContent(), /^\d{8}$/);
+    const code = (await page.locator('.lan-code').textContent()).trim();
+    assert.match(code, /^\d{8}$/);
+    const paired = await httpsRequest(syncPort, '/v1/pair', { method: 'POST', body: { code, deviceName: 'UI-Test-Phone' } });
+    assert.equal(paired.status, 200);
+    pairedToken = JSON.parse(paired.body.toString('utf8')).token;
     await snapshot('mobile-access.png');
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
-    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false);
-    assert.equal((await page.evaluate(() => window.otoha.getLanStatus())).active, true);
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show());
-    await page.getByRole('button', { name: '停止手机访问', exact: true }).click();
-    await page.locator('.lan-hero:not(.is-active)').waitFor();
-    assert.equal((await page.evaluate(() => window.otoha.getLanStatus())).active, false);
+    await app.close(); app = null;
+    const afterExit = await httpsRequest(syncPort, '/v1/library', { token: pairedToken });
+    assert.equal(afterExit.status, 200);
+    assert.equal(JSON.parse(afterExit.body.toString('utf8')).works.length, 1);
   });
-  await check('background sync preference persists, runs in tray and turns off cleanly', async () => {
-    await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    const toggle = page.getByRole('switch', { name: '开机常驻同步服务', exact: true });
+  await check('relaunch attaches to running sync daemon and only preferences toggle stops it', async () => {
+    await launch();
+    await page.locator('aside.sidebar').getByRole('button', { name: '手机收听', exact: true }).click();
+    await page.locator('.lan-hero.is-active').waitFor({ timeout: 8000 });
+    await page.locator('.lan-device').filter({ hasText: 'UI-Test-Phone' }).waitFor();
+    await page.getByRole('button', { name: '前往偏好设置关闭服务', exact: true }).click();
+    await page.getByRole('heading', { name: '偏好设置', exact: true }).waitFor();
+    const toggle = page.getByRole('switch', { name: '后台常驻同步服务', exact: true });
     await toggle.waitFor({ state: 'visible' });
-    assert.equal(await toggle.getAttribute('aria-checked'), 'false');
-    await toggle.click();
-    await poll(() => page.evaluate(() => window.otoha.getBackgroundSyncStatus()), status => status?.enabled === true && status?.active === true, 'background sync starts lan server');
     await poll(() => toggle.getAttribute('aria-checked'), value => value === 'true', 'background sync aria-checked true');
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
-    assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible()), false);
-    assert.equal((await page.evaluate(() => window.otoha.getBackgroundSyncStatus())).active, true);
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].show());
     await toggle.click();
-    await poll(() => page.evaluate(() => window.otoha.getBackgroundSyncStatus()), status => status?.enabled === false && status?.active === false, 'background sync stops cleanly');
+    await poll(() => page.evaluate(() => window.otoha.getBackgroundSyncStatus()), status => status?.enabled === false && status?.active === false && status?.daemonRunning === false, 'background sync stops daemon cleanly');
     await poll(() => toggle.getAttribute('aria-checked'), value => value === 'false', 'background sync aria-checked false');
+    await assert.rejects(httpsRequest(syncPort, '/v1/library', { token: pairedToken }), /ECONNREFUSED|ECONNRESET/);
+    await page.locator('aside.sidebar').getByRole('button', { name: '手机收听', exact: true }).click();
+    await page.locator('.lan-hero:not(.is-active)').waitFor();
+    await page.locator('.lan-device').filter({ hasText: 'UI-Test-Phone' }).getByRole('button', { name: '撤销访问', exact: true }).click();
+    await page.locator('.lan-no-devices').waitFor();
   });
   await check('source WAV files unchanged and no renderer errors or external requests', async () => {
     assert.deepEqual(await Promise.all(trackPaths.map(async file => hash(await fs.readFile(file)))), originalHashes);
@@ -360,6 +409,7 @@ async function noOverflow(selector = '.app') {
   });
 })().catch(error => { report.failure = error.stack; process.exitCode = 1; }).finally(async () => {
   if (app) await app.close().catch(error => { report.closeError = error.message; });
+  await syncClient.stop().catch(() => {});
   await fs.mkdir(output, { recursive: true });
   await fs.writeFile(path.join(output, 'ui-report.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ passed: report.checks.filter(item => item.passed).length, total: report.checks.length, report: 'test-results/ui-report.json', failure: report.failure }));

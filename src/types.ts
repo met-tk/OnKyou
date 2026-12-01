@@ -44,7 +44,7 @@ export interface SubtitleContent {
 export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; settings: Settings; warnings: string[] }
 export interface LanHost { name: string; address: string }
 export interface LanStatus { active: boolean; host: string | null; mode?: 'auto' | 'fixed'; port: number | null; fingerprint: string | null; deviceCount: number; waitingForNetwork?: boolean }
-export interface BackgroundSyncStatus { enabled: boolean; openAtLogin: boolean; preferredHost: string; active: boolean; lanStatus: LanStatus; lastError: string }
+export interface BackgroundSyncStatus { enabled: boolean; openAtLogin: boolean; preferredHost: string; daemonRunning?: boolean; active: boolean; lanStatus: LanStatus; lastError: string }
 export interface LanPairing { url: string; code: string; expiresAt: string | number }
 export interface LanDevice { id: string; name: string; pairedAt: string }
 export interface BatchSyncProgress { processed: number; total: number; matched: number; skipped: number; failed: number }
@@ -54,7 +54,6 @@ export interface LibraryAPI {
   getLanHosts(): Promise<LanHost[]>;
   getLanStatus(): Promise<LanStatus>;
   startLan(host: string): Promise<LanStatus>;
-  stopLan(): Promise<LanStatus>;
   getBackgroundSyncStatus?(): Promise<BackgroundSyncStatus>;
   setBackgroundSync?(enabled: boolean, preferredHost?: string): Promise<BackgroundSyncStatus>;
   createLanPairing(): Promise<LanPairing>;

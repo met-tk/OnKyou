@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState } from 'react';
 import QRCode from 'qrcode';
-import { Laptop2, QrCode as QrIcon, RefreshCw, ShieldCheck, Smartphone, Wifi, WifiOff } from 'lucide-react';
+import { Laptop2, QrCode as QrIcon, RefreshCw, Settings2, ShieldCheck, Smartphone, Wifi, WifiOff } from 'lucide-react';
 import type { LanDevice, LanHost, LanPairing, LanStatus, LibraryAPI } from './types';
 import SelectMenu from './SelectMenu';
 import './lan-settings.css';
 
 const offline: LanStatus = { active: false, host: null, port: null, fingerprint: null, deviceCount: 0 };
 
-export default function LanSettings({ api, notify }: { api: LibraryAPI | null; notify: (message: string) => void }) {
+export default function LanSettings({ api, notify, onOpenSettings }: { api: LibraryAPI | null; notify: (message: string) => void; onOpenSettings: () => void }) {
   const [hosts, setHosts] = useState<LanHost[]>([]);
   const [host, setHost] = useState('auto');
   const [status, setStatus] = useState<LanStatus>(offline);
@@ -61,21 +61,21 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
       setStatus(await api.startLan(host));
       await makePairing();
       await refresh();
-      notify('手机访问已开启。关闭主窗口后会继续在托盘运行。');
-    } catch (cause) { setError((cause as Error).message || '无法开启手机访问。'); }
+      notify('手机同步已开启，将在后台独立运行，退出音羽后不会中断。');
+    } catch (cause) { setError((cause as Error).message || '无法开启手机同步。'); }
     finally { setWorking(false); }
   };
 
-  const stop = async () => {
-    if (!api?.stopLan) return;
+  const changeHost = async (nextHost: string) => {
+    setHost(nextHost);
+    if (!status.active || !api?.startLan || nextHost === host) return;
     setWorking(true);
     try {
-      setStatus(await api.stopLan());
-      setPairing(null);
-      setQr('');
+      setStatus(await api.startLan(nextHost));
+      if (pairing) await makePairing();
       await refresh();
-      notify('手机访问已停止。');
-    } catch (cause) { setError((cause as Error).message || '无法停止手机访问。'); }
+      notify('已切换监听网络，服务继续在后台运行。');
+    } catch (cause) { setError((cause as Error).message || '无法切换监听网络。'); }
     finally { setWorking(false); }
   };
 
@@ -95,7 +95,7 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
     <div className="section-heading"><div><h1>手机收听</h1></div></div>
     <div className={`lan-hero ${status.active ? 'is-active' : ''}`}>
       <span className="lan-hero-icon">{status.active ? <Wifi size={25} /> : <WifiOff size={25} />}</span>
-      <div><strong>{status.active ? '手机访问已开启' : '尚未开启手机访问'}</strong><p>{status.active ? (status.host ? `正在 ${status.host}:${status.port} 提供只读音声库` : '正在等待局域网连接恢复…') : '开启后，手机可扫码连接并直接收听。可在偏好设置中启用开机常驻同步。'}</p></div>
+      <div><strong>{status.active ? '手机同步服务运行中' : '尚未开启手机同步'}</strong><p>{status.active ? (status.host ? `正在 ${status.host}:${status.port} 后台独立运行，退出音羽后手机仍可连接` : '后台服务已启动，正在等待局域网连接恢复…') : '开启后，服务将在后台独立运行，手机扫码即可连接并直接收听。'}</p></div>
       <span className="lan-state"><span />{status.active ? '运行中' : '已关闭'}</span>
     </div>
     {error && <p className="lan-error" role="alert">{error}</p>}
@@ -103,12 +103,18 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
       <div className="lan-card">
         <div className="lan-card-head"><Laptop2 size={20} /><div><h2>电脑服务</h2></div></div>
         <div className="lan-field"><span>连接网络</span>
-          <SelectMenu label="连接网络" value={host} onChange={setHost} disabled={working || status.active || !supported} options={[{ value: 'auto', label: '自动适应局域网（推荐）' }, ...hosts.map(item => ({ value: item.address, label: `${item.name} · ${item.address}` }))]} />
+          <SelectMenu label="连接网络" value={host} onChange={value => void changeHost(value)} disabled={working || !supported} options={[{ value: 'auto', label: '自动适应局域网（推荐）' }, ...hosts.map(item => ({ value: item.address, label: `${item.name} · ${item.address}` }))]} />
         </div>
-        <p className="lan-help">默认「自动适应局域网」会在电脑更换 Wi-Fi 或重新分配内网 IP 时保持已配对手机不断连；如需固定某张网卡，也可手动选择。可在「偏好设置」开启开机常驻同步。</p>
-        <button className={status.active ? 'button lan-stop' : 'button button-primary lan-start'} onClick={() => void (status.active ? stop() : start())} disabled={working || !supported || (!status.active && !host)}>
-          {status.active ? <WifiOff size={16} /> : <Wifi size={16} />}{status.active ? '停止手机访问' : '开启手机访问'}
-        </button>
+        <p className="lan-help">{status.active ? '同步服务已在后台独立运行，退出音羽不会中断手机连接。如需关闭同步服务，请前往「偏好设置」操作。' : '默认「自动适应局域网」会在电脑更换 Wi-Fi 或重新分配内网 IP 时保持已配对手机不断连；开启后退出软件仍会保持后台运行。'}</p>
+        {status.active ? (
+          <button type="button" className="button lan-settings-btn" onClick={onOpenSettings}>
+            <Settings2 size={16} />前往偏好设置关闭服务
+          </button>
+        ) : (
+          <button className="button button-primary lan-start" onClick={() => void start()} disabled={working || !supported || !host}>
+            <Wifi size={16} />开启手机同步
+          </button>
+        )}
       </div>
       <div className="lan-card lan-pair-card">
         <div className="lan-card-head"><QrIcon size={20} /><div><h2>配对手机</h2><p>用音羽 Android 版扫描二维码。</p></div></div>
@@ -117,6 +123,6 @@ export default function LanSettings({ api, notify }: { api: LibraryAPI | null; n
     </div>
     <div className="lan-devices-heading"><div><h2>已配对设备</h2><p>设备只能浏览和收听，无法改动电脑中的作品、收藏或播放列表。</p></div><ShieldCheck size={18} /></div>
     <div className="lan-devices">{devices.length ? devices.map(device => <div className="lan-device" key={device.id}><Smartphone size={19} /><div><strong>{device.name}</strong><span>配对于 {new Date(device.pairedAt).toLocaleString('zh-CN')}</span></div><button className="text-button" onClick={() => void revoke(device.id)} disabled={working}>撤销访问</button></div>) : <div className="lan-no-devices">还没有配对的手机。</div>}</div>
-    <p className="lan-footer">关闭主窗口时，服务会留在系统托盘。托盘菜单可重新打开音羽、停止手机访问或真正退出。首次连接若被 Windows 防火墙拦截，只允许专用网络访问即可。</p>
+    <p className="lan-footer">退出音羽后，同步服务仍会在后台继续运行；仅在「偏好设置 - 手机同步」中关闭后才会停止。首次连接若被 Windows 防火墙拦截，只允许专用网络访问即可。</p>
   </section>;
 }

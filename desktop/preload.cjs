@@ -9,7 +9,6 @@ contextBridge.exposeInMainWorld('otoha', Object.freeze({
   getLanHosts: invoke('getLanHosts'),
   getLanStatus: invoke('getLanStatus'),
   startLan: invoke('startLan'),
-  stopLan: invoke('stopLan'),
   getBackgroundSyncStatus: invoke('getBackgroundSyncStatus'),
   setBackgroundSync: invoke('setBackgroundSync'),
   createLanPairing: invoke('createLanPairing'),

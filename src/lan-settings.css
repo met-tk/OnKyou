@@ -21,8 +21,7 @@
 .lan-field .select-trigger { min-height: 39px; font-size: 11px; }
 .lan-field .select-trigger > span { overflow: hidden; text-overflow: ellipsis; }
 .lan-help { font-size: 10px; color: var(--muted); line-height: 1.7; margin: 16px 0 20px; }
-.lan-start, .lan-stop { width: 100%; }
-.lan-stop { color: var(--danger); }
+.lan-start, .lan-settings-btn { width: 100%; }
 .lan-pair-content { display: flex; align-items: center; gap: 23px; padding: 21px 0 0; }
 .lan-qr { width: 156px; height: 156px; flex-shrink: 0; background: #fff; padding: 5px; border-radius: 8px; }
 .lan-qr img { width: 100%; height: 100%; display: block; }

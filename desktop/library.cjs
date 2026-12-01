@@ -152,6 +152,7 @@ class LibraryStore {
     this.stateFile = path.join(this.dataDir, 'library.json');
     this.fetch = options.fetch || globalThis.fetch;
     this.createThumbnail = options.createThumbnail;
+    this.readOnly = Boolean(options.readOnly);
     this.thumbnailJobs = new Map();
     this.thumbnailQueue = Promise.resolve();
     this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
@@ -160,42 +161,53 @@ class LibraryStore {
     this.scanQueue = Promise.resolve();
   }
 
+  _applySavedState(saved) {
+    if (!saved || !Array.isArray(saved.roots) || !Array.isArray(saved.works)) throw new Error('invalid data');
+    this.state = {
+      ...this.state,
+      ...saved,
+      playlists: savedPlaylists(saved.playlists),
+      settings: {
+        ...DEFAULT_SETTINGS,
+        ...saved.settings,
+        theme: savedTheme(saved.settings?.theme),
+        libraryZoom: savedZoom(saved.settings?.libraryZoom),
+        backgroundSync: Boolean(saved.settings?.backgroundSync),
+        lanHost: savedLanHost(saved.settings?.lanHost),
+      },
+      warnings: [],
+    };
+  }
+
   async init() {
-    await fsp.mkdir(this.dataDir, { recursive: true });
+    if (!this.readOnly) await fsp.mkdir(this.dataDir, { recursive: true });
     try {
       const saved = JSON.parse(await fsp.readFile(this.stateFile, 'utf8'));
-      if (!Array.isArray(saved.roots) || !Array.isArray(saved.works)) throw new Error('invalid data');
-      this.state = {
-        ...this.state,
-        ...saved,
-        playlists: savedPlaylists(saved.playlists),
-        settings: {
-          ...DEFAULT_SETTINGS,
-          ...saved.settings,
-          theme: savedTheme(saved.settings?.theme),
-          libraryZoom: savedZoom(saved.settings?.libraryZoom),
-          backgroundSync: Boolean(saved.settings?.backgroundSync),
-          lanHost: savedLanHost(saved.settings?.lanHost),
-        },
-        warnings: [],
-      };
+      this._applySavedState(saved);
     } catch (error) {
       if (error.code !== 'ENOENT') {
-        const backup = `${this.stateFile}.damaged-${Date.now()}.json`;
-        await fsp.copyFile(this.stateFile, backup).catch(() => {});
-        this.state.warnings.push('音声库配置无法读取，已保留原文件副本。请重新添加文件夹。');
+        if (!this.readOnly) {
+          const backup = `${this.stateFile}.damaged-${Date.now()}.json`;
+          await fsp.copyFile(this.stateFile, backup).catch(() => {});
+          this.state.warnings.push('音声库配置无法读取，已保留原文件副本。请重新添加文件夹。');
+        }
       }
     }
     return this.rescan();
   }
 
   async persist() {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
     const content = JSON.stringify(this.state, null, 2);
     const write = async () => {
       await fsp.mkdir(this.dataDir, { recursive: true });
-      const temporary = `${this.stateFile}.${process.pid}.tmp`;
-      await fsp.writeFile(temporary, content, 'utf8');
-      await fsp.rename(temporary, this.stateFile);
+      const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fsp.writeFile(temporary, content, 'utf8');
+        await fsp.rename(temporary, this.stateFile);
+      } finally {
+        await fsp.rm(temporary, { force: true }).catch(() => {});
+      }
     };
     this.writeQueue = this.writeQueue.catch(() => {}).then(write);
     return this.writeQueue;
@@ -285,80 +297,109 @@ class LibraryStore {
     return this.rescan();
   }
 
+  async _performRescan() {
+    const previous = new Map(this.state.works.map(work => [work.id, work]));
+    const works = [];
+    const allEntries = new Map();
+    const seenMedia = new Set();
+    const warnings = this.state.warnings.filter(message => message.includes('原文件副本'));
+    for (const root of this.state.roots) {
+      delete root.error;
+      let entries;
+      const previousRootPaths = this.state.roots.slice(0, this.state.roots.indexOf(root)).map(item => item.path).filter(previousPath => canonical(previousPath) !== canonical(root.path) && within(root.path, previousPath));
+      try { entries = await walk(root.path, warnings, [this.dataDir, ...previousRootPaths]); }
+      catch (error) {
+        root.error = error.message;
+        warnings.push(`${root.name}：${error.message}`);
+        // 离线磁盘保留收藏和播放记录，重新接入后可继续扫描。
+        for (const work of previous.values()) if (work.rootId === root.id && !works.some(item => item.id === work.id)) works.push(work);
+        continue;
+      }
+      const groups = new Map();
+      const rootId = extractId(path.basename(root.path));
+      const mediaEntries = entries.filter(entry => entry.type === 'audio' || entry.type === 'video');
+      const formatFoldersOnly = mediaEntries.length > 0 && mediaEntries.every(entry => /^(wav|mp3|flac|m4a|ogg|opus|aac|wma|mp4|audio|tracks|video|音声|音源|视频|映像)$/i.test(entry.path.split('/')[0]));
+      const directMedia = formatFoldersOnly || mediaEntries.some(entry => !entry.parent);
+      for (const entry of mediaEntries) {
+        const absoluteMedia = path.join(root.path, ...entry.path.split('/'));
+        if (seenMedia.has(canonical(absoluteMedia))) continue;
+        seenMedia.add(canonical(absoluteMedia));
+        const parents = entry.parent ? entry.parent.split('/') : [];
+        const numberedIndex = parents.findIndex(part => extractId(part));
+        const group = rootId ? '' : numberedIndex >= 0 ? parents.slice(0, numberedIndex + 1).join('/') : directMedia ? '' : parents[0] || '';
+        if (!groups.has(group)) groups.set(group, []);
+        groups.get(group).push(entry);
+      }
+      for (const [relative, media] of groups) {
+        const workPath = path.join(root.path, ...relative.split('/').filter(Boolean));
+        const id = idFor(workPath);
+        if (works.some(work => work.id === id)) continue;
+        const old = previous.get(id);
+        const local = parseFolderName(path.basename(workPath));
+        const nestedGroups = [...groups.keys()].filter(other => other !== relative && (!relative || other.startsWith(`${relative}/`)));
+        const files = entries.filter(entry => (!relative || entry.path.startsWith(`${relative}/`)) && !nestedGroups.some(other => entry.path === other || entry.path.startsWith(`${other}/`))).map(entry => {
+          const entryPath = relative ? entry.path.slice(relative.length + 1) : entry.path;
+          return { ...entry, path: entryPath, parent: entryPath.includes('/') ? entryPath.slice(0, entryPath.lastIndexOf('/')) : '', url: ['audio', 'video', 'image'].includes(entry.type) ? mediaUrl(id, entryPath) : null };
+        });
+        const stat = await fsp.stat(workPath);
+        const now = new Date().toISOString();
+        const rjId = old?._rjOverride ? old.rjId : extractId(path.basename(workPath));
+        const work = { id, rootId: root.id, path: workPath, title: old?._titleOverride || old?.metadataStatus === 'synced' ? old.title : local.title, rjId, circle: old?.circle || local.circle, cvs: old?.cvs?.length ? old.cvs : local.cvs, tags: old?.tags || [], description: old?.description || '', coverUrl: null, audioCount: media.filter(entry => entry.type === 'audio').length, videoCount: media.filter(entry => entry.type === 'video').length, formats: [...new Set(media.map(entry => entry.extension.slice(1).toUpperCase()))].sort(), addedAt: old?.addedAt || now, modifiedAt: stat.mtime.toISOString(), favorite: old?.favorite || false, metadataStatus: old?.metadataStatus || 'local', ...(old?.lastPlayedAt ? { lastPlayedAt: old.lastPlayedAt } : {}), _localCover: chooseCover(files, rjId), _coverOverride: old?._coverOverride, _remoteCover: old?._remoteCover, _coverVersion: old?._coverVersion, _titleOverride: old?._titleOverride, _rjOverride: old?._rjOverride };
+        works.push(work);
+        allEntries.set(id, files);
+      }
+    }
+    works.sort((a, b) => collator.compare(a.title, b.title));
+    // 扫描大目录时仍可收藏/播放，发布新索引前保留这段时间内的用户更新。
+    const liveWorks = new Map(this.state.works.map(work => [work.id, work]));
+    const preservedFields = ['favorite', 'lastPlayedAt', 'metadataStatus', '_coverOverride', '_remoteCover', '_coverVersion', '_titleOverride', '_rjOverride'];
+    for (const work of works) {
+      const live = liveWorks.get(work.id);
+      if (live) {
+        for (const field of preservedFields) if (field in live) work[field] = live[field];
+        if (live._titleOverride || live.metadataStatus === 'synced') work.title = live.title;
+        if (live._rjOverride) work.rjId = live.rjId;
+        if (live.metadataStatus === 'synced') for (const field of ['circle', 'cvs', 'tags', 'description']) work[field] = live[field];
+      }
+    }
+    this.state.works = works;
+    this.state.warnings = [...new Set(warnings)];
+    this.entries = allEntries;
+    if (this.state.settings.playback && !works.some(work => work.id === this.state.settings.playback.workId)) this.state.settings.playback = null;
+  }
+
   rescan() {
     const scan = async () => {
-      const previous = new Map(this.state.works.map(work => [work.id, work]));
-      const works = [];
-      const allEntries = new Map();
-      const seenMedia = new Set();
-      const warnings = this.state.warnings.filter(message => message.includes('原文件副本'));
-      for (const root of this.state.roots) {
-        delete root.error;
-        let entries;
-        const previousRootPaths = this.state.roots.slice(0, this.state.roots.indexOf(root)).map(item => item.path).filter(previousPath => canonical(previousPath) !== canonical(root.path) && within(root.path, previousPath));
-        try { entries = await walk(root.path, warnings, [this.dataDir, ...previousRootPaths]); }
-        catch (error) {
-          root.error = error.message;
-          warnings.push(`${root.name}：${error.message}`);
-          // 离线磁盘保留收藏和播放记录，重新接入后可继续扫描。
-          for (const work of previous.values()) if (work.rootId === root.id && !works.some(item => item.id === work.id)) works.push(work);
-          continue;
-        }
-        const groups = new Map();
-        const rootId = extractId(path.basename(root.path));
-        const mediaEntries = entries.filter(entry => entry.type === 'audio' || entry.type === 'video');
-        const formatFoldersOnly = mediaEntries.length > 0 && mediaEntries.every(entry => /^(wav|mp3|flac|m4a|ogg|opus|aac|wma|mp4|audio|tracks|video|音声|音源|视频|映像)$/i.test(entry.path.split('/')[0]));
-        const directMedia = formatFoldersOnly || mediaEntries.some(entry => !entry.parent);
-        for (const entry of mediaEntries) {
-          const absoluteMedia = path.join(root.path, ...entry.path.split('/'));
-          if (seenMedia.has(canonical(absoluteMedia))) continue;
-          seenMedia.add(canonical(absoluteMedia));
-          const parents = entry.parent ? entry.parent.split('/') : [];
-          const numberedIndex = parents.findIndex(part => extractId(part));
-          const group = rootId ? '' : numberedIndex >= 0 ? parents.slice(0, numberedIndex + 1).join('/') : directMedia ? '' : parents[0] || '';
-          if (!groups.has(group)) groups.set(group, []);
-          groups.get(group).push(entry);
-        }
-        for (const [relative, media] of groups) {
-          const workPath = path.join(root.path, ...relative.split('/').filter(Boolean));
-          const id = idFor(workPath);
-          if (works.some(work => work.id === id)) continue;
-          const old = previous.get(id);
-          const local = parseFolderName(path.basename(workPath));
-          const nestedGroups = [...groups.keys()].filter(other => other !== relative && (!relative || other.startsWith(`${relative}/`)));
-          const files = entries.filter(entry => (!relative || entry.path.startsWith(`${relative}/`)) && !nestedGroups.some(other => entry.path === other || entry.path.startsWith(`${other}/`))).map(entry => {
-            const entryPath = relative ? entry.path.slice(relative.length + 1) : entry.path;
-            return { ...entry, path: entryPath, parent: entryPath.includes('/') ? entryPath.slice(0, entryPath.lastIndexOf('/')) : '', url: ['audio', 'video', 'image'].includes(entry.type) ? mediaUrl(id, entryPath) : null };
-          });
-          const stat = await fsp.stat(workPath);
-          const now = new Date().toISOString();
-          const rjId = old?._rjOverride ? old.rjId : extractId(path.basename(workPath));
-          const work = { id, rootId: root.id, path: workPath, title: old?._titleOverride || old?.metadataStatus === 'synced' ? old.title : local.title, rjId, circle: old?.circle || local.circle, cvs: old?.cvs?.length ? old.cvs : local.cvs, tags: old?.tags || [], description: old?.description || '', coverUrl: null, audioCount: media.filter(entry => entry.type === 'audio').length, videoCount: media.filter(entry => entry.type === 'video').length, formats: [...new Set(media.map(entry => entry.extension.slice(1).toUpperCase()))].sort(), addedAt: old?.addedAt || now, modifiedAt: stat.mtime.toISOString(), favorite: old?.favorite || false, metadataStatus: old?.metadataStatus || 'local', ...(old?.lastPlayedAt ? { lastPlayedAt: old.lastPlayedAt } : {}), _localCover: chooseCover(files, rjId), _coverOverride: old?._coverOverride, _remoteCover: old?._remoteCover, _coverVersion: old?._coverVersion, _titleOverride: old?._titleOverride, _rjOverride: old?._rjOverride };
-          works.push(work);
-          allEntries.set(id, files);
-        }
-      }
-      works.sort((a, b) => collator.compare(a.title, b.title));
-      // 扫描大目录时仍可收藏/播放，发布新索引前保留这段时间内的用户更新。
-      const liveWorks = new Map(this.state.works.map(work => [work.id, work]));
-      const preservedFields = ['favorite', 'lastPlayedAt', 'metadataStatus', '_coverOverride', '_remoteCover', '_coverVersion', '_titleOverride', '_rjOverride'];
-      for (const work of works) {
-        const live = liveWorks.get(work.id);
-        if (live) {
-          for (const field of preservedFields) if (field in live) work[field] = live[field];
-          if (live._titleOverride || live.metadataStatus === 'synced') work.title = live.title;
-          if (live._rjOverride) work.rjId = live.rjId;
-          if (live.metadataStatus === 'synced') for (const field of ['circle', 'cvs', 'tags', 'description']) work[field] = live[field];
-        }
-      }
-      this.state.works = works;
-      this.state.warnings = [...new Set(warnings)];
-      this.entries = allEntries;
-      if (this.state.settings.playback && !works.some(work => work.id === this.state.settings.playback.workId)) this.state.settings.playback = null;
-      await this.persist();
+      await this._performRescan();
+      if (!this.readOnly) await this.persist();
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(scan);
+    return this.scanQueue;
+  }
+
+  reloadFromDisk() {
+    const reload = async () => {
+      let loaded = false;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const saved = JSON.parse(await fsp.readFile(this.stateFile, 'utf8'));
+          this._applySavedState(saved);
+          loaded = true;
+          break;
+        } catch (error) {
+          if (error.code === 'ENOENT') {
+            this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
+            this.entries = new Map();
+            return this.getLibrary();
+          }
+          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 80));
+        }
+      }
+      if (loaded) await this._performRescan();
+      return this.getLibrary();
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(reload);
     return this.scanQueue;
   }
 
@@ -456,6 +497,7 @@ class LibraryStore {
   async pathToShow(id, relative = '') { return relative ? this.registeredPath(id, relative) : safePath(this.work(id).path); }
 
   async setCover(id, source) {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
     const work = this.work(id);
     const extension = path.extname(source).toLowerCase();
     if (!IMAGE.has(extension)) throw new Error('请选择 JPG、PNG、WebP 等图片文件。');
@@ -493,11 +535,11 @@ class LibraryStore {
   }
 
   async coverThumbnail(id, file, stat) {
-    if (!this.createThumbnail) return null;
     const key = crypto.createHash('sha256').update(`jpeg-768-q82-v1\0${path.resolve(file)}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}`).digest('hex').slice(0, 32);
     const destination = path.join(this.dataDir, 'thumbnails', `${id}-${key}.jpg`);
     try { await fsp.access(destination); return { file: destination, key }; }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if (!this.createThumbnail) return null;
     const jobKey = `${id}-${key}`;
     let job = this.thumbnailJobs.get(jobKey);
     if (!job) {
@@ -623,6 +665,7 @@ class LibraryStore {
   }
 
   async syncMetadata(id, candidate = null) {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
     const work = this.work(id);
     const previousId = work.rjId;
     const requestedId = candidate?.rjId || previousId;
