@@ -2,6 +2,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const APP_ID = 'com.onkyou.desktop';
+const LEGACY_APP_ID = 'com.otoha.desktop';
+const MAX_LEGACY_LIBRARY_BYTES = 64 * 1024 * 1024;
+const MAX_LEGACY_COVER_BYTES = 16 * 1024 * 1024;
 
 function plainPath(directory) {
   let current = path.resolve(directory);
@@ -10,6 +13,54 @@ function plainPath(directory) {
     const parent = path.dirname(current);
     if (parent === current) break;
     current = parent;
+  }
+}
+
+function migrateLegacyOtohaData(localAppData, dataDir) {
+  try {
+    const legacyDir = path.join(localAppData, 'Otoha');
+    if (!fs.existsSync(legacyDir)) return false;
+    plainPath(legacyDir);
+    if (fs.lstatSync(legacyDir).isSymbolicLink() || !fs.lstatSync(legacyDir).isDirectory()) return false;
+
+    const legacyOwned = path.join(legacyDir, '.otoha-owned');
+    if (!fs.existsSync(legacyOwned)) return false;
+    const ownedStat = fs.lstatSync(legacyOwned);
+    if (ownedStat.isSymbolicLink() || !ownedStat.isFile() || ownedStat.size > 256) return false;
+    if (fs.readFileSync(legacyOwned, 'utf8').trim() !== LEGACY_APP_ID) return false;
+
+    const legacyLib = path.join(legacyDir, 'library.json');
+    if (!fs.existsSync(legacyLib)) return false;
+    const libStat = fs.lstatSync(legacyLib);
+    if (libStat.isSymbolicLink() || !libStat.isFile() || libStat.size <= 0 || libStat.size > MAX_LEGACY_LIBRARY_BYTES) return false;
+
+    const targetLib = path.join(dataDir, 'library.json');
+    if (fs.existsSync(targetLib)) return false;
+    const tmpLib = `${targetLib}.${process.pid}.tmp`;
+    fs.copyFileSync(legacyLib, tmpLib);
+    fs.renameSync(tmpLib, targetLib);
+
+    const legacyCovers = path.join(legacyDir, 'covers');
+    if (fs.existsSync(legacyCovers)) {
+      const coversStat = fs.lstatSync(legacyCovers);
+      if (!coversStat.isSymbolicLink() && coversStat.isDirectory()) {
+        const targetCovers = path.join(dataDir, 'covers');
+        fs.mkdirSync(targetCovers, { recursive: true });
+        for (const entry of fs.readdirSync(legacyCovers, { withFileTypes: true })) {
+          if (entry.isSymbolicLink() || !entry.isFile()) continue;
+          const srcFile = path.join(legacyCovers, entry.name);
+          const srcStat = fs.lstatSync(srcFile);
+          if (srcStat.isSymbolicLink() || !srcStat.isFile() || srcStat.size > MAX_LEGACY_COVER_BYTES) continue;
+          const destFile = path.join(targetCovers, entry.name);
+          if (!fs.existsSync(destFile)) {
+            fs.copyFileSync(srcFile, destFile);
+          }
+        }
+      }
+    }
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -35,6 +86,9 @@ function prepareStorage({ packaged, executable, projectRoot, localAppData, testM
   }
   fs.mkdirSync(dataDir, { recursive: true });
   fs.writeFileSync(ownership, APP_ID, 'utf8');
+  if (installed && !(testMode && override) && !fs.existsSync(path.join(dataDir, 'library.json'))) {
+    migrateLegacyOtohaData(localAppData, dataDir);
+  }
   return { dataDir, installed };
 }
 

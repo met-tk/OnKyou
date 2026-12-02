@@ -7,11 +7,11 @@
 #ifndef OutputPath
   #error OutputPath is required
 #endif
-#define AppGuid "{F1296328-D860-4A42-B0A6-7CA2F0269C18}"
+#define AppGuid "{8A6E4D19-5C3B-4E92-9B14-6D8F207C5A31}"
 #define UninstallKey "Software\Microsoft\Windows\CurrentVersion\Uninstall\" + AppGuid + "_is1"
 
 [Setup]
-AppId={{F1296328-D860-4A42-B0A6-7CA2F0269C18}
+AppId={{8A6E4D19-5C3B-4E92-9B14-6D8F207C5A31}
 AppName=音境 OnKyou
 AppVersion={#AppVersion}
 AppVerName=音境 OnKyou {#AppVersion}
@@ -30,7 +30,7 @@ DisableProgramGroupPage=yes
 DisableWelcomePage=yes
 DisableReadyPage=no
 AllowNoIcons=no
-UsePreviousAppDir=yes
+UsePreviousAppDir=no
 UsePreviousTasks=yes
 UninstallDisplayName=音境 OnKyou
 UninstallDisplayIcon={app}\OnKyou.exe
