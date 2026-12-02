@@ -23,7 +23,7 @@ document.getElementById('title').textContent = title;
 document.title = title;
 try {
   const media = new URL(params.get('media'));
-  if (media.protocol !== 'oto-media:' || media.hostname !== 'work') throw new Error('Invalid media URL');
+  if (media.protocol !== 'onkyou-media:' || media.hostname !== 'work') throw new Error('Invalid media URL');
   video.src = media.href;
 } catch {
   error.hidden = false;

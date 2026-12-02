@@ -19,12 +19,12 @@ function guiPipePath({ testMode = false, dataDir = '', username } = {}) {
     const normalized = path.resolve(dataDir || '.');
     const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
     const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 20);
-    if (process.platform === 'win32') return `\\\\.\\pipe\\com.otoha.desktop.test-gui.${hash}`;
+    if (process.platform === 'win32') return `\\\\.\\pipe\\com.onkyou.desktop.test-gui.${hash}`;
     return path.join(normalized, 'gui.sock');
   }
   const userKey = String(username || currentUsername()).toLowerCase();
   const hash = crypto.createHash('sha256').update(userKey).digest('hex').slice(0, 16);
-  if (process.platform === 'win32') return `\\\\.\\pipe\\com.otoha.desktop.gui.${hash}`;
+  if (process.platform === 'win32') return `\\\\.\\pipe\\com.onkyou.desktop.gui.${hash}`;
   return path.join(path.resolve(dataDir || '.'), 'gui.sock');
 }
 
@@ -41,7 +41,7 @@ function sendWake(pipePath, background) {
     };
     const timer = setTimeout(() => done(true), 1500);
     socket.once('connect', () => {
-      socket.write(JSON.stringify({ type: 'otoha-wake', background: Boolean(background) }) + '\n');
+      socket.write(JSON.stringify({ type: 'onkyou-wake', background: Boolean(background) }) + '\n');
     });
     socket.on('data', () => done(true));
     socket.once('end', () => done(true));
@@ -75,7 +75,7 @@ function listenServer(pipePath, onWake) {
         handled = true;
         try {
           const message = JSON.parse(text.slice(0, newline));
-          if (message && message.type === 'otoha-wake' && typeof onWake === 'function') {
+          if (message && message.type === 'onkyou-wake' && typeof onWake === 'function') {
             onWake({ background: Boolean(message.background) });
           }
         } catch {

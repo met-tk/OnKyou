@@ -1,4 +1,4 @@
-package app.otoha.mobile;
+package app.onkyou.mobile;
 
 import com.getcapacitor.BridgeActivity;
 import android.content.res.Configuration;
@@ -18,12 +18,12 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         EdgeToEdge.enable(this);
-        registerPlugin(OtohaMobilePlugin.class);
+        registerPlugin(OnKyouMobilePlugin.class);
         super.onCreate(savedInstanceState);
         setSystemBarBackground(systemBarBackground);
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (bridge != null) bridge.triggerWindowJSEvent("otoha:back");
+                if (bridge != null) bridge.triggerWindowJSEvent("onkyou:back");
                 else moveTaskToBack(true);
             }
         });

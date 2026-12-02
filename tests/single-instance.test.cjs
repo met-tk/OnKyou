@@ -12,15 +12,15 @@ test('guiPipePath 在测试模式按目录隔离、在生产模式按用户统�
   const p2 = guiPipePath({ testMode: true, dataDir: 'C:\\Temp\\B' });
   assert.notEqual(p1, p2);
 
-  const prodA = guiPipePath({ testMode: false, dataDir: 'C:\\Users\\Demo\\AppData\\Local\\Otoha', username: 'Tester' });
-  const prodB = guiPipePath({ testMode: false, dataDir: 'D:\\Portable\\Otoha\\data', username: 'tester' });
+  const prodA = guiPipePath({ testMode: false, dataDir: 'C:\\Users\\Demo\\AppData\\Local\\OnKyou', username: 'Tester' });
+  const prodB = guiPipePath({ testMode: false, dataDir: 'D:\\Portable\\OnKyou\\data', username: 'tester' });
   if (process.platform === 'win32') {
     assert.equal(prodA, prodB);
   }
 });
 
 test('acquireGuiLock 互斥、传递唤醒参数并在释放后允许重新获取', async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-gui-lock-'));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-gui-lock-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
 
   const pipePath = guiPipePath({ testMode: true, dataDir: dir });

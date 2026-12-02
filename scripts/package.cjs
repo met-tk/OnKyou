@@ -9,10 +9,10 @@ const root = path.resolve(__dirname, '..');
 const release = path.join(root, 'release');
 const manifest = require(path.join(root, 'package.json'));
 if (!/^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/i.test(manifest.version)) throw new Error('package.json 中的版本号无效。');
-const folderName = `Otoha-${manifest.version}-portable-win-x64`;
+const folderName = `OnKyou-${manifest.version}-portable-win-x64`;
 const zipName = `${folderName}.zip`;
 const stamp = `${process.pid}-${Date.now()}`;
-const ownedNames = new Set([folderName, zipName, `.Otoha-build-${stamp}`, `.Otoha-previous-${stamp}`, `.Otoha-${stamp}.zip`]);
+const ownedNames = new Set([folderName, zipName, `.OnKyou-build-${stamp}`, `.OnKyou-previous-${stamp}`, `.OnKyou-${stamp}.zip`]);
 const target = name => {
   const resolved = path.resolve(release, name);
   if (!ownedNames.has(name) || path.dirname(resolved) !== release) throw new Error('拒绝操作 release 目录以外或未知的路径。');
@@ -20,9 +20,9 @@ const target = name => {
 };
 const output = target(folderName);
 const zip = target(zipName);
-const staging = target(`.Otoha-build-${stamp}`);
-const previous = target(`.Otoha-previous-${stamp}`);
-const temporaryZip = target(`.Otoha-${stamp}.zip`);
+const staging = target(`.OnKyou-build-${stamp}`);
+const previous = target(`.OnKyou-previous-${stamp}`);
+const temporaryZip = target(`.OnKyou-${stamp}.zip`);
 const stagedApp = path.join(staging, folderName);
 const runtime = path.join(root, 'node_modules', 'electron', 'dist');
 
@@ -70,7 +70,7 @@ async function validateInputs() {
   assert.throws(() => target(root), /拒绝操作/);
   assert.throws(() => target('other-project'), /拒绝操作/);
   await checkPlainPath(root);
-  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/subtitles.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/sync-daemon.cjs', 'desktop/sync-client.cjs', 'desktop/single-instance.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
+  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/subtitles.cjs', 'desktop/renamer.cjs', 'desktop/folder-icon.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/sync-daemon.cjs', 'desktop/sync-client.cjs', 'desktop/single-instance.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
   for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
 }
 
@@ -94,13 +94,13 @@ async function packageApp() {
   let published = false;
   try {
     await fs.cp(runtime, stagedApp, { recursive: true, dereference: true });
-    await fs.rename(path.join(stagedApp, 'electron.exe'), path.join(stagedApp, 'Otoha.exe'));
-    await require('./stamp-exe.cjs')(path.join(stagedApp, 'Otoha.exe'), manifest.version);
+    await fs.rename(path.join(stagedApp, 'electron.exe'), path.join(stagedApp, 'OnKyou.exe'));
+    await require('./stamp-exe.cjs')(path.join(stagedApp, 'OnKyou.exe'), manifest.version);
     await fs.rm(path.join(stagedApp, 'resources', 'default_app.asar'), { force: true });
     const appDirectory = path.join(stagedApp, 'resources', 'app');
     await fs.mkdir(path.join(appDirectory, 'desktop'), { recursive: true });
     await fs.cp(path.join(root, 'dist'), path.join(appDirectory, 'dist'), { recursive: true });
-    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'subtitles.cjs', 'lan-server.cjs', 'storage.cjs', 'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
+    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'storage.cjs', 'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
     await fs.mkdir(path.join(appDirectory, 'node_modules'));
     await fs.cp(path.join(root, 'node_modules', 'node-forge'), path.join(appDirectory, 'node_modules', 'node-forge'), { recursive: true, dereference: true });
     await fs.writeFile(path.join(appDirectory, 'package.json'), JSON.stringify({ name: manifest.name, version: manifest.version, description: manifest.description, private: true, main: 'desktop/main.cjs' }, null, 2) + '\n');
@@ -110,11 +110,11 @@ async function packageApp() {
     for (const [source, destination] of licenseFiles) await fs.copyFile(path.join(root, 'node_modules', source), path.join(licenses, destination));
     await fs.copyFile(path.join(runtime, 'LICENSE'), path.join(licenses, 'Electron-runtime.txt'));
     await fs.copyFile(path.join(runtime, 'LICENSES.chromium.html'), path.join(licenses, 'Chromium.html'));
-    const readme = `音羽 Otoha ${manifest.version} · Windows x64 便携版
+    const readme = `音境 OnKyou（おんきょう）${manifest.version} · Windows x64 便携版
 
 启动
-完整解压 ZIP 到一个可写文件夹，双击 Otoha.exe。请勿直接在压缩包内运行。
-无需安装 Node.js、浏览器或其他运行时；不要只复制 Otoha.exe，旁边的 DLL 与 resources 也需要保留。
+完整解压 ZIP 到一个可写文件夹，双击 OnKyou.exe。请勿直接在压缩包内运行。
+无需安装 Node.js、浏览器或其他运行时；不要只复制 OnKyou.exe，旁边的 DLL 与 resources 也需要保留。
 
 添加作品
 点击「添加文件夹」，选择音声总目录或单部作品目录。建议每部作品各放一个文件夹，名称保留 RJ 编号。
@@ -122,17 +122,17 @@ async function packageApp() {
 软件只建立索引，不会移动、改名或删除源作品。文件增减后，请在「本地文件夹」中重新扫描。
 
 手机收听
-在「手机收听」中开启局域网服务，并用音羽 Android 版扫描二维码配对。手机与电脑需处于同一局域网。
-开启后同步服务会在后台独立运行，退出音羽软件后手机仍可正常连接收听；仅在「偏好设置 - 手机同步」中关闭后才会停止服务。手机端首版只浏览和收听，不修改电脑音声库。
+在「手机收听」中开启局域网服务，并用音境 Android 版扫描二维码配对。手机与电脑需处于同一局域网。
+开启后同步服务会在后台独立运行，退出音境软件后手机仍可正常连接收听；仅在「偏好设置 - 手机同步」中关闭后才会停止服务。手机端支持独立本地音声库以及局域网只读浏览电脑端。
 电脑休眠、断网或在偏好设置中停止同步服务会中断实时播放。
 
 数据与备份
-收藏、播放列表、设置、播放进度、封面缓存和 Chromium 缓存都保存在 Otoha.exe 旁边的 data 文件夹。
-备份时先退出程序，再复制整个 data 文件夹。升级时把 data 移到新版 Otoha.exe 旁边。
+收藏、播放列表、设置、播放进度、封面缓存和 Chromium 缓存都保存在 OnKyou.exe 旁边的 data 文件夹。
+备份时先退出程序，再复制整个 data 文件夹。升级时把 data 移到新版 OnKyou.exe 旁边。
 音频仍保留在原文件夹，data 不含原始音频。移动作品目录后需要重新添加。
 
 在线资料与播放限制
-可离线浏览和播放本地文件。DLsite 资料匹配由用户主动触发，可按 RJ 编号手动匹配，或批量查找并跳过无法可靠确认的作品。
+可离线浏览和播放本地文件。DLsite 资料匹配由用户主动触发，可按编号手动匹配，或批量查找并跳过无法可靠确认的作品。
 公开接口可能受地区、网络、站点变更、下架或访问限制影响；失败时可继续使用本地封面与音频。
 软件不登录账户，不下载购买作品，也不解除 DRM。扫描到的扩展名不代表所有编码都能播放；兼容性取决于设备播放器。
 
@@ -144,9 +144,9 @@ async function packageApp() {
     assert.deepEqual(await fs.readdir(path.join(appDirectory, 'node_modules')), ['node-forge']);
     assert.equal(await exists(path.join(stagedApp, 'data')), false);
     // 显式使用 Windows PowerShell 自带模块，避免继承 PowerShell 7 的模块搜索路径。
-    const command = "$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nImport-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psd1') -ErrorAction Stop\nCompress-Archive -LiteralPath $env:OTOHA_PACKAGE_SOURCE -DestinationPath $env:OTOHA_PACKAGE_ZIP -CompressionLevel Optimal";
+    const command = "$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nImport-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psd1') -ErrorAction Stop\nCompress-Archive -LiteralPath $env:ONKYOU_PACKAGE_SOURCE -DestinationPath $env:ONKYOU_PACKAGE_ZIP -CompressionLevel Optimal";
     const archive = spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-OutputFormat', 'Text', '-EncodedCommand', Buffer.from(command, 'utf16le').toString('base64')], {
-      env: { ...process.env, OTOHA_PACKAGE_SOURCE: stagedApp, OTOHA_PACKAGE_ZIP: temporaryZip },
+      env: { ...process.env, ONKYOU_PACKAGE_SOURCE: stagedApp, ONKYOU_PACKAGE_ZIP: temporaryZip },
       encoding: 'utf8', windowsHide: true, timeout: 600000,
     });
     if (archive.error || archive.status !== 0) throw new Error(`ZIP 压缩失败：${archive.error?.message || archive.stderr || archive.stdout}`);

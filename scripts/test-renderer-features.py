@@ -25,11 +25,11 @@ MOCK_API = r"""
   window.__openedVideos = [];
   window.__batchCalled = 0;
   window.__failRemoval = null;
-  window.otoha = {
+  window.onkyou = {
     getLibrary: async () => library,
     getEntries: async () => [
       { path: 'track.mp3', name: 'track.mp3', parent: '', type: 'audio', size: 1024, extension: '.mp3', url: 'data:audio/mp3;base64,' },
-      { path: 'movie.mp4', name: 'movie.mp4', parent: '', type: 'video', size: 2048, extension: '.mp4', url: 'oto-media://work/w1/movie.mp4' }
+      { path: 'movie.mp4', name: 'movie.mp4', parent: '', type: 'video', size: 2048, extension: '.mp4', url: 'onkyou-media://work/w1/movie.mp4' }
     ],
     onNavigate: () => () => {},
     onBatchSyncProgress: callback => { window.__onBatchProgress = callback; return () => {}; },
@@ -54,20 +54,20 @@ def check(width: int, height: int, output: Path, browser) -> None:
     page.add_init_script(MOCK_API)
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
-    page.goto(os.environ.get("OTOHA_TEST_URL", "http://127.0.0.1:5173/"), wait_until="domcontentloaded")
+    page.goto(os.environ.get("ONKYOU_TEST_URL", "http://127.0.0.1:5173/"), wait_until="domcontentloaded")
     page.get_by_role("heading", name="我的音声库").wait_for()
     assert page.get_by_text("声優A", exact=True).count() == 1
     assert page.get_by_text("声优 · 声優A", exact=True).count() == 0
     page.screenshot(path=str(output / f"desktop-library-features-{width}.png"), full_page=True)
     page.locator(".work-card").first.drag_to(page.locator(".playlist-shortcuts .nav-item").first)
-    assert page.evaluate("window.otoha.getLibrary().then(library => library.playlists[0].workIds)") == ["w1"]
+    assert page.evaluate("window.onkyou.getLibrary().then(library => library.playlists[0].workIds)") == ["w1"]
     page.get_by_role("button", name="多选", exact=True).click()
     page.get_by_role("button", name="选择 夜の散歩").click()
     page.get_by_role("button", name="选择 雨の日").click()
     page.screenshot(path=str(output / f"desktop-multi-select-{width}.png"), full_page=True)
     page.get_by_role("button", name="加入播放列表", exact=True).click()
     page.locator(".playlist-dialog-choice").click()
-    assert page.evaluate("window.otoha.getLibrary().then(library => library.playlists[0].workIds)") == ["w1", "w2"]
+    assert page.evaluate("window.onkyou.getLibrary().then(library => library.playlists[0].workIds)") == ["w1", "w2"]
     page.get_by_role("button", name="关闭", exact=True).click()
     page.get_by_role("button", name="完成多选").click()
     page.locator(".playlist-shortcuts .nav-item").first.click()
@@ -76,16 +76,16 @@ def check(width: int, height: int, output: Path, browser) -> None:
     page.get_by_role("button", name="选择 雨の日").click()
     page.evaluate("window.__failRemoval = 'w2'")
     page.get_by_role("button", name="移出列表").click()
-    page.wait_for_function("window.otoha.getLibrary().then(library => library.playlists[0].workIds.join() === 'w2')")
+    page.wait_for_function("window.onkyou.getLibrary().then(library => library.playlists[0].workIds.join() === 'w2')")
     page.get_by_text("1 部已选").wait_for()
     page.evaluate("window.__failRemoval = null")
     page.get_by_role("button", name="移出列表").click()
-    page.wait_for_function("window.otoha.getLibrary().then(library => library.playlists[0].workIds.length === 0)")
+    page.wait_for_function("window.onkyou.getLibrary().then(library => library.playlists[0].workIds.length === 0)")
     page.get_by_role("button", name="全部作品", exact=False).first.click()
     page.get_by_role("button", name="多选", exact=True).click()
     page.get_by_role("button", name="选择 夜の散歩").click()
     page.get_by_role("button", name="收藏", exact=True).click()
-    page.wait_for_function("window.otoha.getLibrary().then(library => library.works[0].favorite)")
+    page.wait_for_function("window.onkyou.getLibrary().then(library => library.works[0].favorite)")
     page.get_by_role("button", name="作品排序").click()
     assert page.locator(".select-popover").evaluate("element => parseInt(getComputedStyle(element).borderTopLeftRadius)") >= 10
     page.get_by_role("menuitemradio", name="作品名称").click()

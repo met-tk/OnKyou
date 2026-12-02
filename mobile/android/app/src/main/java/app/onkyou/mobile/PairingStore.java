@@ -1,4 +1,4 @@
-package app.otoha.mobile;
+package app.onkyou.mobile;
 
 import android.content.Context;
 import android.content.SharedPreferences;
@@ -21,8 +21,8 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 final class PairingStore {
-    private static final String ALIAS = "otoha_mobile_pairing_v1";
-    private static final String PREFERENCES = "otoha_mobile_secure";
+    private static final String ALIAS = "onkyou_mobile_pairing_v1";
+    private static final String PREFERENCES = "onkyou_mobile_secure";
     private final SharedPreferences preferences;
 
     PairingStore(Context context) {

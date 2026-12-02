@@ -1,16 +1,23 @@
-package app.otoha.mobile;
+package app.onkyou.mobile;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 
+import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.BaseDataSource;
+import androidx.media3.datasource.DataSource;
+import androidx.media3.datasource.DataSpec;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -19,12 +26,14 @@ import androidx.media3.session.MediaSessionService;
 
 import org.json.JSONObject;
 
+import java.io.IOException;
 import java.util.Collections;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class PlaybackService extends MediaSessionService {
     interface SleepListener { void onSleepChanged(); }
 
+    static final String PREFS_NAME = "onkyou_mobile_progress";
     private static final long SLEEP_FADE_MS = 3_000L;
     private static final Handler SLEEP_HANDLER = new Handler(Looper.getMainLooper());
     private static PlaybackService activeInstance;
@@ -112,6 +121,9 @@ public final class PlaybackService extends MediaSessionService {
     private MediaSession mediaSession;
     private ExoPlayer player;
     private String previousMediaId;
+    private final Object lanLock = new Object();
+    private LanClient cachedLanClient;
+    private String cachedLanKey;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable saveProgress = new Runnable() {
         @Override public void run() {
@@ -124,23 +136,35 @@ public final class PlaybackService extends MediaSessionService {
         super.onCreate();
         activeInstance = this;
         try {
-            JSONObject pairing = new PairingStore(this).load();
-            if (pairing == null) { stopSelf(); return; }
-            LanClient client = new LanClient(pairing);
-            OkHttpDataSource.Factory source = new OkHttpDataSource.Factory(client.mediaClient())
-                    .setDefaultRequestProperties(Collections.singletonMap("Authorization", "Bearer " + client.token()));
+            // Route content:// and file:// to Android DefaultDataSource, and https:// dynamically via PairingStore.
+            DataSource.Factory lanHttpFactory = () -> {
+                try {
+                    LanClient client = getLanClient();
+                    return new OkHttpDataSource.Factory(client.mediaClient())
+                            .setDefaultRequestProperties(Collections.singletonMap("Authorization", "Bearer " + client.token()))
+                            .createDataSource();
+                } catch (Exception failure) {
+                    return new FailingDataSource(failure);
+                }
+            };
+            DefaultDataSource.Factory sourceFactory = new DefaultDataSource.Factory(this, lanHttpFactory);
+
             player = new ExoPlayer.Builder(this)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(source))
+                    .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(sourceFactory))
                     .build();
             player.setAudioAttributes(AudioAttributes.DEFAULT, true);
-            int repeatMode = getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE)
-                    .getInt("repeatMode", Player.REPEAT_MODE_OFF);
-            if (repeatMode >= Player.REPEAT_MODE_OFF && repeatMode <= Player.REPEAT_MODE_ALL)
+
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            int repeatMode = prefs.getInt("repeatMode", Player.REPEAT_MODE_OFF);
+            if (repeatMode >= Player.REPEAT_MODE_OFF && repeatMode <= Player.REPEAT_MODE_ALL) {
                 player.setRepeatMode(repeatMode);
+            }
+            player.setShuffleModeEnabled(prefs.getBoolean("shuffleMode", false));
+
             player.addListener(new Player.Listener() {
                 @Override public void onMediaItemTransition(MediaItem item, int reason) {
                     if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && previousMediaId != null) {
-                        getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE).edit()
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                                 .putLong("position:" + previousMediaId, 0).apply();
                     }
                     previousMediaId = item == null ? null : item.mediaId;
@@ -164,6 +188,20 @@ public final class PlaybackService extends MediaSessionService {
             handler.postDelayed(saveProgress, 5000);
         } catch (Exception failure) {
             stopSelf();
+        }
+    }
+
+    private LanClient getLanClient() throws Exception {
+        JSONObject pairing = new PairingStore(this).load();
+        if (pairing == null) throw new IOException("手机未与电脑配对");
+        String key = pairing.getString("host") + ":" + pairing.getInt("port") + ":"
+                + pairing.getString("fingerprint") + ":" + pairing.getString("token");
+        synchronized (lanLock) {
+            if (cachedLanClient == null || !key.equals(cachedLanKey)) {
+                cachedLanClient = new LanClient(pairing);
+                cachedLanKey = key;
+            }
+            return cachedLanClient;
         }
     }
 
@@ -194,8 +232,31 @@ public final class PlaybackService extends MediaSessionService {
         if (player == null) return;
         MediaItem item = player.getCurrentMediaItem();
         if (item == null || item.mediaId.isEmpty()) return;
-        getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE).edit()
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putLong("position:" + item.mediaId, player.getPlaybackState() == Player.STATE_ENDED ? 0 : Math.max(0, player.getCurrentPosition()))
                 .apply();
+    }
+
+    private static final class FailingDataSource extends BaseDataSource {
+        private final Exception failure;
+
+        FailingDataSource(Exception failure) {
+            super(true);
+            this.failure = failure;
+        }
+
+        @Override public long open(DataSpec dataSpec) throws IOException {
+            throw failure instanceof IOException ? (IOException) failure : new IOException(failure.getMessage(), failure);
+        }
+
+        @Override public int read(byte[] buffer, int offset, int length) {
+            return C.RESULT_END_OF_INPUT;
+        }
+
+        @Override @Nullable public Uri getUri() {
+            return null;
+        }
+
+        @Override public void close() {}
     }
 }

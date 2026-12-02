@@ -1,0 +1,118 @@
+import { useEffect, useState } from 'react';
+import { Check, FolderSync, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
+import type { BatchOrganizeResult, LibraryAPI, OrganizePreviewItem, OrganizeResult } from './types';
+
+interface Props {
+  api: LibraryAPI;
+  workIds: string[] | null;
+  activePlayingWorkId: string | null;
+  stopPlayback: () => void;
+  onClose: () => void;
+  onDone: (idMap: Record<string, string>, message: string) => Promise<void>;
+  onRefresh?: () => Promise<void>;
+}
+
+export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopPlayback, onClose, onDone, onRefresh }: Props) {
+  const [items, setItems] = useState<OrganizePreviewItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [executing, setExecuting] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setError('');
+    if (!api.previewOrganize) {
+      setError('当前环境不支持文件夹整理预览。');
+      setLoading(false);
+      return;
+    }
+    void api.previewOrganize(workIds)
+      .then(list => { if (active) { setItems(list); setLoading(false); } })
+      .catch(err => { if (active) { setError(err instanceof Error ? err.message : String(err)); setLoading(false); } });
+    return () => { active = false; };
+  }, [api, workIds]);
+
+  const readyItems = items.filter(item => item.status === 'ready');
+  const conflictCount = items.filter(item => item.status === 'conflict').length;
+  const skipCount = items.filter(item => item.status === 'skip').length;
+
+  const confirm = async () => {
+    if (!readyItems.length || executing) return;
+    setExecuting(true);
+    setError('');
+    try {
+      if (activePlayingWorkId && readyItems.some(item => item.workId === activePlayingWorkId && item.willRename)) {
+        stopPlayback();
+      }
+      if (workIds && workIds.length === 1 && api.organizeWork) {
+        const res: OrganizeResult = await api.organizeWork(workIds[0]);
+        const msg = [
+          res.renamed ? '已重命名/移动目录' : res.linked ? '已创建目录联接' : '',
+          res.iconWritten ? '已写入文件夹图标' : '',
+        ].filter(Boolean).join('，') || '目录无需变更';
+        await onDone({ [res.previousId]: res.work.id }, msg);
+      } else if (api.batchOrganize) {
+        const res: BatchOrganizeResult = await api.batchOrganize(workIds);
+        const msg = `整理完成：重命名/移动 ${res.renamed} · 联接 ${res.linked} · 图标 ${res.iconWritten} · 跳过 ${res.skipped} · 失败 ${res.failed}`;
+        await onDone(res.idMap, msg);
+      }
+      onClose();
+    } catch (err) {
+      await onRefresh?.().catch(() => {});
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  return (
+    <div className="playlist-dialog-backdrop" onMouseDown={e => { if (e.target === e.currentTarget && !executing) onClose(); }}>
+      <section className="playlist-dialog organize-dialog" role="dialog" aria-modal="true" aria-labelledby="organize-dialog-title">
+        <header className="playlist-dialog-head">
+          <span className="playlist-dialog-icon"><FolderSync size={20} /></span>
+          <div>
+            <h2 id="organize-dialog-title">{workIds?.length === 1 ? '整理文件夹与封面' : '批量整理文件夹与封面'}</h2>
+            <p>可变更 {readyItems.length} 项 · 冲突 {conflictCount} · 跳过 {skipCount}</p>
+          </div>
+          <button type="button" className="icon-button" aria-label="关闭" onClick={onClose} disabled={executing}><X size={19} /></button>
+        </header>
+
+        <div className="playlist-dialog-content organize-dialog-body">
+          {loading ? (
+            <div className="organize-loading"><RefreshCw size={18} className="spinning" /><span>正在生成整理预览…</span></div>
+          ) : error ? (
+            <p className="playlist-dialog-error" role="alert">{error}</p>
+          ) : items.length === 0 ? (
+            <p className="playlist-dialog-empty">没有可整理的作品。</p>
+          ) : (
+            <div className="organize-preview-list">
+              {items.slice(0, 120).map(item => (
+                <div key={item.workId} className={`organize-preview-item is-${item.status}`}>
+                  <div className="organize-preview-top">
+                    <strong>{item.title}</strong>
+                    <span className="organize-badge">{item.rjId || '无编号'}</span>
+                    {item.willWriteIcon && <span className="organize-badge" title="将写入文件夹图标"><ImageIcon size={12} /></span>}
+                  </div>
+                  <div className="organize-paths">
+                    <small>{item.currentPath}</small>
+                    {item.willRename && <small className="organize-target">→ {item.targetPath}</small>}
+                    {item.reason && <small className="organize-reason">{item.reason}</small>}
+                  </div>
+                </div>
+              ))}
+              {items.length > 120 && <p className="playlist-dialog-note">仅展示前 120 项，确认后将处理全部可变更项目。</p>}
+            </div>
+          )}
+
+          <div className="playlist-dialog-actions">
+            <button type="button" className="button" onClick={onClose} disabled={executing}>取消</button>
+            <button type="button" className="button button-primary" onClick={() => void confirm()} disabled={loading || executing || !readyItems.length}>
+              <Check size={15} />{executing ? '正在整理…' : `确认整理 (${readyItems.length})`}
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

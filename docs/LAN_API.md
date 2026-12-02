@@ -1,4 +1,4 @@
-# 音羽局域网 API v1
+# 音境（おんきょう / OnKyou）局域网 API v1
 
 此接口可在电脑端手动开启「手机访问」，或在「偏好设置」启用「开机常驻同步服务」后监听指定内网 IPv4 地址或 `auto`（自适应当前局域网，默认端口 `38271`）。地址列表可能包含 VPN 或虚拟网卡，应选择与手机同网段且可信的 Wi-Fi/以太网地址。所有连接使用 HTTPS；扫码配对前，手机必须核对服务器证书 DER 的 SHA-256 指纹。服务不提供跨域浏览器访问，也不接受任意文件路径。
 
@@ -7,7 +7,7 @@
 电脑的 `createPairing()` 返回二维码内容：
 
 ```text
-otoha://pair?host=192.168.1.2&port=38271&fingerprint=<64 位小写十六进制>&code=<8 位数字>
+onkyou://pair?host=192.168.1.2&port=38271&fingerprint=<64 位小写十六进制>&code=<8 位数字>
 ```
 
 二维码中的配对码五分钟有效，只能使用一次。手机向固定证书指纹的 `https://<host>:<port>/v1/pair` 发送：
@@ -26,10 +26,10 @@ Content-Type: application/json
 电脑端同步服务运行期间默认在同网段监听 UDP 端口 `38272`。当已配对手机检测到电脑地址不可达（例如电脑切换网卡或路由器重新分配内网 IP）时，可发送：
 
 ```json
-{"type":"otoha-discover","fingerprint":"<配对时记录的 64 位 SHA-256 指纹>"}
+{"type":"onkyou-discover","fingerprint":"<配对时记录的 64 位 SHA-256 指纹>"}
 ```
 
-服务端仅响应来自内网 IPv4 且指纹与当前证书完全一致（常时间比对）的请求，并返回 `{"type":"otoha-here","host":"<同网段本机 IPv4>","port":38271,"fingerprint":"<64 位 SHA-256 指纹>"}`。手机在更新地址前仍需通过该新地址完成一次固定证书指纹与 Bearer Token 校验的 HTTPS 请求。
+服务端仅响应来自内网 IPv4 且指纹与当前证书完全一致（常时间比对）的请求，并返回 `{"type":"onkyou-here","host":"<同网段本机 IPv4>","port":38271,"fingerprint":"<64 位 SHA-256 指纹>"}`。手机在更新地址前仍需通过该新地址完成一次固定证书指纹与 Bearer Token 校验的 HTTPS 请求。
 
 ## 只读请求
 

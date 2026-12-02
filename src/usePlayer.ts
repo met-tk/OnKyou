@@ -136,7 +136,7 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
   const stop = () => { savePosition(); audio.current!.pause(); audio.current!.removeAttribute('src'); audio.current!.load(); setWork(null); setQueue([]); setDuration(0); setPosition(0); };
   useEffect(() => {
     if (!('mediaSession' in navigator) || !work) return;
-    navigator.mediaSession.metadata = new MediaMetadata({ title: queue[index]?.name || work.title, artist: work.circle || '音羽', album: work.title });
+    navigator.mediaSession.metadata = new MediaMetadata({ title: queue[index]?.name || work.title, artist: work.circle || '音境', album: work.title });
     navigator.mediaSession.setActionHandler('play', () => { void audio.current!.play(); });
     navigator.mediaSession.setActionHandler('pause', () => audio.current!.pause());
     navigator.mediaSession.setActionHandler('previoustrack', () => nextRef.current(-1));

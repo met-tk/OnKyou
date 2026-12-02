@@ -8,10 +8,10 @@ const os = require('node:os');
 const { LibraryStore } = require('../desktop/library.cjs');
 
 test('自建播放列表只存作品索引，移除和重新加入音声源后仍可恢复', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-playlist-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-playlist-test-'));
   t.after(async () => {
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
-    assert.ok(path.basename(directory).startsWith('otoha-playlist-test-'));
+    assert.ok(path.basename(directory).startsWith('onkyou-playlist-test-'));
     await fs.rm(directory, { recursive: true, force: true });
   });
   const source = path.join(directory, 'library');
@@ -51,10 +51,10 @@ test('自建播放列表只存作品索引，移除和重新加入音声源后�
 });
 
 test('播放列表名称、唯一性、作品引用和未知列表的错误不会写入配置', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-playlist-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-playlist-test-'));
   t.after(async () => {
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
-    assert.ok(path.basename(directory).startsWith('otoha-playlist-test-'));
+    assert.ok(path.basename(directory).startsWith('onkyou-playlist-test-'));
     await fs.rm(directory, { recursive: true, force: true });
   });
   const store = new LibraryStore(path.join(directory, 'data'));

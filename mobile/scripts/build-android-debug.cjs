@@ -37,9 +37,9 @@ const result = spawnSync('cmd.exe', ['/d', '/c', gradle, 'assembleDebug', ...pro
 if (result.error || result.status !== 0) throw result.error || new Error(`Android 构建失败 (${result.status})`);
 const apk = path.join(android, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
 const release = path.join(root, 'release');
-const name = `Otoha-${version}-android-debug.apk`;
+const name = `OnKyou-${version}-android-debug.apk`;
 fs.mkdirSync(release, { recursive: true });
 fs.copyFileSync(apk, path.join(release, name));
 const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(release, name))).digest('hex');
-fs.writeFileSync(path.join(release, `Otoha-${version}-android-debug-SHA256.txt`), `${hash}  ${name}\n`);
+fs.writeFileSync(path.join(release, `OnKyou-${version}-android-debug-SHA256.txt`), `${hash}  ${name}\n`);
 console.log(`Android 开发预览包：${path.join(release, name)}`);

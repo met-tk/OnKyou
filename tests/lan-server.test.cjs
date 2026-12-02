@@ -28,10 +28,10 @@ async function request(status, pathname, { method = 'GET', token, body, headers 
 }
 
 test('LAN 服务的配对、只读目录、媒体 Range、撤销和身份持久化', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-lan-test-'));
   t.after(async () => {
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
-    assert.ok(path.basename(directory).startsWith('otoha-lan-test-'));
+    assert.ok(path.basename(directory).startsWith('onkyou-lan-test-'));
     await fs.rm(directory, { recursive: true, force: true });
   });
   const root = path.join(directory, '音声');
@@ -54,7 +54,7 @@ test('LAN 服务的配对、只读目录、媒体 Range、撤销和身份持久�
   assert.equal(status.deviceCount, 0);
   assert.match(status.fingerprint, /^[0-9a-f]{64}$/);
   const pairing = server.createPairing();
-  assert.match(pairing.url, /^otoha:\/\/pair\?host=127\.0\.0\.1&port=\d+&fingerprint=[0-9a-f]{64}&code=\d{8}$/);
+  assert.match(pairing.url, /^onkyou:\/\/pair\?host=127\.0\.0\.1&port=\d+&fingerprint=[0-9a-f]{64}&code=\d{8}$/);
   assert.equal((await request(status, '/v1/library')).status, 401);
   assert.equal((await request(status, '/v1/pair', { method: 'POST', body: { code: '00000000', deviceName: 'Phone' } })).status, 403);
   const paired = await request(status, '/v1/pair', { method: 'POST', body: { code: pairing.code, deviceName: 'Android' } });
@@ -141,7 +141,7 @@ test('LAN 服务的配对、只读目录、媒体 Range、撤销和身份持久�
 });
 
 test('未完成 TLS 握手的 TCP 连接不会阻止停止服务', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-stop-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-lan-stop-test-'));
   const server = new LanServer({}, directory);
   t.after(async () => {
     await server.stop();
@@ -161,7 +161,7 @@ test('未完成 TLS 握手的 TCP 连接不会阻止停止服务', async t => {
 });
 
 test('撤销设备写盘失败时仍保持原授权，重启后不会发生权限反转', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-revoke-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-lan-revoke-test-'));
   const server = new LanServer({}, directory);
   t.after(async () => {
     await server.stop();
@@ -187,7 +187,7 @@ test('撤销设备写盘失败时仍保持原授权，重启后不会发生权�
 });
 
 test('切换监听模式保留证书指纹与已配对设备；auto 模式拦截恶意 Host 与未授权 UDP 探测', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-lan-persist-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-lan-persist-test-'));
   const dataDir = path.join(directory, 'data');
   const library = new LibraryStore(dataDir);
   await library.init();
@@ -217,7 +217,7 @@ test('切换监听模式保留证书指纹与已配对设备；auto 模式拦截
   t.after(() => new Promise(resolve => { try { udp.close(resolve); } catch { resolve(); } }));
   await new Promise(resolve => udp.bind(0, '127.0.0.1', resolve));
 
-  const badProbe = Buffer.from(JSON.stringify({ type: 'otoha-discover', fingerprint: '0'.repeat(64) }));
+  const badProbe = Buffer.from(JSON.stringify({ type: 'onkyou-discover', fingerprint: '0'.repeat(64) }));
   const gotBadReply = await new Promise(resolve => {
     const timer = setTimeout(() => resolve(false), 200);
     udp.once('message', () => { clearTimeout(timer); resolve(true); });
@@ -225,7 +225,7 @@ test('切换监听模式保留证书指纹与已配对设备；auto 模式拦截
   });
   assert.equal(gotBadReply, false);
 
-  const goodProbe = Buffer.from(JSON.stringify({ type: 'otoha-discover', fingerprint: next.fingerprint }));
+  const goodProbe = Buffer.from(JSON.stringify({ type: 'onkyou-discover', fingerprint: next.fingerprint }));
   const reply = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('UDP 发现超时')), 1500);
     udp.once('message', message => {
@@ -234,7 +234,7 @@ test('切换监听模式保留证书指纹与已配对设备；auto 模式拦截
     });
     udp.send(goodProbe, discoveryPort, '127.0.0.1');
   });
-  assert.equal(reply.type, 'otoha-here');
+  assert.equal(reply.type, 'onkyou-here');
   assert.equal(reply.port, next.port);
   assert.equal(reply.fingerprint, next.fingerprint);
 });

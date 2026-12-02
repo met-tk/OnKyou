@@ -1,0 +1,1682 @@
+package app.onkyou.mobile;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.provider.DocumentsContract;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+final class LocalLibraryStore {
+    interface BatchProgressListener {
+        void onProgress(int completed, int total, String workId, String title, String status);
+    }
+
+    static final class MediaResolution {
+        final Uri uri;
+        final String mimeType;
+        final String coverToken;
+
+        MediaResolution(Uri uri, String mimeType, String coverToken) {
+            this.uri = uri;
+            this.mimeType = mimeType;
+            this.coverToken = coverToken;
+        }
+    }
+
+    private static final Set<String> AUDIO_EXTS = new HashSet<>(Arrays.asList(
+            ".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".opus", ".wma"));
+    private static final Set<String> VIDEO_EXTS = new HashSet<>(Arrays.asList(
+            ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi"));
+    private static final Set<String> IMAGE_EXTS = new HashSet<>(Arrays.asList(
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".jfif"));
+    private static final Set<String> TEXT_EXTS = new HashSet<>(Arrays.asList(
+            ".txt", ".md", ".lrc", ".vtt", ".srt", ".ass", ".ssa", ".nfo", ".json", ".cue"));
+    private static final Set<String> IGNORED_NAMES = new HashSet<>(Arrays.asList(
+            "node_modules", "__macosx", "temp", "tmp", ".data", "desktop.ini"));
+
+    private static final Pattern FOLDER_ICON_RE = Pattern.compile("(?i)^@folder-icon-.*\\.ico$");
+    private static final Pattern FORMAT_ONLY_RE = Pattern.compile(
+            "(?i)^(?:wav|mp3|flac|aac|mp4|ogg|opus|wma|alac|aiff|m4a|audio|audios|voice|voices|sound|sounds|bgm|se|hq|high|low|disc\\s*\\d+|cd\\s*\\d+|disk\\s*\\d+|bonus|tokuten|特典|高音质|无损|無損|音声)$");
+    private static final Pattern COVER_NAME_RE = Pattern.compile("(?i)^(?:cover|folder|jacket|front|poster|thumb|main|メイン|表紙|封面).*");
+    private static final Pattern CIRCLE_PREFIX_RE = Pattern.compile("^\\[([^\\]]+)]\\s*(.+)$");
+    private static final Pattern CV_SUFFIX_RE = Pattern.compile("(?:【\\s*CV[:：]?\\s*([^】]+)】|\\(\\s*CV[:：.]?\\s*([^)]+)\\))", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CODE_TAG_STRIP_RE = Pattern.compile("(?i)[\\[\\(（【]?(?:RJ|BJ|VJ)(?:\\d{6}|\\d{8}|\\d{10})[\\]\\)）】]?\\s*");
+    private static final Pattern NATURAL_TOKEN_RE = Pattern.compile("(\\d+|\\D+)");
+
+    private static final long MAX_TEXT_BYTES = 1024 * 1024L;
+    private static final long MAX_SUBTITLE_BYTES = 2 * 1024 * 1024L;
+    private static final long MAX_IMAGE_BYTES = 16 * 1024 * 1024L;
+    private static final long MAX_COVER_UPLOAD_BYTES = 12 * 1024 * 1024L;
+    private static final long MAX_THUMB_CACHE_BYTES = 128 * 1024 * 1024L;
+    private static final int THUMB_MAX_DIM = 768;
+
+    private final Context context;
+    private final DlsiteMetadataClient dlsite;
+    private final File stateFile;
+    private final File coverDir;
+    private final File thumbCacheDir;
+    private final Object stateLock = new Object();
+    private final Object thumbLock = new Object();
+    private JSONObject state;
+
+    LocalLibraryStore(Context context) {
+        this.context = context.getApplicationContext();
+        this.dlsite = new DlsiteMetadataClient(this.context);
+        this.stateFile = new File(this.context.getFilesDir(), "onkyou_local_library.json");
+        this.coverDir = new File(this.context.getFilesDir(), "local_covers");
+        this.thumbCacheDir = new File(this.context.getCacheDir(), "onkyou-local-thumbs");
+        loadState();
+    }
+
+    DlsiteMetadataClient dlsiteClient() {
+        return dlsite;
+    }
+
+    JSONObject getLibrary() throws Exception {
+        synchronized (stateLock) {
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject getSettings() throws Exception {
+        synchronized (stateLock) {
+            JSONObject s = state.optJSONObject("settings");
+            if (s == null) s = defaultSettings();
+            return new JSONObject(s.toString());
+        }
+    }
+
+    JSONObject saveSettings(JSONObject patch) throws Exception {
+        synchronized (stateLock) {
+            JSONObject s = state.optJSONObject("settings");
+            if (s == null) s = defaultSettings();
+            if (patch != null) {
+                if (patch.has("scraperLocale")) {
+                    s.put("scraperLocale", DlsiteMetadataClient.normalizeLocale(patch.optString("scraperLocale", "zh_cn")));
+                }
+                if (patch.has("scraperSleepIntervalMs")) {
+                    int ms = patch.optInt("scraperSleepIntervalMs", 300);
+                    s.put("scraperSleepIntervalMs", Math.max(0, Math.min(10000, ms)));
+                }
+            }
+            state.put("settings", s);
+            saveStateLocked();
+            return new JSONObject(s.toString());
+        }
+    }
+
+    void clearMetadataCache() {
+        dlsite.clearCache();
+    }
+
+    JSONObject addRootUri(Uri treeUri) throws Exception {
+        if (treeUri == null) throw new IllegalArgumentException("未选择文件夹");
+        try {
+            context.getContentResolver().takePersistableUriPermission(
+                    treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException ignored) {
+            // Some providers return transient read permission or already persisted grant.
+        }
+        String rootName = queryTreeName(treeUri);
+        String treeString = treeUri.toString();
+        String rootId = sha256Hex(treeString).substring(0, 16);
+
+        synchronized (stateLock) {
+            JSONArray roots = state.optJSONArray("roots");
+            if (roots == null) roots = new JSONArray();
+            boolean exists = false;
+            for (int i = 0; i < roots.length(); i++) {
+                JSONObject r = roots.optJSONObject(i);
+                if (r != null && treeString.equals(r.optString("treeUri"))) {
+                    r.put("name", rootName);
+                    r.put("error", "");
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) {
+                roots.put(new JSONObject()
+                        .put("id", rootId)
+                        .put("treeUri", treeString)
+                        .put("name", rootName)
+                        .put("lastScannedAt", JSONObject.NULL)
+                        .put("workCount", 0)
+                        .put("error", ""));
+            }
+            state.put("roots", roots);
+            saveStateLocked();
+        }
+        return rescanAll();
+    }
+
+    JSONObject removeRoot(String rootId) throws Exception {
+        if (rootId == null || rootId.isEmpty()) throw new IllegalArgumentException("无效的目录标识");
+        synchronized (stateLock) {
+            JSONArray roots = state.optJSONArray("roots");
+            JSONArray nextRoots = new JSONArray();
+            String removedTreeUri = null;
+            if (roots != null) {
+                for (int i = 0; i < roots.length(); i++) {
+                    JSONObject r = roots.optJSONObject(i);
+                    if (r == null) continue;
+                    if (rootId.equals(r.optString("id"))) {
+                        removedTreeUri = r.optString("treeUri", null);
+                    } else {
+                        nextRoots.put(r);
+                    }
+                }
+            }
+            if (removedTreeUri != null) {
+                try {
+                    context.getContentResolver().releasePersistableUriPermission(
+                            Uri.parse(removedTreeUri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception ignored) {}
+            }
+            JSONArray works = state.optJSONArray("works");
+            JSONArray nextWorks = new JSONArray();
+            if (works != null) {
+                for (int i = 0; i < works.length(); i++) {
+                    JSONObject w = works.optJSONObject(i);
+                    if (w != null && !rootId.equals(w.optString("rootId"))) {
+                        nextWorks.put(w);
+                    }
+                }
+            }
+            state.put("roots", nextRoots);
+            state.put("works", nextWorks);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject rescanAll() throws Exception {
+        List<JSONObject> rootSnapshots = new ArrayList<>();
+        synchronized (stateLock) {
+            JSONArray roots = state.optJSONArray("roots");
+            if (roots != null) {
+                for (int i = 0; i < roots.length(); i++) {
+                    JSONObject r = roots.optJSONObject(i);
+                    if (r != null) rootSnapshots.add(new JSONObject(r.toString()));
+                }
+            }
+        }
+
+        Map<String, List<JSONObject>> scannedByRoot = new HashMap<>();
+        Map<String, String> rootErrors = new HashMap<>();
+        for (JSONObject root : rootSnapshots) {
+            String rootId = root.optString("id");
+            String treeUriStr = root.optString("treeUri");
+            String rootName = root.optString("name", "本地音声");
+            try {
+                List<JSONObject> works = scanTree(rootId, Uri.parse(treeUriStr), rootName);
+                scannedByRoot.put(rootId, works);
+                rootErrors.put(rootId, "");
+            } catch (Exception failure) {
+                String msg = failure.getMessage();
+                rootErrors.put(rootId, msg == null || msg.isEmpty() ? "无法访问该目录，请重新授权" : msg);
+            }
+        }
+
+        String nowIso = isoNow();
+        synchronized (stateLock) {
+            Map<String, JSONObject> existingById = new HashMap<>();
+            JSONArray existingWorks = state.optJSONArray("works");
+            if (existingWorks != null) {
+                for (int i = 0; i < existingWorks.length(); i++) {
+                    JSONObject w = existingWorks.optJSONObject(i);
+                    if (w != null) existingById.put(w.optString("id"), w);
+                }
+            }
+
+            List<JSONObject> nextWorksList = new ArrayList<>();
+            Set<String> seenIds = new HashSet<>();
+            JSONArray roots = state.optJSONArray("roots");
+            if (roots != null) {
+                for (int i = 0; i < roots.length(); i++) {
+                    JSONObject root = roots.optJSONObject(i);
+                    if (root == null) continue;
+                    String rootId = root.optString("id");
+                    String err = rootErrors.get(rootId);
+                    if (err != null && !err.isEmpty()) {
+                        root.put("error", err);
+                        // Preserve works from disconnected/offline root so favorites & metadata are not lost.
+                        if (existingWorks != null) {
+                            for (int j = 0; j < existingWorks.length(); j++) {
+                                JSONObject old = existingWorks.optJSONObject(j);
+                                if (old != null && rootId.equals(old.optString("rootId")) && seenIds.add(old.optString("id"))) {
+                                    nextWorksList.add(old);
+                                }
+                            }
+                        }
+                    } else {
+                        root.put("error", "");
+                        root.put("lastScannedAt", nowIso);
+                        List<JSONObject> fresh = scannedByRoot.get(rootId);
+                        int count = 0;
+                        if (fresh != null) {
+                            for (JSONObject scannedWork : fresh) {
+                                String id = scannedWork.optString("id");
+                                if (!seenIds.add(id)) continue;
+                                JSONObject old = existingById.get(id);
+                                JSONObject merged = mergeScannedWork(scannedWork, old);
+                                nextWorksList.add(merged);
+                                count++;
+                            }
+                        }
+                        root.put("workCount", count);
+                    }
+                }
+            }
+
+            JSONArray nextWorks = new JSONArray();
+            for (JSONObject w : nextWorksList) nextWorks.put(w);
+            state.put("works", nextWorks);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONArray getEntries(String workId) throws Exception {
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            JSONArray raw = work.optJSONArray("entries");
+            JSONArray pub = new JSONArray();
+            if (raw == null) return pub;
+            for (int i = 0; i < raw.length(); i++) {
+                JSONObject e = raw.optJSONObject(i);
+                if (e != null) pub.put(sanitizeEntry(workId, e));
+            }
+            return pub;
+        }
+    }
+
+    String getText(String workId, String entryId) throws Exception {
+        Uri docUri;
+        long size;
+        String ext;
+        synchronized (stateLock) {
+            JSONObject entry = findEntryLocked(workId, entryId);
+            if (entry == null) throw new IllegalArgumentException("未找到文本文件");
+            ext = entry.optString("extension", "");
+            if (!"text".equals(entry.optString("type")) && !TEXT_EXTS.contains(ext)) {
+                throw new IllegalArgumentException("不是受支持的文本文件");
+            }
+            size = entry.optLong("size", 0L);
+            if (size > MAX_TEXT_BYTES) throw new IOException("文本文件超过 1MB 上限");
+            docUri = Uri.parse(entry.getString("_uri"));
+        }
+        byte[] bytes = readUriBytes(docUri, MAX_TEXT_BYTES);
+        return SubtitleEngine.decodeTextBytes(bytes);
+    }
+
+    JSONObject getTrackSubtitles(String workId, String trackId) throws Exception {
+        JSONObject trackCopy = null;
+        List<JSONObject> subCopies = new ArrayList<>();
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            JSONArray entries = work.optJSONArray("entries");
+            if (entries != null) {
+                for (int i = 0; i < entries.length(); i++) {
+                    JSONObject e = entries.optJSONObject(i);
+                    if (e == null) continue;
+                    String eid = e.optString("id");
+                    if (trackId.equals(eid)) trackCopy = new JSONObject(e.toString());
+                    if (SubtitleEngine.isSubtitleExtension(e.optString("extension", ""))) {
+                        subCopies.add(new JSONObject(e.toString()));
+                    }
+                }
+            }
+        }
+        if (trackCopy == null) throw new IllegalArgumentException("未找到音轨");
+        JSONArray matched = SubtitleEngine.matchSubtitles(workId, trackCopy, subCopies);
+        return new JSONObject()
+                .put("trackId", trackId)
+                .put("subtitles", matched);
+    }
+
+    JSONObject getSubtitle(String workId, String subEntryId) throws Exception {
+        Uri docUri;
+        String path;
+        String name;
+        String ext;
+        synchronized (stateLock) {
+            JSONObject entry = findEntryLocked(workId, subEntryId);
+            if (entry == null) throw new IllegalArgumentException("未找到字幕文件");
+            ext = entry.optString("extension", "");
+            if (!SubtitleEngine.isSubtitleExtension(ext)) throw new IllegalArgumentException("不支持的字幕格式");
+            if (entry.optLong("size", 0L) > MAX_SUBTITLE_BYTES) throw new IOException("字幕文件过大");
+            docUri = Uri.parse(entry.getString("_uri"));
+            path = entry.optString("path", "");
+            name = entry.optString("name", "");
+        }
+        byte[] bytes = readUriBytes(docUri, MAX_SUBTITLE_BYTES);
+        String text = SubtitleEngine.decodeTextBytes(bytes);
+        JSONObject parsed = SubtitleEngine.parseSubtitle(ext, text);
+        parsed.put("id", subEntryId);
+        parsed.put("path", path);
+        parsed.put("name", name);
+        return parsed;
+    }
+
+    MediaResolution resolveTrack(String workId, String entryId) throws Exception {
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            JSONObject entry = findEntryInWorkLocked(work, entryId);
+            if (entry == null || !"audio".equals(entry.optString("type"))) {
+                throw new IllegalArgumentException("未找到音频文件");
+            }
+            String coverToken = hasCoverLocked(work) ? ("local://cover/" + workId) : null;
+            return new MediaResolution(Uri.parse(entry.getString("_uri")), entry.optString("_mime", "audio/*"), coverToken);
+        }
+    }
+
+    MediaResolution resolveVideo(String workId, String entryId) throws Exception {
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            JSONObject entry = findEntryInWorkLocked(work, entryId);
+            if (entry == null || !"video".equals(entry.optString("type"))) {
+                throw new IllegalArgumentException("未找到视频文件");
+            }
+            return new MediaResolution(Uri.parse(entry.getString("_uri")), entry.optString("_mime", "video/*"), null);
+        }
+    }
+
+    void recordWorkPlayed(String workId) {
+        if (workId == null || workId.isEmpty()) return;
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) return;
+            try {
+                work.put("lastPlayedAt", isoNow());
+                bumpRevisionLocked();
+                saveStateLocked();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    File getImageFile(String token, boolean requestedThumb) throws Exception {
+        if (token == null) throw new IllegalArgumentException("无效的本地图片地址");
+        boolean thumb = requestedThumb;
+        Uri sourceDocUri = null;
+        File localCoverFile = null;
+        String cacheKeySource;
+
+        synchronized (stateLock) {
+            if (token.startsWith("local://cover/")) {
+                String workId = token.substring("local://cover/".length());
+                JSONObject work = findWorkLocked(workId);
+                if (work == null) throw new IllegalArgumentException("未找到作品");
+                String cacheName = work.optString("coverCacheFile", "");
+                if (!cacheName.isEmpty()) {
+                    File candidate = new File(coverDir, new File(cacheName).getName());
+                    if (candidate.exists() && candidate.length() > 0) {
+                        localCoverFile = candidate;
+                    }
+                }
+                if (localCoverFile == null) {
+                    String coverEntryId = work.optString("coverEntryId", "");
+                    if (coverEntryId.isEmpty()) throw new IOException("该作品没有封面");
+                    JSONObject entry = findEntryInWorkLocked(work, coverEntryId);
+                    if (entry == null) throw new IOException("封面文件已不存在");
+                    sourceDocUri = Uri.parse(entry.getString("_uri"));
+                    cacheKeySource = "entry:" + workId + ":" + coverEntryId + ":" + entry.optLong("mtime", 0L) + ":" + entry.optLong("size", 0L);
+                } else {
+                    cacheKeySource = "file:" + workId + ":" + localCoverFile.getName() + ":" + localCoverFile.lastModified() + ":" + localCoverFile.length();
+                }
+            } else if (token.startsWith("local://entry/")) {
+                String rest = token.substring("local://entry/".length());
+                if (rest.endsWith("/thumb")) {
+                    thumb = true;
+                    rest = rest.substring(0, rest.length() - "/thumb".length());
+                }
+                int slash = rest.indexOf('/');
+                if (slash <= 0 || slash >= rest.length() - 1) throw new IllegalArgumentException("无效的图片令牌");
+                String workId = rest.substring(0, slash);
+                String entryId = rest.substring(slash + 1);
+                JSONObject entry = findEntryLocked(workId, entryId);
+                if (entry == null || !"image".equals(entry.optString("type"))) {
+                    throw new IllegalArgumentException("未找到图片文件");
+                }
+                sourceDocUri = Uri.parse(entry.getString("_uri"));
+                cacheKeySource = "entry:" + workId + ":" + entryId + ":" + entry.optLong("mtime", 0L) + ":" + entry.optLong("size", 0L);
+            } else {
+                throw new IllegalArgumentException("无效的本地图片令牌");
+            }
+        }
+
+        if (!thumbCacheDir.exists() && !thumbCacheDir.mkdirs()) throw new IOException("无法创建图片缓存目录");
+        String hash = sha256Hex(cacheKeySource);
+        String prefix = hash + (thumb ? "_t" : "_o");
+        File[] existing = thumbCacheDir.listFiles((dir, name) -> name.startsWith(prefix + "."));
+        if (existing != null && existing.length > 0 && existing[0].length() > 0) {
+            synchronized (thumbLock) {
+                existing[0].setLastModified(System.currentTimeMillis());
+            }
+            return existing[0];
+        }
+
+        File outFile;
+        if (thumb) {
+            outFile = new File(thumbCacheDir, prefix + ".jpg");
+            byte[] raw = localCoverFile != null ? readFileBytes(localCoverFile, MAX_IMAGE_BYTES) : readUriBytes(sourceDocUri, MAX_IMAGE_BYTES);
+            writeThumbnailJpeg(raw, outFile);
+        } else {
+            if (localCoverFile != null) return localCoverFile;
+            byte[] raw = readUriBytes(sourceDocUri, MAX_IMAGE_BYTES);
+            String ext = detectImageExtension(raw);
+            if (ext == null) ext = "jpg";
+            outFile = new File(thumbCacheDir, prefix + "." + ext);
+            writeBytesAtomic(outFile, raw);
+        }
+
+        synchronized (thumbLock) {
+            outFile.setLastModified(System.currentTimeMillis());
+            trimThumbCacheLocked();
+        }
+        return outFile;
+    }
+
+    JSONObject updateWork(String workId, JSONObject patch) throws Exception {
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            if (patch.has("favorite")) {
+                work.put("favorite", patch.optBoolean("favorite", false));
+            }
+            if (patch.has("title")) {
+                String title = patch.optString("title", "").trim();
+                work.put("manualTitle", title);
+                if (!title.isEmpty()) work.put("title", title);
+            }
+            if (patch.has("rjId")) {
+                String rawRj = patch.optString("rjId", "").trim();
+                if (rawRj.isEmpty()) {
+                    work.put("manualRjId", "");
+                    work.put("rjId", JSONObject.NULL);
+                } else {
+                    String valid = DlsiteMetadataClient.extractWorkCode(rawRj);
+                    if (valid == null) throw new IllegalArgumentException("作品编号格式无效（应为 RJ/BJ/VJ 开头）");
+                    work.put("manualRjId", valid);
+                    work.put("rjId", valid);
+                }
+            }
+            if (patch.has("circle")) work.put("circle", patch.optString("circle", "").trim());
+            if (patch.has("description")) work.put("description", patch.optString("description", "").trim());
+            if (patch.has("cvs") && patch.optJSONArray("cvs") != null) {
+                work.put("cvs", cleanStringArray(patch.optJSONArray("cvs")));
+            }
+            if (patch.has("tags") && patch.optJSONArray("tags") != null) {
+                work.put("tags", cleanStringArray(patch.optJSONArray("tags")));
+            }
+            bumpRevisionLocked();
+            saveStateLocked();
+            return sanitizeWork(work);
+        }
+    }
+
+    JSONObject setCoverFromUri(String workId, Uri imageUri) throws Exception {
+        if (workId == null || !workId.matches("[0-9a-fA-F]{8,64}")) {
+            throw new IllegalArgumentException("无效的作品标识");
+        }
+        if (imageUri == null) throw new IllegalArgumentException("未选择图片");
+        synchronized (stateLock) {
+            if (findWorkLocked(workId) == null) throw new IllegalArgumentException("未找到作品");
+        }
+        byte[] bytes = readUriBytes(imageUri, MAX_COVER_UPLOAD_BYTES);
+        String ext = detectImageExtension(bytes);
+        if (ext == null) throw new IOException("不支持的封面格式");
+        if (!coverDir.exists() && !coverDir.mkdirs()) throw new IOException("无法创建封面目录");
+        String fileName = "custom_" + workId + "_" + System.currentTimeMillis() + "." + ext;
+        File dest = new File(coverDir, fileName);
+        writeBytesAtomic(dest, bytes);
+
+        String oldCoverFile = null;
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) {
+                dest.delete();
+                throw new IllegalArgumentException("未找到作品");
+            }
+            oldCoverFile = work.optString("coverCacheFile", "");
+            work.put("coverCacheFile", fileName);
+            bumpRevisionLocked();
+            saveStateLocked();
+            if (!oldCoverFile.isEmpty() && !oldCoverFile.equals(fileName)) {
+                new File(coverDir, new File(oldCoverFile).getName()).delete();
+            }
+            return sanitizeWork(work);
+        }
+    }
+
+    JSONObject createPlaylist(String name) throws Exception {
+        String clean = validatePlaylistName(name);
+        synchronized (stateLock) {
+            JSONArray playlists = ensurePlaylistsLocked();
+            for (int i = 0; i < playlists.length(); i++) {
+                JSONObject p = playlists.optJSONObject(i);
+                if (p != null && clean.equalsIgnoreCase(p.optString("name"))) {
+                    throw new IllegalArgumentException("播放列表名称已存在");
+                }
+            }
+            playlists.put(new JSONObject()
+                    .put("id", "pl_" + UUID.randomUUID().toString().replace("-", "").substring(0, 12))
+                    .put("name", clean)
+                    .put("workIds", new JSONArray()));
+            state.put("playlists", playlists);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject renamePlaylist(String playlistId, String name) throws Exception {
+        String clean = validatePlaylistName(name);
+        synchronized (stateLock) {
+            JSONArray playlists = ensurePlaylistsLocked();
+            JSONObject target = null;
+            for (int i = 0; i < playlists.length(); i++) {
+                JSONObject p = playlists.optJSONObject(i);
+                if (p == null) continue;
+                if (playlistId.equals(p.optString("id"))) {
+                    target = p;
+                } else if (clean.equalsIgnoreCase(p.optString("name"))) {
+                    throw new IllegalArgumentException("播放列表名称已存在");
+                }
+            }
+            if (target == null) throw new IllegalArgumentException("未找到播放列表");
+            target.put("name", clean);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject deletePlaylist(String playlistId) throws Exception {
+        synchronized (stateLock) {
+            JSONArray playlists = ensurePlaylistsLocked();
+            JSONArray next = new JSONArray();
+            boolean removed = false;
+            for (int i = 0; i < playlists.length(); i++) {
+                JSONObject p = playlists.optJSONObject(i);
+                if (p == null) continue;
+                if (playlistId.equals(p.optString("id"))) removed = true;
+                else next.put(p);
+            }
+            if (!removed) throw new IllegalArgumentException("未找到播放列表");
+            state.put("playlists", next);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject addWorkToPlaylist(String playlistId, String workId) throws Exception {
+        synchronized (stateLock) {
+            if (findWorkLocked(workId) == null) throw new IllegalArgumentException("未找到作品");
+            JSONObject playlist = findPlaylistLocked(playlistId);
+            if (playlist == null) throw new IllegalArgumentException("未找到播放列表");
+            JSONArray ids = playlist.optJSONArray("workIds");
+            if (ids == null) ids = new JSONArray();
+            for (int i = 0; i < ids.length(); i++) {
+                if (workId.equals(ids.optString(i))) return buildPublicLibraryLocked();
+            }
+            ids.put(workId);
+            playlist.put("workIds", ids);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject removeWorkFromPlaylist(String playlistId, String workId) throws Exception {
+        synchronized (stateLock) {
+            JSONObject playlist = findPlaylistLocked(playlistId);
+            if (playlist == null) throw new IllegalArgumentException("未找到播放列表");
+            JSONArray ids = playlist.optJSONArray("workIds");
+            JSONArray next = new JSONArray();
+            if (ids != null) {
+                for (int i = 0; i < ids.length(); i++) {
+                    String id = ids.optString(i);
+                    if (!workId.equals(id)) next.put(id);
+                }
+            }
+            playlist.put("workIds", next);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject syncWorkMetadata(String workId, boolean forceRefresh) throws Exception {
+        final String snapshotRj;
+        final String snapshotManualRj;
+        final String snapshotManualTitle;
+        final String snapshotTitle;
+        final String snapshotCircle;
+        final String snapshotStatus;
+        final String locale;
+
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            snapshotRj = work.isNull("rjId") ? "" : work.optString("rjId", "");
+            snapshotManualRj = work.optString("manualRjId", "");
+            snapshotManualTitle = work.optString("manualTitle", "");
+            snapshotTitle = work.optString("title", "");
+            snapshotCircle = work.optString("circle", "");
+            snapshotStatus = work.optString("metadataStatus", "local");
+            locale = getSettings().optString("scraperLocale", "zh_cn");
+        }
+
+        String code = DlsiteMetadataClient.extractWorkCode(!snapshotManualRj.isEmpty() ? snapshotManualRj : snapshotRj);
+        if (code == null && !snapshotTitle.isEmpty()) {
+            code = dlsite.searchUniqueWorkCodeByTitle(snapshotTitle, snapshotCircle, locale);
+        }
+        if (code == null) {
+            synchronized (stateLock) {
+                JSONObject work = findWorkLocked(workId);
+                if (work != null) {
+                    work.put("metadataStatus", "missing");
+                    work.put("metadataError", "未能从名称或编号匹配到唯一的 DLsite 作品");
+                    bumpRevisionLocked();
+                    saveStateLocked();
+                    return sanitizeWork(work);
+                }
+            }
+            throw new IllegalArgumentException("未找到作品");
+        }
+
+        boolean allowCache = !forceRefresh && !"synced".equals(snapshotStatus);
+        JSONObject info;
+        try {
+            info = dlsite.lookupById(code, locale, allowCache);
+        } catch (Exception failure) {
+            synchronized (stateLock) {
+                JSONObject work = findWorkLocked(workId);
+                if (work != null) {
+                    work.put("metadataStatus", "failed");
+                    work.put("metadataError", failure.getMessage() != null ? failure.getMessage() : "DLsite 请求失败");
+                    bumpRevisionLocked();
+                    saveStateLocked();
+                    return sanitizeWork(work);
+                }
+            }
+            throw failure;
+        }
+
+        String downloadedCoverFile = null;
+        String coverUrl = info.optString("coverUrl", "");
+        if (!coverUrl.isEmpty()) {
+            try {
+                downloadedCoverFile = dlsite.downloadCover(coverUrl, coverDir, "dl_" + workId + "_" + code);
+            } catch (Exception ignored) {
+                // Non-fatal: keep metadata even if cover download fails.
+            }
+        }
+
+        synchronized (stateLock) {
+            JSONObject work = findWorkLocked(workId);
+            if (work == null) throw new IllegalArgumentException("未找到作品");
+            // Concurrent user edit guard: if user changed manualRjId while network call ran, discard stale metadata.
+            String latestManualRj = work.optString("manualRjId", "");
+            if (!latestManualRj.equals(snapshotManualRj)) {
+                return sanitizeWork(work);
+            }
+            String existingCover = work.optString("coverCacheFile", "");
+            boolean keepCustomCover = existingCover.startsWith("custom_");
+
+            work.put("rjId", code);
+            String latestManualTitle = work.optString("manualTitle", "");
+            if (latestManualTitle.isEmpty() && latestManualTitle.equals(snapshotManualTitle)) {
+                work.put("title", info.optString("title", work.optString("title")));
+            }
+            if (!info.optString("circle", "").isEmpty()) work.put("circle", info.optString("circle"));
+            if (!info.optString("makerId", "").isEmpty()) work.put("makerId", info.optString("makerId"));
+            work.put("seriesId", info.optString("seriesId", ""));
+            work.put("seriesName", info.optString("seriesName", ""));
+            work.put("releaseDate", info.optString("releaseDate", ""));
+            work.put("ageCategory", info.optString("ageCategory", ""));
+            if (!info.optString("description", "").isEmpty()) work.put("description", info.optString("description"));
+            JSONArray cvs = info.optJSONArray("cvs");
+            if (cvs != null && cvs.length() > 0) work.put("cvs", cvs);
+            JSONArray tags = info.optJSONArray("tags");
+            if (tags != null && tags.length() > 0) work.put("tags", tags);
+            if (!keepCustomCover && downloadedCoverFile != null && !downloadedCoverFile.isEmpty()) {
+                if (!existingCover.isEmpty() && !existingCover.equals(downloadedCoverFile)) {
+                    new File(coverDir, new File(existingCover).getName()).delete();
+                }
+                work.put("coverCacheFile", downloadedCoverFile);
+            }
+            work.put("metadataStatus", "synced");
+            work.put("metadataError", "");
+            bumpRevisionLocked();
+            saveStateLocked();
+            return sanitizeWork(work);
+        }
+    }
+
+    JSONObject batchSyncMetadata(List<String> requestedIds, boolean forceRefresh, BatchProgressListener listener) throws Exception {
+        List<String> targetIds = new ArrayList<>();
+        int sleepMs;
+        synchronized (stateLock) {
+            sleepMs = getSettings().optInt("scraperSleepIntervalMs", 300);
+            JSONArray works = state.optJSONArray("works");
+            Set<String> filter = requestedIds != null && !requestedIds.isEmpty() ? new HashSet<>(requestedIds) : null;
+            if (works != null) {
+                for (int i = 0; i < works.length(); i++) {
+                    JSONObject w = works.optJSONObject(i);
+                    if (w == null) continue;
+                    String id = w.optString("id");
+                    if (filter != null && !filter.contains(id)) continue;
+                    if (filter == null && !forceRefresh && "synced".equals(w.optString("metadataStatus"))) continue;
+                    targetIds.add(id);
+                }
+            }
+        }
+
+        int total = targetIds.size();
+        int synced = 0;
+        int failed = 0;
+        int skipped = 0;
+        JSONArray failures = new JSONArray();
+
+        for (int i = 0; i < total; i++) {
+            String id = targetIds.get(i);
+            String title = id;
+            synchronized (stateLock) {
+                JSONObject w = findWorkLocked(id);
+                if (w != null) title = w.optString("title", id);
+            }
+            try {
+                JSONObject updated = syncWorkMetadata(id, forceRefresh);
+                String st = updated.optString("metadataStatus", "local");
+                if ("synced".equals(st)) {
+                    synced++;
+                } else if ("missing".equals(st)) {
+                    skipped++;
+                    failures.put(new JSONObject().put("id", id).put("title", title).put("error", updated.optString("metadataError")));
+                } else {
+                    failed++;
+                    failures.put(new JSONObject().put("id", id).put("title", title).put("error", updated.optString("metadataError")));
+                }
+                if (listener != null) listener.onProgress(i + 1, total, id, updated.optString("title", title), st);
+            } catch (Exception err) {
+                failed++;
+                failures.put(new JSONObject().put("id", id).put("title", title).put("error", err.getMessage()));
+                if (listener != null) listener.onProgress(i + 1, total, id, title, "failed");
+            }
+            if (i + 1 < total && sleepMs > 0) {
+                try { Thread.sleep(sleepMs); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); break; }
+            }
+        }
+
+        JSONObject lib = getLibrary();
+        return new JSONObject()
+                .put("total", total)
+                .put("synced", synced)
+                .put("failed", failed)
+                .put("skipped", skipped)
+                .put("failures", failures)
+                .put("library", lib);
+    }
+
+    // ---- SAF Scanning & Grouping ----
+
+    private static final class ScannedFile {
+        final String relPath;
+        final String parentRel;
+        final String name;
+        final String type;
+        final String extension;
+        final String uri;
+        final String mime;
+        final long size;
+        final long mtime;
+
+        ScannedFile(String relPath, String parentRel, String name, String type, String extension,
+                    String uri, String mime, long size, long mtime) {
+            this.relPath = relPath;
+            this.parentRel = parentRel;
+            this.name = name;
+            this.type = type;
+            this.extension = extension;
+            this.uri = uri;
+            this.mime = mime;
+            this.size = size;
+            this.mtime = mtime;
+        }
+    }
+
+    private List<JSONObject> scanTree(String rootId, Uri treeUri, String rootName) throws Exception {
+        ContentResolver resolver = context.getContentResolver();
+        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+
+        // Traverse tree iteratively storing files grouped by relative directory path.
+        Map<String, List<ScannedFile>> filesByDir = new LinkedHashMap<>();
+        Map<String, Long> dirMtimes = new HashMap<>();
+        List<String[]> queue = new ArrayList<>();
+        queue.add(new String[] { rootDocId, "" });
+        dirMtimes.put("", System.currentTimeMillis());
+
+        String[] projection = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+                DocumentsContract.Document.COLUMN_LAST_MODIFIED
+        };
+
+        for (int qIdx = 0; qIdx < queue.size(); qIdx++) {
+            String[] pair = queue.get(qIdx);
+            String parentDocId = pair[0];
+            String relDir = pair[1];
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+            try (Cursor cursor = resolver.query(childrenUri, projection, null, null, null)) {
+                if (cursor == null) {
+                    if (qIdx == 0) throw new IOException("无法读取所选文件夹内容");
+                    continue;
+                }
+                int idCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
+                int nameCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
+                int mimeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                int sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE);
+                int timeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED);
+
+                while (cursor.moveToNext()) {
+                    String docId = idCol >= 0 ? cursor.getString(idCol) : null;
+                    String name = nameCol >= 0 ? cursor.getString(nameCol) : null;
+                    String mime = mimeCol >= 0 ? cursor.getString(mimeCol) : "";
+                    long size = sizeCol >= 0 && !cursor.isNull(sizeCol) ? cursor.getLong(sizeCol) : 0L;
+                    long mtime = timeCol >= 0 && !cursor.isNull(timeCol) ? cursor.getLong(timeCol) : 0L;
+                    if (docId == null || name == null || name.isEmpty()) continue;
+                    if (name.startsWith(".") || IGNORED_NAMES.contains(name.toLowerCase(Locale.ROOT))
+                            || FOLDER_ICON_RE.matcher(name).matches()) {
+                        continue;
+                    }
+                    String relPath = relDir.isEmpty() ? name : (relDir + "/" + name);
+                    if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                        queue.add(new String[] { docId, relPath });
+                        dirMtimes.put(relPath, mtime);
+                    } else {
+                        String ext = extensionOf(name);
+                        String type = classifyExtension(ext);
+                        Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                        List<ScannedFile> bucket = filesByDir.get(relDir);
+                        if (bucket == null) {
+                            bucket = new ArrayList<>();
+                            filesByDir.put(relDir, bucket);
+                        }
+                        bucket.add(new ScannedFile(relPath, relDir, name, type, ext, docUri.toString(), mime != null ? mime : "", size, mtime));
+                    }
+                }
+            }
+        }
+
+        // Determine candidate work folders (any folder directly containing audio or video).
+        Set<String> candidateWorkDirs = new LinkedHashSet<>();
+        for (Map.Entry<String, List<ScannedFile>> entry : filesByDir.entrySet()) {
+            for (ScannedFile file : entry.getValue()) {
+                if ("audio".equals(file.type) || "video".equals(file.type)) {
+                    candidateWorkDirs.add(entry.getKey());
+                    break;
+                }
+            }
+        }
+
+        // Collapse pure-format or sibling-format subfolders (e.g. WAV / MP3) into parent work folder.
+        Map<String, String> collapsedToParent = new HashMap<>();
+        List<String> sortedCandidates = new ArrayList<>(candidateWorkDirs);
+        Collections.sort(sortedCandidates, new Comparator<String>() {
+            @Override public int compare(String a, String b) {
+                return Integer.compare(depthOf(a), depthOf(b));
+            }
+        });
+
+        // If root itself has no direct media, check if all top-level candidate subdirs are pure format folders (e.g. WAV/ + MP3/).
+        if (!candidateWorkDirs.isEmpty() && !candidateWorkDirs.contains("")) {
+            boolean allDirectFormatSubdirs = true;
+            for (String dir : candidateWorkDirs) {
+                if (depthOf(dir) != 1 || DlsiteMetadataClient.extractWorkCode(baseNameOfPath(dir)) != null
+                        || !FORMAT_ONLY_RE.matcher(baseNameOfPath(dir).trim()).matches()) {
+                    allDirectFormatSubdirs = false;
+                    break;
+                }
+            }
+            if (allDirectFormatSubdirs) {
+                for (String dir : new ArrayList<>(candidateWorkDirs)) {
+                    collapsedToParent.put(dir, "");
+                }
+                candidateWorkDirs.add("");
+            }
+        }
+
+        for (String dir : sortedCandidates) {
+            if (dir.isEmpty() || collapsedToParent.containsKey(dir)) continue;
+            String folderName = baseNameOfPath(dir);
+            String parentDir = parentOfPath(dir);
+            if (DlsiteMetadataClient.extractWorkCode(folderName) != null) continue;
+
+            boolean isFormatFolder = FORMAT_ONLY_RE.matcher(folderName.trim()).matches();
+            if (isFormatFolder && !parentDir.isEmpty()) {
+                collapsedToParent.put(dir, resolveCollapsedOwner(parentDir, collapsedToParent));
+                candidateWorkDirs.add(resolveCollapsedOwner(parentDir, collapsedToParent));
+                continue;
+            }
+            if (isFormatFolder && candidateWorkDirs.contains("")) {
+                collapsedToParent.put(dir, "");
+            }
+        }
+
+        Set<String> finalWorkDirs = new LinkedHashSet<>();
+        for (String dir : candidateWorkDirs) {
+            if (!collapsedToParent.containsKey(dir)) finalWorkDirs.add(dir);
+        }
+
+        // Assign every scanned file to its closest owning work folder (or keep nested non-work asset folders).
+        Map<String, List<ScannedFile>> workFiles = new LinkedHashMap<>();
+        for (String wd : finalWorkDirs) workFiles.put(wd, new ArrayList<>());
+
+        List<String> allDirs = new ArrayList<>(filesByDir.keySet());
+        for (String dir : allDirs) {
+            String owner = findOwningWorkDir(dir, finalWorkDirs, collapsedToParent);
+            if (owner != null) {
+                workFiles.get(owner).addAll(filesByDir.get(dir));
+            }
+        }
+
+        String nowIso = isoNow();
+        List<JSONObject> builtWorks = new ArrayList<>();
+        for (Map.Entry<String, List<ScannedFile>> entry : workFiles.entrySet()) {
+            String workDir = entry.getKey();
+            List<ScannedFile> files = entry.getValue();
+            if (files.isEmpty()) continue;
+
+            Collections.sort(files, new Comparator<ScannedFile>() {
+                @Override public int compare(ScannedFile a, ScannedFile b) {
+                    return naturalCompare(a.relPath, b.relPath);
+                }
+            });
+
+            String folderDisplayName = workDir.isEmpty() ? rootName : baseNameOfPath(workDir);
+            String workId = sha256Hex(treeUri.toString() + "|" + workDir).substring(0, 16);
+            ParsedFolderName parsedName = parseFolderName(folderDisplayName);
+
+            int audioCount = 0;
+            int videoCount = 0;
+            Set<String> formatSet = new LinkedHashSet<>();
+            long latestMtime = dirMtimes.containsKey(workDir) ? dirMtimes.get(workDir) : 0L;
+            JSONArray jsonEntries = new JSONArray();
+            List<JSONObject> imageEntries = new ArrayList<>();
+            Set<String> recordedSubfolders = new LinkedHashSet<>();
+
+            for (ScannedFile file : files) {
+                String relToWork = workDir.isEmpty()
+                        ? file.relPath
+                        : (file.relPath.startsWith(workDir + "/") ? file.relPath.substring(workDir.length() + 1) : file.name);
+                String parentRel = parentOfPath(relToWork);
+                collectSubfolders(parentRel, recordedSubfolders);
+
+                if (file.mtime > latestMtime) latestMtime = file.mtime;
+                if ("audio".equals(file.type)) {
+                    audioCount++;
+                    formatSet.add(file.extension.startsWith(".") ? file.extension.substring(1).toUpperCase(Locale.ROOT) : "");
+                } else if ("video".equals(file.type)) {
+                    videoCount++;
+                    formatSet.add(file.extension.startsWith(".") ? file.extension.substring(1).toUpperCase(Locale.ROOT) : "");
+                }
+
+                String entryId = sha256Hex(workId + "|" + relToWork).substring(0, 16);
+                JSONObject eObj = new JSONObject()
+                        .put("id", entryId)
+                        .put("path", relToWork)
+                        .put("name", file.name)
+                        .put("parent", parentRel)
+                        .put("type", file.type)
+                        .put("size", file.size)
+                        .put("extension", file.extension)
+                        .put("mtime", file.mtime)
+                        .put("_uri", file.uri)
+                        .put("_mime", file.mime);
+                jsonEntries.put(eObj);
+                if ("image".equals(file.type)) imageEntries.add(eObj);
+            }
+
+            if (audioCount == 0 && videoCount == 0) continue;
+
+            List<String> sortedFolders = new ArrayList<>(recordedSubfolders);
+            Collections.sort(sortedFolders, LocalLibraryStore::naturalCompare);
+            JSONArray folderAndFileEntries = new JSONArray();
+            for (String sf : sortedFolders) {
+                folderAndFileEntries.put(new JSONObject()
+                        .put("id", "dir_" + sha256Hex(workId + "|" + sf).substring(0, 12))
+                        .put("path", sf)
+                        .put("name", baseNameOfPath(sf))
+                        .put("parent", parentOfPath(sf))
+                        .put("type", "folder")
+                        .put("size", 0)
+                        .put("extension", ""));
+            }
+            for (int i = 0; i < jsonEntries.length(); i++) {
+                folderAndFileEntries.put(jsonEntries.getJSONObject(i));
+            }
+
+            String coverEntryId = chooseCoverEntryId(imageEntries);
+            String modIso = latestMtime > 0 ? isoFromMs(latestMtime) : nowIso;
+
+            JSONObject workObj = new JSONObject()
+                    .put("id", workId)
+                    .put("rootId", rootId)
+                    .put("folderPath", workDir)
+                    .put("folderName", folderDisplayName)
+                    .put("title", parsedName.title)
+                    .put("manualTitle", "")
+                    .put("rjId", parsedName.rjId == null ? JSONObject.NULL : parsedName.rjId)
+                    .put("manualRjId", "")
+                    .put("circle", parsedName.circle)
+                    .put("cvs", new JSONArray(parsedName.cvs))
+                    .put("tags", new JSONArray(parsedName.tags))
+                    .put("description", "")
+                    .put("makerId", "")
+                    .put("seriesId", "")
+                    .put("seriesName", "")
+                    .put("releaseDate", "")
+                    .put("ageCategory", "")
+                    .put("coverEntryId", coverEntryId == null ? "" : coverEntryId)
+                    .put("coverCacheFile", "")
+                    .put("audioCount", audioCount)
+                    .put("videoCount", videoCount)
+                    .put("formats", new JSONArray(formatSet))
+                    .put("addedAt", nowIso)
+                    .put("modifiedAt", modIso)
+                    .put("lastPlayedAt", JSONObject.NULL)
+                    .put("favorite", false)
+                    .put("metadataStatus", "local")
+                    .put("metadataError", "")
+                    .put("entries", folderAndFileEntries);
+            builtWorks.add(workObj);
+        }
+        return builtWorks;
+    }
+
+    private JSONObject mergeScannedWork(JSONObject scanned, JSONObject old) throws Exception {
+        if (old == null) return scanned;
+        JSONObject merged = new JSONObject(scanned.toString());
+        merged.put("addedAt", old.optString("addedAt", scanned.optString("addedAt")));
+        merged.put("favorite", old.optBoolean("favorite", false));
+        merged.put("lastPlayedAt", old.isNull("lastPlayedAt") ? JSONObject.NULL : old.opt("lastPlayedAt"));
+
+        String manualTitle = old.optString("manualTitle", "");
+        String manualRjId = old.optString("manualRjId", "");
+        merged.put("manualTitle", manualTitle);
+        merged.put("manualRjId", manualRjId);
+
+        if (!manualRjId.isEmpty()) merged.put("rjId", manualRjId);
+        else if (!old.isNull("rjId") && !old.optString("rjId", "").isEmpty()) merged.put("rjId", old.optString("rjId"));
+
+        String status = old.optString("metadataStatus", "local");
+        merged.put("metadataStatus", status);
+        merged.put("metadataError", old.optString("metadataError", ""));
+        if ("synced".equals(status) || !manualTitle.isEmpty()) {
+            merged.put("title", !manualTitle.isEmpty() ? manualTitle : old.optString("title", scanned.optString("title")));
+        }
+        if ("synced".equals(status) || !old.optString("circle", "").isEmpty()) {
+            if (!old.optString("circle", "").isEmpty()) merged.put("circle", old.optString("circle"));
+        }
+        JSONArray oldCvs = old.optJSONArray("cvs");
+        if (oldCvs != null && oldCvs.length() > 0) merged.put("cvs", oldCvs);
+        JSONArray oldTags = old.optJSONArray("tags");
+        if (oldTags != null && oldTags.length() > 0) merged.put("tags", oldTags);
+        if (!old.optString("description", "").isEmpty()) merged.put("description", old.optString("description"));
+        if (!old.optString("makerId", "").isEmpty()) merged.put("makerId", old.optString("makerId"));
+        if (!old.optString("seriesId", "").isEmpty()) merged.put("seriesId", old.optString("seriesId"));
+        if (!old.optString("seriesName", "").isEmpty()) merged.put("seriesName", old.optString("seriesName"));
+        if (!old.optString("releaseDate", "").isEmpty()) merged.put("releaseDate", old.optString("releaseDate"));
+        if (!old.optString("ageCategory", "").isEmpty()) merged.put("ageCategory", old.optString("ageCategory"));
+
+        String coverCacheFile = old.optString("coverCacheFile", "");
+        if (!coverCacheFile.isEmpty() && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
+            merged.put("coverCacheFile", coverCacheFile);
+        }
+        return merged;
+    }
+
+    private static String resolveCollapsedOwner(String dir, Map<String, String> collapsed) {
+        String curr = dir;
+        int guard = 0;
+        while (collapsed.containsKey(curr) && guard++ < 16) {
+            curr = collapsed.get(curr);
+        }
+        return curr;
+    }
+
+    private static String findOwningWorkDir(String fileDir, Set<String> finalWorkDirs, Map<String, String> collapsedToParent) {
+        String curr = fileDir;
+        if (collapsedToParent.containsKey(curr)) return collapsedToParent.get(curr);
+        while (true) {
+            if (finalWorkDirs.contains(curr)) return curr;
+            if (curr.isEmpty()) return null;
+            curr = parentOfPath(curr);
+        }
+    }
+
+    private static void collectSubfolders(String parentRel, Set<String> out) {
+        if (parentRel == null || parentRel.isEmpty()) return;
+        String curr = parentRel;
+        while (!curr.isEmpty()) {
+            out.add(curr);
+            curr = parentOfPath(curr);
+        }
+    }
+
+    private static String chooseCoverEntryId(List<JSONObject> images) {
+        if (images.isEmpty()) return null;
+        String namedRoot = null;
+        String anyRoot = null;
+        String namedDeep = null;
+        for (JSONObject img : images) {
+            String name = img.optString("name", "");
+            String parent = img.optString("parent", "");
+            boolean isRoot = parent.isEmpty();
+            boolean isNamed = COVER_NAME_RE.matcher(name).matches();
+            if (isRoot && isNamed && namedRoot == null) namedRoot = img.optString("id");
+            else if (isRoot && anyRoot == null) anyRoot = img.optString("id");
+            else if (!isRoot && isNamed && namedDeep == null) namedDeep = img.optString("id");
+        }
+        if (namedRoot != null) return namedRoot;
+        if (anyRoot != null) return anyRoot;
+        if (namedDeep != null) return namedDeep;
+        return images.get(0).optString("id");
+    }
+
+    private static final class ParsedFolderName {
+        String title;
+        String rjId;
+        String circle = "";
+        final List<String> cvs = new ArrayList<>();
+        final List<String> tags = new ArrayList<>();
+    }
+
+    private static ParsedFolderName parseFolderName(String folderName) {
+        ParsedFolderName res = new ParsedFolderName();
+        res.rjId = DlsiteMetadataClient.extractWorkCode(folderName);
+        String work = folderName == null ? "" : folderName.trim();
+        work = CODE_TAG_STRIP_RE.matcher(work).replaceAll("").trim();
+
+        Matcher cvMatcher = CV_SUFFIX_RE.matcher(work);
+        StringBuffer strippedCv = new StringBuffer();
+        while (cvMatcher.find()) {
+            String rawCv = cvMatcher.group(1) != null ? cvMatcher.group(1) : cvMatcher.group(2);
+            if (rawCv != null) {
+                for (String token : rawCv.split("[,/、，\\s]+")) {
+                    String c = token.trim();
+                    if (!c.isEmpty() && !res.cvs.contains(c)) res.cvs.add(c);
+                }
+            }
+            cvMatcher.appendReplacement(strippedCv, "");
+        }
+        cvMatcher.appendTail(strippedCv);
+        work = strippedCv.toString().trim();
+
+        Matcher circleMatcher = CIRCLE_PREFIX_RE.matcher(work);
+        if (circleMatcher.matches()) {
+            res.circle = circleMatcher.group(1).trim();
+            work = circleMatcher.group(2).trim();
+        }
+        res.title = work.isEmpty() ? (folderName == null ? "未命名作品" : folderName) : work;
+        return res;
+    }
+
+    // ---- JSON Building & Helpers ----
+
+    private JSONObject buildPublicLibraryLocked() throws Exception {
+        JSONArray publicWorks = new JSONArray();
+        JSONArray works = state.optJSONArray("works");
+        if (works != null) {
+            for (int i = 0; i < works.length(); i++) {
+                JSONObject w = works.optJSONObject(i);
+                if (w != null) publicWorks.put(sanitizeWork(w));
+            }
+        }
+        JSONArray playlists = ensurePlaylistsLocked();
+        JSONArray roots = state.optJSONArray("roots");
+        if (roots == null) roots = new JSONArray();
+
+        return new JSONObject()
+                .put("revision", state.optLong("revision", 1L))
+                .put("works", publicWorks)
+                .put("playlists", new JSONArray(playlists.toString()))
+                .put("roots", new JSONArray(roots.toString()));
+    }
+
+    private JSONObject sanitizeWork(JSONObject w) throws Exception {
+        String id = w.getString("id");
+        boolean hasCover = hasCoverLocked(w);
+        JSONObject out = new JSONObject();
+        out.put("id", id);
+        out.put("rootId", w.optString("rootId", ""));
+        out.put("title", w.optString("title", "未命名作品"));
+        out.put("rjId", w.isNull("rjId") || w.optString("rjId", "").isEmpty() ? JSONObject.NULL : w.optString("rjId"));
+        out.put("manualRjId", w.optString("manualRjId", ""));
+        out.put("manualTitle", w.optString("manualTitle", ""));
+        out.put("circle", w.optString("circle", ""));
+        out.put("cvs", w.optJSONArray("cvs") != null ? w.optJSONArray("cvs") : new JSONArray());
+        out.put("tags", w.optJSONArray("tags") != null ? w.optJSONArray("tags") : new JSONArray());
+        out.put("description", w.optString("description", ""));
+        out.put("makerId", w.optString("makerId", ""));
+        out.put("seriesId", w.optString("seriesId", ""));
+        out.put("seriesName", w.optString("seriesName", ""));
+        out.put("releaseDate", w.optString("releaseDate", ""));
+        out.put("ageCategory", w.optString("ageCategory", ""));
+        out.put("metadataStatus", w.optString("metadataStatus", "local"));
+        out.put("metadataError", w.optString("metadataError", ""));
+        out.put("coverUrl", hasCover ? ("local://cover/" + id) : JSONObject.NULL);
+        out.put("audioCount", w.optInt("audioCount", 0));
+        out.put("videoCount", w.optInt("videoCount", 0));
+        out.put("formats", w.optJSONArray("formats") != null ? w.optJSONArray("formats") : new JSONArray());
+        out.put("addedAt", w.optString("addedAt", ""));
+        out.put("modifiedAt", w.optString("modifiedAt", ""));
+        out.put("lastPlayedAt", w.isNull("lastPlayedAt") ? JSONObject.NULL : w.optString("lastPlayedAt"));
+        out.put("favorite", w.optBoolean("favorite", false));
+        return out;
+    }
+
+    private JSONObject sanitizeEntry(String workId, JSONObject e) throws Exception {
+        String id = e.getString("id");
+        String type = e.optString("type", "file");
+        String url = null;
+        if ("image".equals(type)) url = "local://entry/" + workId + "/" + id;
+        else if ("audio".equals(type)) url = "local://audio/" + workId + "/" + id;
+        else if ("video".equals(type)) url = "local://video/" + workId + "/" + id;
+        else if ("text".equals(type)) url = "local://text/" + workId + "/" + id;
+
+        return new JSONObject()
+                .put("id", id)
+                .put("path", e.optString("path", ""))
+                .put("name", e.optString("name", ""))
+                .put("parent", e.optString("parent", ""))
+                .put("type", type)
+                .put("size", e.optLong("size", 0L))
+                .put("extension", e.optString("extension", ""))
+                .put("url", url == null ? JSONObject.NULL : url);
+    }
+
+    private boolean hasCoverLocked(JSONObject work) {
+        String cache = work.optString("coverCacheFile", "");
+        if (!cache.isEmpty() && new File(coverDir, new File(cache).getName()).exists()) return true;
+        return !work.optString("coverEntryId", "").isEmpty();
+    }
+
+    private JSONObject findWorkLocked(String workId) {
+        JSONArray works = state.optJSONArray("works");
+        if (works == null || workId == null) return null;
+        for (int i = 0; i < works.length(); i++) {
+            JSONObject w = works.optJSONObject(i);
+            if (w != null && workId.equals(w.optString("id"))) return w;
+        }
+        return null;
+    }
+
+    private JSONObject findEntryLocked(String workId, String entryId) {
+        JSONObject work = findWorkLocked(workId);
+        return work == null ? null : findEntryInWorkLocked(work, entryId);
+    }
+
+    private JSONObject findEntryInWorkLocked(JSONObject work, String entryId) {
+        JSONArray entries = work.optJSONArray("entries");
+        if (entries == null || entryId == null) return null;
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e != null && entryId.equals(e.optString("id"))) return e;
+        }
+        return null;
+    }
+
+    private JSONArray ensurePlaylistsLocked() throws Exception {
+        JSONArray playlists = state.optJSONArray("playlists");
+        if (playlists == null) {
+            playlists = new JSONArray();
+            state.put("playlists", playlists);
+        }
+        return playlists;
+    }
+
+    private JSONObject findPlaylistLocked(String playlistId) {
+        JSONArray playlists = state.optJSONArray("playlists");
+        if (playlists == null || playlistId == null) return null;
+        for (int i = 0; i < playlists.length(); i++) {
+            JSONObject p = playlists.optJSONObject(i);
+            if (p != null && playlistId.equals(p.optString("id"))) return p;
+        }
+        return null;
+    }
+
+    private static String validatePlaylistName(String name) {
+        String clean = name == null ? "" : name.trim();
+        if (clean.isEmpty()) throw new IllegalArgumentException("播放列表名称不能为空");
+        if (clean.length() > 64) throw new IllegalArgumentException("播放列表名称过长");
+        return clean;
+    }
+
+    private static JSONArray cleanStringArray(JSONArray arr) {
+        JSONArray out = new JSONArray();
+        Set<String> seen = new LinkedHashSet<>();
+        for (int i = 0; i < arr.length(); i++) {
+            String v = arr.optString(i, "").trim();
+            if (!v.isEmpty() && seen.add(v)) out.put(v);
+        }
+        return out;
+    }
+
+    private String queryTreeName(Uri treeUri) {
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+            try (Cursor c = context.getContentResolver().query(
+                    docUri, new String[] { DocumentsContract.Document.COLUMN_DISPLAY_NAME }, null, null, null)) {
+                if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                    String n = c.getString(0);
+                    if (n != null && !n.trim().isEmpty()) return n.trim();
+                }
+            }
+        } catch (Exception ignored) {}
+        String last = treeUri.getLastPathSegment();
+        if (last != null) {
+            int colon = last.lastIndexOf(':');
+            if (colon >= 0 && colon + 1 < last.length()) return last.substring(colon + 1);
+            return last;
+        }
+        return "本地文件夹";
+    }
+
+    private byte[] readUriBytes(Uri uri, long maxBytes) throws Exception {
+        try (InputStream in = context.getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException("无法打开所选文件");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[32 * 1024];
+            long total = 0L;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) throw new IOException("文件体积超出限制");
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
+    }
+
+    private byte[] readFileBytes(File file, long maxBytes) throws Exception {
+        if (file.length() > maxBytes) throw new IOException("文件体积超出限制");
+        try (FileInputStream in = new FileInputStream(file); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[32 * 1024];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            return out.toByteArray();
+        }
+    }
+
+    private void writeThumbnailJpeg(byte[] raw, File dest) throws Exception {
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
+        int w = bounds.outWidth;
+        int h = bounds.outHeight;
+        if (w <= 0 || h <= 0) {
+            writeBytesAtomic(dest, raw);
+            return;
+        }
+        int sample = 1;
+        while ((w / sample) > THUMB_MAX_DIM * 2 || (h / sample) > THUMB_MAX_DIM * 2) {
+            sample *= 2;
+        }
+        BitmapFactory.Options opts = new BitmapFactory.Options();
+        opts.inSampleSize = sample;
+        Bitmap decoded = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
+        if (decoded == null) {
+            writeBytesAtomic(dest, raw);
+            return;
+        }
+        Bitmap scaled = decoded;
+        try {
+            int maxDim = Math.max(decoded.getWidth(), decoded.getHeight());
+            if (maxDim > THUMB_MAX_DIM) {
+                float ratio = THUMB_MAX_DIM / (float) maxDim;
+                int tw = Math.max(1, Math.round(decoded.getWidth() * ratio));
+                int th = Math.max(1, Math.round(decoded.getHeight() * ratio));
+                scaled = Bitmap.createScaledBitmap(decoded, tw, th, true);
+            }
+            File dir = dest.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            File tmp = File.createTempFile("thumb_", ".tmp", dir);
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)) {
+                    throw new IOException("无法编码缩略图");
+                }
+            } catch (Exception err) {
+                tmp.delete();
+                throw err;
+            }
+            if (dest.exists()) dest.delete();
+            if (!tmp.renameTo(dest)) {
+                tmp.delete();
+                throw new IOException("无法保存缩略图");
+            }
+        } finally {
+            if (scaled != decoded) scaled.recycle();
+            decoded.recycle();
+        }
+    }
+
+    private void writeBytesAtomic(File dest, byte[] bytes) throws IOException {
+        File dir = dest.getParentFile();
+        if (dir != null && !dir.exists() && !dir.mkdirs()) throw new IOException("无法创建目标目录");
+        File tmp = File.createTempFile("onkyou_", ".tmp", dir);
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(bytes);
+        } catch (Exception err) {
+            tmp.delete();
+            throw err;
+        }
+        if (dest.exists()) dest.delete();
+        if (!tmp.renameTo(dest)) {
+            tmp.delete();
+            throw new IOException("无法写入目标文件");
+        }
+    }
+
+    private void trimThumbCacheLocked() {
+        File[] files = thumbCacheDir.listFiles();
+        if (files == null) return;
+        long total = 0L;
+        for (File f : files) total += f.length();
+        if (total <= MAX_THUMB_CACHE_BYTES) return;
+        Arrays.sort(files, Comparator.comparingLong(File::lastModified));
+        for (File f : files) {
+            if (total <= MAX_THUMB_CACHE_BYTES) break;
+            long len = f.length();
+            if (f.delete()) total -= len;
+        }
+    }
+
+    private void loadState() {
+        synchronized (stateLock) {
+            if (!stateFile.exists() || stateFile.length() == 0) {
+                state = emptyState();
+                return;
+            }
+            try {
+                byte[] raw = readFileBytes(stateFile, 64 * 1024 * 1024L);
+                state = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+                if (!state.has("roots")) state.put("roots", new JSONArray());
+                if (!state.has("works")) state.put("works", new JSONArray());
+                if (!state.has("playlists")) state.put("playlists", new JSONArray());
+                if (!state.has("settings")) state.put("settings", defaultSettings());
+                if (!state.has("revision")) state.put("revision", 1L);
+            } catch (Exception ignored) {
+                state = emptyState();
+            }
+        }
+    }
+
+    private void bumpRevisionLocked() throws Exception {
+        state.put("revision", state.optLong("revision", 1L) + 1L);
+    }
+
+    private void saveStateLocked() throws Exception {
+        byte[] bytes = state.toString().getBytes(StandardCharsets.UTF_8);
+        writeBytesAtomic(stateFile, bytes);
+    }
+
+    private static JSONObject emptyState() {
+        try {
+            return new JSONObject()
+                    .put("revision", 1L)
+                    .put("roots", new JSONArray())
+                    .put("works", new JSONArray())
+                    .put("playlists", new JSONArray())
+                    .put("settings", defaultSettings());
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static JSONObject defaultSettings() {
+        try {
+            return new JSONObject()
+                    .put("scraperLocale", "zh_cn")
+                    .put("scraperSleepIntervalMs", 300);
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static String classifyExtension(String ext) {
+        if (AUDIO_EXTS.contains(ext)) return "audio";
+        if (VIDEO_EXTS.contains(ext)) return "video";
+        if (IMAGE_EXTS.contains(ext)) return "image";
+        if (TEXT_EXTS.contains(ext)) return "text";
+        return "file";
+    }
+
+    private static String extensionOf(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 ? name.substring(dot).toLowerCase(Locale.ROOT) : "";
+    }
+
+    private static String parentOfPath(String relPath) {
+        if (relPath == null || relPath.isEmpty()) return "";
+        int slash = relPath.lastIndexOf('/');
+        return slash > 0 ? relPath.substring(0, slash) : "";
+    }
+
+    private static String baseNameOfPath(String relPath) {
+        if (relPath == null || relPath.isEmpty()) return "";
+        int slash = relPath.lastIndexOf('/');
+        return slash >= 0 ? relPath.substring(slash + 1) : relPath;
+    }
+
+    private static int depthOf(String relPath) {
+        if (relPath == null || relPath.isEmpty()) return 0;
+        int d = 1;
+        for (int i = 0; i < relPath.length(); i++) {
+            if (relPath.charAt(i) == '/') d++;
+        }
+        return d;
+    }
+
+    private static int naturalCompare(String a, String b) {
+        if (a == null) return b == null ? 0 : -1;
+        if (b == null) return 1;
+        List<String> ta = splitNatural(a);
+        List<String> tb = splitNatural(b);
+        int len = Math.min(ta.size(), tb.size());
+        for (int i = 0; i < len; i++) {
+            String pa = ta.get(i);
+            String pb = tb.get(i);
+            boolean da = !pa.isEmpty() && Character.isDigit(pa.charAt(0));
+            boolean db = !pb.isEmpty() && Character.isDigit(pb.charAt(0));
+            if (da && db) {
+                String za = pa.replaceFirst("^0+", "");
+                String zb = pb.replaceFirst("^0+", "");
+                if (za.length() != zb.length()) return Integer.compare(za.length(), zb.length());
+                int cmp = za.compareTo(zb);
+                if (cmp != 0) return cmp;
+            }
+            int cmp = pa.compareToIgnoreCase(pb);
+            if (cmp != 0) return cmp;
+        }
+        return Integer.compare(ta.size(), tb.size());
+    }
+
+    private static List<String> splitNatural(String s) {
+        List<String> parts = new ArrayList<>();
+        Matcher m = NATURAL_TOKEN_RE.matcher(s);
+        while (m.find()) parts.add(m.group(1));
+        return parts;
+    }
+
+    private static String detectImageExtension(byte[] b) {
+        if (b == null || b.length < 12) return null;
+        if ((b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF) return "jpg";
+        if ((b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return "png";
+        if (b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return "webp";
+        if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return "gif";
+        return null;
+    }
+
+    private static String sha256Hex(String value) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        StringBuilder sb = new StringBuilder(digest.length * 2);
+        for (byte b : digest) sb.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+        return sb.toString();
+    }
+
+    private static String isoNow() {
+        return isoFromMs(System.currentTimeMillis());
+    }
+
+    private static String isoFromMs(long ms) {
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+        return fmt.format(new Date(ms));
+    }
+}

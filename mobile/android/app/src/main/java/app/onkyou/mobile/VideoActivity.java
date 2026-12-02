@@ -1,10 +1,11 @@
-package app.otoha.mobile;
+package app.onkyou.mobile;
 
 import android.app.Activity;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -21,6 +22,7 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.datasource.DefaultDataSource;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
@@ -33,6 +35,7 @@ import java.util.Collections;
 @OptIn(markerClass = UnstableApi.class)
 public final class VideoActivity extends Activity {
     public static final String EXTRA_PATH = "videoPath";
+    public static final String EXTRA_URI = "videoUri";
     public static final String EXTRA_TITLE = "videoTitle";
 
     private PlayerView playerView;
@@ -142,6 +145,37 @@ public final class VideoActivity extends Activity {
 
     private void startPlayer() {
         if (player != null) return;
+        String localUriStr = getIntent().getStringExtra(EXTRA_URI);
+        if (localUriStr != null && !localUriStr.isEmpty()) {
+            Uri uri = Uri.parse(localUriStr);
+            String scheme = uri.getScheme();
+            if (!"content".equals(scheme) && !"file".equals(scheme)) {
+                showError("本地视频地址无效，请返回作品页重试。", false);
+                return;
+            }
+            DefaultDataSource.Factory localFactory = new DefaultDataSource.Factory(this);
+            player = new ExoPlayer.Builder(this)
+                    .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(localFactory))
+                    .build();
+            player.addListener(new Player.Listener() {
+                @Override public void onPlaybackStateChanged(int state) {
+                    if (state == Player.STATE_READY) errorPanel.setVisibility(View.GONE);
+                }
+                @Override public void onPlayerError(PlaybackException error) {
+                    boolean codec = error.errorCode >= 4000 && error.errorCode < 5000;
+                    showError(codec
+                            ? "本手机不支持这段视频的编码。请在电脑端播放，或转换为 H.264/AAC MP4。"
+                            : "无法读取本地视频文件，请返回重试。", !codec);
+                }
+            });
+            playerView.setPlayer(player);
+            player.setMediaItem(MediaItem.fromUri(uri));
+            if (resumePosition > 0) player.seekTo(resumePosition);
+            player.prepare();
+            if (resumePlaying) player.play();
+            return;
+        }
+
         String path = getIntent().getStringExtra(EXTRA_PATH);
         if (path == null || !path.matches("/v1/works/[A-Za-z0-9_-]+/videos/[A-Za-z0-9_-]+")) {
             showError("视频地址无效，请返回作品页重试。", false);

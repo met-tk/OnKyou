@@ -3,8 +3,8 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 // 仅暴露具体业务方法，不向网页暴露文件系统、shell 或通用 IPC。
-const invoke = name => (...args) => ipcRenderer.invoke(`otoha:${name}`, ...args);
-contextBridge.exposeInMainWorld('otoha', Object.freeze({
+const invoke = name => (...args) => ipcRenderer.invoke(`onkyou:${name}`, ...args);
+contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   getLibrary: invoke('getLibrary'),
   getLanHosts: invoke('getLanHosts'),
   getLanStatus: invoke('getLanStatus'),
@@ -29,12 +29,23 @@ contextBridge.exposeInMainWorld('otoha', Object.freeze({
   updateWork: invoke('updateWork'),
   syncMetadata: invoke('syncMetadata'),
   batchSyncMetadata: invoke('batchSyncMetadata'),
+  previewOrganize: invoke('previewOrganize'),
+  organizeWork: invoke('organizeWork'),
+  batchOrganize: invoke('batchOrganize'),
+  pickMoveRoot: invoke('pickMoveRoot'),
+  clearMetadataCache: invoke('clearMetadataCache'),
   openVideo: invoke('openVideo'),
   onBatchSyncProgress: callback => {
     if (typeof callback !== 'function') throw new TypeError('批量匹配回调无效。');
     const listener = (_event, progress) => callback(progress);
-    ipcRenderer.on('otoha:batchSyncProgress', listener);
-    return () => ipcRenderer.removeListener('otoha:batchSyncProgress', listener);
+    ipcRenderer.on('onkyou:batchSyncProgress', listener);
+    return () => ipcRenderer.removeListener('onkyou:batchSyncProgress', listener);
+  },
+  onBatchOrganizeProgress: callback => {
+    if (typeof callback !== 'function') throw new TypeError('批量整理回调无效。');
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('onkyou:batchOrganizeProgress', listener);
+    return () => ipcRenderer.removeListener('onkyou:batchOrganizeProgress', listener);
   },
   pickCover: invoke('pickCover'),
   saveSettings: invoke('saveSettings'),
@@ -44,8 +55,8 @@ contextBridge.exposeInMainWorld('otoha', Object.freeze({
   onNavigate: callback => {
     if (typeof callback !== 'function') throw new TypeError('导航回调无效。');
     const listener = (_event, direction) => { if (direction === 'back' || direction === 'forward') callback(direction); };
-    ipcRenderer.on('otoha:navigate', listener);
-    return () => ipcRenderer.removeListener('otoha:navigate', listener);
+    ipcRenderer.on('onkyou:navigate', listener);
+    return () => ipcRenderer.removeListener('onkyou:navigate', listener);
   },
-  windowControl: action => ipcRenderer.send('otoha:windowControl', action),
+  windowControl: action => ipcRenderer.send('onkyou:windowControl', action),
 }));

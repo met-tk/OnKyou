@@ -75,8 +75,8 @@ const audioState = () => page.evaluate(() => {
   return audio ? { src: audio.src, time: audio.currentTime, duration: audio.duration, paused: audio.paused, volume: audio.volume, rate: audio.playbackRate, error: audio.error?.message } : null;
 });
 async function launch() {
-  const env = { ...process.env, OTOHA_TEST: '1', OTOHA_DATA_DIR: appDataDir };
-  delete env.ELECTRON_RUN_AS_NODE; delete env.OTOHA_DEV_URL;
+  const env = { ...process.env, ONKYOU_TEST: '1', ONKYOU_DATA_DIR: appDataDir };
+  delete env.ELECTRON_RUN_AS_NODE; delete env.ONKYOU_DEV_URL;
   app = await electron.launch({ args: [root], env });
   await app.evaluate(({ session }) => session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true })));
   page = await app.firstWindow();
@@ -103,7 +103,7 @@ async function noOverflow(selector = '.app') {
   await fs.writeFile(path.join(workDir, '无SE', 'MP3', '03. 无SE测试.lrc'), '[00:01.00]第一句桌面字幕\n[00:05.00]第二句桌面字幕\n[00:10.00]第三句定点跳转字幕\n', 'utf8');
   await fs.writeFile(path.join(workDir, '无SE', 'MP3', '03. 无SE测试.ja.lrc'), '[00:01.00]一枚目の日本語字幕\n', 'utf8');
   await fs.copyFile(path.join(root, 'public', 'icon.png'), path.join(workDir, 'cover.png'));
-  await fs.writeFile(path.join(workDir, '作品说明.txt'), '音羽自动化测试\n保留原有目录：有SE / 无SE。\n这里只包含合成测试音频。', 'utf8');
+  await fs.writeFile(path.join(workDir, '作品说明.txt'), '音境自动化测试\n保留原有目录：有SE / 无SE。\n这里只包含合成测试音频。', 'utf8');
   const originalHashes = await Promise.all(trackPaths.map(async file => hash(await fs.readFile(file))));
   await launch();
   await check('empty library onboarding', async () => {
@@ -113,10 +113,10 @@ async function noOverflow(selector = '.app') {
   });
   let work, audioEntries;
   await check('local import, RJ recognition and decoded cover', async () => {
-    const library = await page.evaluate(folder => window.otoha.addRoot(folder), fixtureRoot);
+    const library = await page.evaluate(folder => window.onkyou.addRoot(folder), fixtureRoot);
     assert.equal(library.works.length, 1); work = library.works[0];
     assert.equal(work.rjId, 'RJ123456'); assert.equal(work.audioCount, 3); assert.deepEqual(work.formats, ['WAV']);
-    audioEntries = (await page.evaluate(id => window.otoha.getEntries(id), work.id)).filter(entry => entry.type === 'audio');
+    audioEntries = (await page.evaluate(id => window.onkyou.getEntries(id), work.id)).filter(entry => entry.type === 'audio');
     await page.reload(); await page.locator('.work-card').first().waitFor();
     await page.locator('.work-card img').first().evaluate(image => image.decode());
     await snapshot('library.png');
@@ -209,15 +209,15 @@ async function noOverflow(selector = '.app') {
     await picker.getByRole('button', { name: '新建播放列表', exact: true }).click();
     await picker.getByRole('textbox', { name: '列表名称' }).fill('睡前听');
     await picker.getByRole('button', { name: '创建并加入', exact: true }).click();
-    const created = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists.length === 1 && library.playlists[0].workIds.includes(work.id), 'playlist membership');
+    const created = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists.length === 1 && library.playlists[0].workIds.includes(work.id), 'playlist membership');
     playlistId = created.playlists[0].id;
     const membership = picker.getByRole('checkbox', { name: /睡前听/ });
     await poll(() => membership.getAttribute('aria-checked'), value => value === 'true', 'membership checked');
     await snapshot('playlist-dialog.png');
     await membership.click();
-    await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].workIds.length === 0, 'remove only index');
+    await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists[0].workIds.length === 0, 'remove only index');
     await membership.click();
-    await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].workIds.includes(work.id), 'restore index');
+    await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists[0].workIds.includes(work.id), 'restore index');
     await poll(() => membership.isEnabled(), enabled => enabled, 'playlist operation settled');
     await page.keyboard.press('Escape'); await picker.waitFor({ state: 'hidden' });
     await page.locator('nav.playlist-shortcuts').getByRole('button', { name: /睡前听/ }).click();
@@ -226,14 +226,14 @@ async function noOverflow(selector = '.app') {
     const rename = page.getByRole('dialog', { name: '重命名播放列表' });
     await rename.getByRole('textbox', { name: '列表名称' }).fill('夜间收藏');
     await rename.getByRole('button', { name: '保存名称', exact: true }).click();
-    await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists[0].name === '夜间收藏', 'renamed playlist');
+    await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists[0].name === '夜间收藏', 'renamed playlist');
     await page.locator('nav').getByRole('button', { name: /全部作品/ }).click();
     await page.getByRole('button', { name: `查看 ${work.title}`, exact: true }).first().click();
   });
   await check('text and image previews, nested directory browsing', async () => {
     await page.getByRole('button', { name: '全部文件', exact: true }).click();
     await page.locator('.track-row').filter({ hasText: '作品说明.txt' }).click();
-    assert.match(await page.getByRole('dialog').innerText(), /音羽自动化测试/);
+    assert.match(await page.getByRole('dialog').innerText(), /音境自动化测试/);
     await page.keyboard.press('Escape'); await page.getByRole('dialog').waitFor({ state: 'hidden' });
     await page.locator('.track-row').filter({ hasText: '有SE' }).click();
     assert.match(await page.locator('.track-list-header').innerText(), /有SE/);
@@ -319,14 +319,14 @@ async function noOverflow(selector = '.app') {
     const pause = page.locator('.player-bar').getByRole('button', { name: '暂停', exact: true });
     if (await pause.count()) await pause.click();
     await range(page.locator('.player-bar').getByRole('slider', { name: '播放进度' }), 7.3);
-    saved = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.settings.playback && Math.abs(library.settings.playback.currentTime - 7.3) < .1, 'saved playback');
+    saved = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.settings.playback && Math.abs(library.settings.playback.currentTime - 7.3) < .1, 'saved playback');
     assert.equal(saved.settings.playback.workId, work.id); assert.match(saved.settings.playback.trackPath, /03/);
     assert.equal(saved.works[0].favorite, true);
     await app.close(); app = null;
   });
   await check('restart restores library, favorite, exact track, position and settings', async () => {
     await launch(); await page.locator('.work-card').first().waitFor();
-    const restored = await page.evaluate(() => window.otoha.getLibrary());
+    const restored = await page.evaluate(() => window.onkyou.getLibrary());
     assert.equal(restored.roots[0].path, fixtureRoot); assert.equal(restored.works[0].favorite, true);
     assert.equal(restored.playlists[0].id, playlistId); assert.equal(restored.playlists[0].name, '夜间收藏');
     assert.deepEqual(restored.playlists[0].workIds, [work.id]);
@@ -342,7 +342,7 @@ async function noOverflow(selector = '.app') {
     const confirmation = page.getByRole('dialog', { name: '删除播放列表' });
     assert.match(await confirmation.innerText(), /原始文件不会删除/);
     await confirmation.getByRole('button', { name: '删除列表', exact: true }).click();
-    const remaining = await poll(() => page.evaluate(() => window.otoha.getLibrary()), library => library.playlists.length === 0, 'playlist deletion');
+    const remaining = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists.length === 0, 'playlist deletion');
     assert.equal(remaining.works.length, 1);
     assert.equal(await page.locator('.work-card').count(), 1);
   });
@@ -350,8 +350,8 @@ async function noOverflow(selector = '.app') {
   let syncPort = 0;
   await check('single instance guard keeps exactly one main window across duplicate launches', async () => {
     const electronExe = require('electron');
-    const env = { ...process.env, OTOHA_TEST: '1', OTOHA_DATA_DIR: appDataDir };
-    delete env.ELECTRON_RUN_AS_NODE; delete env.OTOHA_DEV_URL;
+    const env = { ...process.env, ONKYOU_TEST: '1', ONKYOU_DATA_DIR: appDataDir };
+    delete env.ELECTRON_RUN_AS_NODE; delete env.ONKYOU_DEV_URL;
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), 1);
     const extras = [0, 1].map(() => spawn(electronExe, [root], { env, stdio: 'ignore' }));
     const codes = await Promise.all(extras.map(proc => new Promise((resolve, reject) => {
@@ -364,7 +364,7 @@ async function noOverflow(selector = '.app') {
   await check('mobile access pairs by QR, removes stop button and keeps running after app exit', async () => {
     await page.locator('aside.sidebar').getByRole('button', { name: '手机收听', exact: true }).click();
     await page.getByRole('heading', { name: '手机收听', exact: true }).waitFor();
-    const status = await page.evaluate(() => window.otoha.startLan('127.0.0.1'));
+    const status = await page.evaluate(() => window.onkyou.startLan('127.0.0.1'));
     assert.equal(status.active, true);
     syncPort = status.port;
     await page.locator('.lan-hero.is-active').waitFor({ timeout: 10000 });
@@ -395,7 +395,7 @@ async function noOverflow(selector = '.app') {
     await toggle.waitFor({ state: 'visible' });
     await poll(() => toggle.getAttribute('aria-checked'), value => value === 'true', 'background sync aria-checked true');
     await toggle.click();
-    await poll(() => page.evaluate(() => window.otoha.getBackgroundSyncStatus()), status => status?.enabled === false && status?.active === false && status?.daemonRunning === false, 'background sync stops daemon cleanly');
+    await poll(() => page.evaluate(() => window.onkyou.getBackgroundSyncStatus()), status => status?.enabled === false && status?.active === false && status?.daemonRunning === false, 'background sync stops daemon cleanly');
     await poll(() => toggle.getAttribute('aria-checked'), value => value === 'false', 'background sync aria-checked false');
     await assert.rejects(httpsRequest(syncPort, '/v1/library', { token: pairedToken }), /ECONNREFUSED|ECONNRESET/);
     await page.locator('aside.sidebar').getByRole('button', { name: '手机收听', exact: true }).click();

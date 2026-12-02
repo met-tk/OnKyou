@@ -18,9 +18,9 @@ module.exports = async function stamp(file, version) {
     info.setFileVersion(...version.split('.').map(Number), 0, 1033);
     info.setProductVersion(...version.split('.').map(Number), 0, 1033);
     for (const language of info.getAllLanguagesForStringValues()) info.setStringValues(language, {
-      CompanyName: 'Otoha', FileDescription: '音羽 Otoha · 本地音声库', ProductName: '音羽 Otoha',
-      InternalName: 'Otoha', OriginalFilename: 'Otoha.exe', FileVersion: version, ProductVersion: version,
-      LegalCopyright: 'Otoha contributors. Third-party licenses included.',
+      CompanyName: 'OnKyou', FileDescription: '音境 OnKyou · 本地音声库', ProductName: '音境 OnKyou',
+      InternalName: 'OnKyou', OriginalFilename: 'OnKyou.exe', FileVersion: version, ProductVersion: version,
+      LegalCopyright: 'OnKyou contributors. Third-party licenses included.',
     });
     info.outputToResourceEntries(resource.entries);
   }

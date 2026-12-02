@@ -1,11 +1,11 @@
-# 音羽 Otoha
+# 音境 · おんきょう / OnKyou
 
 <!-- impeccable:product-schema 1 -->
 
 ## Platform
 Windows desktop and Android client
 
-Windows desktop application with an Electron shell, local filesystem access and a React interface. The Android client connects over the local network for browsing and streaming.
+Windows desktop application with an Electron shell, local filesystem access and a React interface. The Android client supports both standalone local folder audio libraries via SAF and local network connection for browsing and streaming from desktop.
 
 ## Stack
 Implementation decision: Electron + React + TypeScript. The user requested a Windows app and delegated implementation. All dependencies and build artifacts are project scoped; no global installation or registry modifications.

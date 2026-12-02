@@ -18,7 +18,7 @@ const PAIR_LIFETIME_MS = 5 * 60 * 1000;
 const DEFAULT_PORT = 38271;
 const DISCOVERY_PORT = 38272;
 const CERT_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-const PUBLIC_WORK_FIELDS = ['id', 'title', 'rjId', 'circle', 'cvs', 'tags', 'description', 'audioCount', 'videoCount', 'formats', 'addedAt', 'modifiedAt', 'favorite', 'lastPlayedAt', 'metadataStatus'];
+const PUBLIC_WORK_FIELDS = ['id', 'title', 'rjId', 'circle', 'makerId', 'seriesId', 'seriesName', 'releaseDate', 'ageCategory', 'cvs', 'tags', 'description', 'audioCount', 'videoCount', 'formats', 'addedAt', 'modifiedAt', 'favorite', 'lastPlayedAt', 'metadataStatus'];
 
 function privateIPv4(host) {
   if (net.isIP(host) !== 4) return false;
@@ -51,7 +51,7 @@ function certificate(hosts = []) {
   cert.serialNumber = crypto.randomBytes(16).toString('hex');
   cert.validity.notBefore = new Date(Date.now() - 60_000);
   cert.validity.notAfter = new Date(Date.now() + 3 * 365 * 24 * 60 * 60 * 1000);
-  cert.setSubject([{ name: 'commonName', value: 'Otoha LAN' }]);
+  cert.setSubject([{ name: 'commonName', value: 'OnKyou LAN' }]);
   cert.setIssuer(cert.subject.attributes);
   cert.setExtensions([
     { name: 'basicConstraints', cA: false },
@@ -270,14 +270,14 @@ class LanServer {
         if (senderIp !== '127.0.0.1' && !privateIPv4(senderIp)) return;
         if (!this.discoveryAllowed(senderIp)) return;
         const packet = JSON.parse(message.toString('utf8'));
-        if (!packet || typeof packet !== 'object' || packet.type !== 'otoha-discover' || typeof packet.fingerprint !== 'string' || !/^[0-9a-f]{64}$/i.test(packet.fingerprint)) return;
+        if (!packet || typeof packet !== 'object' || packet.type !== 'onkyou-discover' || typeof packet.fingerprint !== 'string' || !/^[0-9a-f]{64}$/i.test(packet.fingerprint)) return;
         const expected = Buffer.from(this.fingerprint, 'hex');
         const provided = Buffer.from(packet.fingerprint.toLowerCase(), 'hex');
         if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) return;
         const replyHost = this.bestHostForPeer(senderIp);
         if (!replyHost) return;
         const response = Buffer.from(JSON.stringify({
-          type: 'otoha-here',
+          type: 'onkyou-here',
           host: replyHost,
           port: this.port,
           fingerprint: this.fingerprint,
@@ -342,7 +342,7 @@ class LanServer {
     const code = crypto.randomInt(0, 100_000_000).toString().padStart(8, '0');
     const expiresAt = new Date(Date.now() + PAIR_LIFETIME_MS).toISOString();
     this.pairing = { code, expiresAt: Date.parse(expiresAt) };
-    const url = `otoha://pair?host=${encodeURIComponent(host)}&port=${this.port}&fingerprint=${this.fingerprint}&code=${code}`;
+    const url = `onkyou://pair?host=${encodeURIComponent(host)}&port=${this.port}&fingerprint=${this.fingerprint}&code=${code}`;
     return { url, code, expiresAt };
   }
 

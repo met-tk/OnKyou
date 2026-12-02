@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
-    <string name="app_name">音羽</string>
-    <string name="title_activity_main">音羽</string>
-    <string name="package_name">app.otoha.mobile</string>
-    <string name="custom_url_scheme">app.otoha.mobile</string>
+    <string name="app_name">音境</string>
+    <string name="title_activity_main">音境</string>
+    <string name="package_name">app.onkyou.mobile</string>
+    <string name="custom_url_scheme">app.onkyou.mobile</string>
 </resources>

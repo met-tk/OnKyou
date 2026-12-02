@@ -9,7 +9,7 @@ MOCK_API = """
 (() => {
   const settings = { volume: .7, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink' };
   const library = { roots: [], works: [], playlists: [], warnings: [], settings };
-  window.otoha = {
+  window.onkyou = {
     getLibrary: async () => library,
     onNavigate: () => () => {},
     onBatchSyncProgress: () => () => {},
@@ -45,7 +45,7 @@ with sync_playwright() as playwright:
         page.add_init_script(MOCK_API)
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
-        page.goto(os.environ.get("OTOHA_TEST_URL", "http://127.0.0.1:5173/"), wait_until="domcontentloaded")
+        page.goto(os.environ.get("ONKYOU_TEST_URL", "http://127.0.0.1:5173/"), wait_until="domcontentloaded")
         page.get_by_role("button", name="偏好设置", exact=True).click()
         for name, theme in THEMES:
             button = page.get_by_role("button", name=f"{name}主题", exact=True)
@@ -69,7 +69,7 @@ with sync_playwright() as playwright:
     video_url = (Path(__file__).resolve().parents[1] / "desktop" / "video-player.html").as_uri()
     for theme in ("dark-pink", "light-pink"):
         page = browser.new_page(viewport={"width": 980, "height": 700}, device_scale_factor=1)
-        page.goto(f"{video_url}?theme={theme}&title=夜の散歩&media=oto-media%3A%2F%2Fwork%2Fw1%2Fmovie.mp4")
+        page.goto(f"{video_url}?theme={theme}&title=夜の散歩&media=onkyou-media%3A%2F%2Fwork%2Fw1%2Fmovie.mp4")
         assert page.locator("html").get_attribute("data-theme") == theme
         page.add_style_tag(content="#error { display: none !important; }")
         page.screenshot(path=str(output / f"desktop-video-theme-{theme}.png"), animations="disabled")

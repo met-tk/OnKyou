@@ -1,13 +1,25 @@
 import { Capacitor, registerPlugin } from '@capacitor/core';
 
+export type LibrarySource = 'local' | 'lan';
+
 export interface MobileWork {
   id: string;
+  rootId?: string;
   title: string;
+  manualTitle?: string;
   rjId: string | null;
+  manualRjId?: string;
   circle: string;
   cvs: string[];
   tags: string[];
   description: string;
+  makerId?: string;
+  seriesId?: string;
+  seriesName?: string;
+  releaseDate?: string;
+  ageCategory?: string;
+  metadataStatus?: 'local' | 'synced' | 'failed' | 'missing' | 'error';
+  metadataError?: string;
   coverUrl: string | null;
   audioCount: number;
   videoCount: number;
@@ -15,10 +27,32 @@ export interface MobileWork {
   addedAt: string;
   modifiedAt: string;
   favorite: boolean;
-  lastPlayedAt?: string;
+  lastPlayedAt?: string | null;
 }
+
+export interface LocalRoot {
+  id: string;
+  treeUri: string;
+  name: string;
+  lastScannedAt?: string | null;
+  workCount: number;
+  error?: string;
+}
+
+export interface LocalSettings {
+  scraperLocale: 'ja_jp' | 'zh_cn' | 'zh_tw' | 'en_us' | 'ko_kr';
+  scraperSleepIntervalMs: number;
+}
+
 export interface MobilePlaylist { id: string; name: string; workIds: string[] }
-export interface LibraryResponse { revision: string | number; works: MobileWork[]; playlists: MobilePlaylist[] }
+
+export interface LibraryResponse {
+  revision: string | number;
+  works: MobileWork[];
+  playlists: MobilePlaylist[];
+  roots?: LocalRoot[];
+}
+
 export interface MobileEntry {
   id: string;
   path: string;
@@ -29,10 +63,20 @@ export interface MobileEntry {
   extension: string;
   url: string | null;
 }
+
 export interface Pairing { host: string; port: number; deviceId: string }
+
+export interface QueueItemSummary {
+  workId: string;
+  entryId: string;
+  title: string;
+  artist: string;
+}
+
 export interface PlaybackState {
   workId: string | null;
   entryId: string | null;
+  source?: LibrarySource;
   title: string;
   artist: string;
   coverPath: string | null;
@@ -43,22 +87,29 @@ export interface PlaybackState {
   index: number;
   count: number;
   repeatMode: number;
+  shuffle?: boolean;
+  speed?: number;
+  queue?: QueueItemSummary[];
   sleepMode?: 'off' | 'timer' | 'track';
   sleepRemainingMs?: number;
 }
+
 export interface QueueTrack {
   workId: string;
   entryId: string;
+  source?: LibrarySource;
   title: string;
   artist: string;
   coverPath: string | null;
   path: string;
 }
+
 export interface SubtitleCue {
   startMs: number;
   endMs: number | null;
   text: string;
 }
+
 export interface MobileSubtitleOption {
   id: string;
   path: string;
@@ -71,10 +122,12 @@ export interface MobileSubtitleOption {
   score: number;
   url: string;
 }
+
 export interface TrackSubtitlesResponse {
   trackId: string;
   subtitles: MobileSubtitleOption[];
 }
+
 export interface SubtitleContentResponse {
   id: string;
   path: string;
@@ -82,6 +135,33 @@ export interface SubtitleContentResponse {
   format: string;
   timed: boolean;
   cues: SubtitleCue[];
+}
+
+export interface WorkPatch {
+  title?: string;
+  rjId?: string;
+  circle?: string;
+  cvs?: string[];
+  tags?: string[];
+  description?: string;
+  favorite?: boolean;
+}
+
+export interface BatchSyncProgress {
+  completed: number;
+  total: number;
+  workId: string;
+  title: string;
+  status: string;
+}
+
+export interface BatchSyncResult {
+  total: number;
+  synced: number;
+  failed: number;
+  skipped: number;
+  failures: { id: string; title: string; error: string }[];
+  library: LibraryResponse;
 }
 
 interface NativeApi {
@@ -92,20 +172,47 @@ interface NativeApi {
   disconnect(): Promise<void>;
   request(options: { path: string }): Promise<{ data: unknown }>;
   image(options: { path: string; revision: string }): Promise<{ fileUri: string }>;
-  play(options: { tracks: QueueTrack[]; index: number; revision: string; positionMs?: number }): Promise<void>;
-  openVideo(options: { path: string; title: string }): Promise<void>;
+  play(options: { tracks: QueueTrack[]; index: number; revision: string; positionMs?: number; source?: LibrarySource }): Promise<void>;
+  openVideo(options: { path: string; title: string; source?: LibrarySource; workId?: string; entryId?: string }): Promise<void>;
   openCreatorProfile(): Promise<void>;
+  openExternalUrl(options: { url: string }): Promise<void>;
   minimize(): Promise<void>;
-  control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat'; value?: number }): Promise<void>;
+  control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump'; value?: number }): Promise<void>;
   setSleep(options: { mode: 'off' | 'timer' | 'track'; minutes?: number }): Promise<void>;
   getPlayback(): Promise<PlaybackState>;
+  localGetLibrary(): Promise<LibraryResponse>;
+  localPickRoot(): Promise<LibraryResponse>;
+  localRemoveRoot(options: { rootId: string }): Promise<LibraryResponse>;
+  localRescan(): Promise<LibraryResponse>;
+  localGetEntries(options: { workId: string }): Promise<{ entries: MobileEntry[] }>;
+  localGetText(options: { workId: string; entryId: string }): Promise<{ text: string }>;
+  localGetTrackSubtitles(options: { workId: string; trackId: string }): Promise<TrackSubtitlesResponse>;
+  localGetSubtitle(options: { workId: string; subtitleId: string }): Promise<SubtitleContentResponse>;
+  localUpdateWork(options: { workId: string; patch: WorkPatch }): Promise<{ work: MobileWork; library: LibraryResponse }>;
+  localPickCover(options: { workId: string }): Promise<{ work: MobileWork; library: LibraryResponse }>;
+  localCreatePlaylist(options: { name: string }): Promise<LibraryResponse>;
+  localRenamePlaylist(options: { playlistId: string; name: string }): Promise<LibraryResponse>;
+  localDeletePlaylist(options: { playlistId: string }): Promise<LibraryResponse>;
+  localAddWorkToPlaylist(options: { playlistId: string; workId?: string; workIds?: string[] }): Promise<LibraryResponse>;
+  localRemoveWorkFromPlaylist(options: { playlistId: string; workId: string }): Promise<LibraryResponse>;
+  localSyncMetadata(options: { workId: string; force?: boolean }): Promise<{ work: MobileWork; library: LibraryResponse }>;
+  localBatchSyncMetadata(options: { workIds?: string[]; force?: boolean }): Promise<BatchSyncResult>;
+  localClearMetadataCache(): Promise<void>;
+  localGetSettings(): Promise<LocalSettings>;
+  localSaveSettings(options: Partial<LocalSettings>): Promise<LocalSettings>;
+  localImage(options: { path: string; thumb?: boolean }): Promise<{ fileUri: string }>;
   addListener(event: 'playback', callback: (state: PlaybackState) => void): Promise<{ remove(): Promise<void> }>;
+  addListener(event: 'batchSyncProgress', callback: (progress: BatchSyncProgress) => void): Promise<{ remove(): Promise<void> }>;
 }
 
-export const native = registerPlugin<NativeApi>('OtohaMobile');
+export const native = registerPlugin<NativeApi>('OnKyouMobile');
 
 export function validApiPath(path: string): boolean {
   return /^\/v1\/(?:library|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+(?:\/thumb)?|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
+}
+
+export function validLocalPath(path: string): boolean {
+  return /^local:\/\/(?:cover\/[A-Za-z0-9_-]+|entry\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+(?:\/thumb)?)$/.test(path);
 }
 
 export async function getJson<T>(path: string): Promise<T> {
@@ -114,6 +221,32 @@ export async function getJson<T>(path: string): Promise<T> {
 }
 
 export async function getImage(path: string | null, revision: string | number): Promise<string | null> {
-  if (!path || !validApiPath(path)) return null;
+  if (!path) return null;
+  if (validLocalPath(path)) {
+    return Capacitor.convertFileSrc((await native.localImage({ path })).fileUri);
+  }
+  if (!validApiPath(path)) return null;
   return Capacitor.convertFileSrc((await native.image({ path, revision: String(revision) })).fileUri);
+}
+
+export async function fetchLibrary(source: LibrarySource): Promise<LibraryResponse> {
+  return source === 'local' ? native.localGetLibrary() : getJson<LibraryResponse>('/v1/library');
+}
+
+export async function fetchWorkEntries(source: LibrarySource, workId: string): Promise<{ entries: MobileEntry[] }> {
+  return source === 'local'
+    ? native.localGetEntries({ workId })
+    : getJson<{ entries: MobileEntry[] }>(`/v1/works/${workId}/entries`);
+}
+
+export async function fetchTrackSubtitles(source: LibrarySource, workId: string, trackId: string): Promise<TrackSubtitlesResponse> {
+  return source === 'local'
+    ? native.localGetTrackSubtitles({ workId, trackId })
+    : getJson<TrackSubtitlesResponse>(`/v1/works/${workId}/tracks/${trackId}/subtitles`);
+}
+
+export async function fetchSubtitle(source: LibrarySource, workId: string, subtitleId: string): Promise<SubtitleContentResponse> {
+  return source === 'local'
+    ? native.localGetSubtitle({ workId, subtitleId })
+    : getJson<SubtitleContentResponse>(`/v1/works/${workId}/subtitles/${subtitleId}`);
 }

@@ -1,8 +1,43 @@
 export interface LibraryRoot { id: string; path: string; name: string; addedAt: string; error?: string }
 export interface Playlist { id: string; name: string; workIds: string[]; createdAt: string; updatedAt: string }
+export type ScraperLocale = 'ja_jp' | 'zh_cn' | 'zh_tw' | 'en_us' | 'ko_kr';
+export type OrganizerMode = 'RENAME' | 'MOVE' | 'LINK';
+export type TagOrderRule = string | [string, string];
+
+export interface OrganizerSettings {
+  scraperLocale: ScraperLocale;
+  scraperSleepIntervalMs: number;
+  autoRenameOnMatch: boolean;
+  autoFolderIconOnMatch: boolean;
+  mode: OrganizerMode;
+  template: string;
+  moveRoot: string;
+  moveTemplate: string;
+  releaseDateFormat: string;
+  excludeSquareBrackets: boolean;
+  illegalCharToFullWidth: boolean;
+  makeFolderIcon: boolean;
+  removeJpgFile: boolean;
+  delimiter: string;
+  cvListLeft: string;
+  cvListRight: string;
+  tagsMaxNumber: number;
+  tagsOrderedList: TagOrderRule[];
+  ageCatMapGen: string;
+  ageCatMapR15: string;
+  ageCatMapR18: string;
+  ageCatLeft: string;
+  ageCatRight: string;
+  ageCatIgnoreR18: boolean;
+  seriesNameLeft: string;
+  seriesNameRight: string;
+}
+
 export interface Work {
   id: string; rootId: string; path: string; title: string; rjId: string | null;
-  circle: string; cvs: string[]; tags: string[]; description: string;
+  circle: string; makerId?: string; seriesId?: string; seriesName?: string;
+  releaseDate?: string; ageCategory?: 'GEN' | 'R15' | 'R18' | '';
+  cvs: string[]; tags: string[]; description: string;
   coverUrl: string | null; audioCount: number; videoCount: number; formats: string[];
   addedAt: string; modifiedAt: string; favorite: boolean;
   lastPlayedAt?: string; metadataStatus?: 'local' | 'synced' | 'error';
@@ -18,6 +53,7 @@ export interface Settings {
   libraryZoom: number;
   backgroundSync?: boolean;
   lanHost?: string;
+  organizer?: OrganizerSettings;
 }
 export interface SubtitleCue {
   startMs: number;
@@ -49,6 +85,39 @@ export interface LanPairing { url: string; code: string; expiresAt: string | num
 export interface LanDevice { id: string; name: string; pairedAt: string }
 export interface BatchSyncProgress { processed: number; total: number; matched: number; skipped: number; failed: number }
 export interface BatchSyncResult extends Omit<BatchSyncProgress, 'processed'> { failures: string[] }
+export interface OrganizePreviewItem {
+  workId: string;
+  title: string;
+  rjId: string | null;
+  currentPath: string;
+  targetPath: string;
+  mode: OrganizerMode;
+  willRename: boolean;
+  willWriteIcon: boolean;
+  status: 'ready' | 'unchanged' | 'conflict' | 'skip';
+  reason: string;
+}
+export interface OrganizeResult {
+  work: Work;
+  previousId: string;
+  renamed: boolean;
+  linked: boolean;
+  iconWritten: boolean;
+  targetPath: string;
+}
+export interface BatchOrganizeProgress {
+  processed: number;
+  total: number;
+  renamed: number;
+  iconWritten: number;
+  skipped: number;
+  failed: number;
+}
+export interface BatchOrganizeResult extends Omit<BatchOrganizeProgress, 'processed'> {
+  linked: number;
+  failures: string[];
+  idMap: Record<string, string>;
+}
 export interface LibraryAPI {
   getLibrary(): Promise<Library>;
   getLanHosts(): Promise<LanHost[]>;
@@ -72,9 +141,15 @@ export interface LibraryAPI {
   getTrackSubtitles(workId: string, trackPath: string): Promise<TrackSubtitleOption[]>;
   getSubtitle(workId: string, relativePath: string): Promise<SubtitleContent>;
   updateWork(id: string, patch: Partial<Pick<Work, 'favorite' | 'title' | 'rjId' | 'lastPlayedAt'>>): Promise<Work>;
-  syncMetadata(id: string): Promise<Work>;
+  syncMetadata(id: string, options?: { forceRefresh?: boolean; locale?: ScraperLocale }): Promise<Work>;
   batchSyncMetadata(): Promise<BatchSyncResult>;
   onBatchSyncProgress(callback: (progress: BatchSyncProgress) => void): () => void;
+  previewOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean }): Promise<OrganizePreviewItem[]>;
+  organizeWork?(id: string, options?: { rename?: boolean; folderIcon?: boolean }): Promise<OrganizeResult>;
+  batchOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean }): Promise<BatchOrganizeResult>;
+  onBatchOrganizeProgress?(callback: (progress: BatchOrganizeProgress) => void): () => void;
+  pickMoveRoot?(): Promise<string | null>;
+  clearMetadataCache?(): Promise<{ cleared: boolean }>;
   openVideo(workId: string, relativePath: string): Promise<void>;
   pickCover(id: string): Promise<Work | null>;
   saveSettings(patch: Partial<Settings>): Promise<Settings>;
@@ -84,4 +159,4 @@ export interface LibraryAPI {
   onNavigate(callback: (direction: 'back' | 'forward') => void): () => void;
   windowControl(action: 'minimize' | 'maximize' | 'close'): void;
 }
-declare global { interface Window { otoha?: LibraryAPI } }
+declare global { interface Window { onkyou?: LibraryAPI } }

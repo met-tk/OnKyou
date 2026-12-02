@@ -4,10 +4,10 @@ if ($env:USERNAME -ne 'WDAGUtilityAccount' -or -not (Test-Path -LiteralPath 'C:\
 }
 $report = [System.Collections.Generic.List[string]]::new()
 $outputDir = 'C:\Output'
-$installDir = Join-Path $env:LOCALAPPDATA 'Programs\Otoha'
-$dataDir = Join-Path $env:LOCALAPPDATA 'Otoha'
+$installDir = Join-Path $env:LOCALAPPDATA 'Programs\OnKyou'
+$dataDir = Join-Path $env:LOCALAPPDATA 'OnKyou'
 $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F1296328-D860-4A42-B0A6-7CA2F0269C18}_is1'
-$linkName = ([char]0x97F3).ToString() + ([char]0x7FBD).ToString() + ' Otoha.lnk'
+$linkName = ([char]0x97F3).ToString() + ([char]0x5883).ToString() + ' OnKyou.lnk'
 $desktopLink = Join-Path ([Environment]::GetFolderPath('Desktop')) $linkName
 $menuLink = Join-Path ([Environment]::GetFolderPath('Programs')) $linkName
 
@@ -21,7 +21,7 @@ function Record-Step($text) {
 }
 function Run-Setup($version, $step, $extra = '') {
     $arguments = "/VERYSILENT /SUPPRESSMSGBOXES /SP- /NORESTART /TASKS=desktopicon /LOG=`"$outputDir\$step.log`" $extra"
-    $process = Start-Process -FilePath "C:\Input\Otoha-$version-setup-win-x64.exe" -ArgumentList $arguments -PassThru -Wait -WindowStyle Hidden
+    $process = Start-Process -FilePath "C:\Input\OnKyou-$version-setup-win-x64.exe" -ArgumentList $arguments -PassThru -Wait -WindowStyle Hidden
     return $process.ExitCode
 }
 function Test-App($mode) {
@@ -30,7 +30,7 @@ function Test-App($mode) {
 }
 
 try {
-    Assert-True (-not (Test-Path -LiteralPath $registryKey)) 'Sandbox must start without Otoha'
+    Assert-True (-not (Test-Path -LiteralPath $registryKey)) 'Sandbox must start without OnKyou'
     Assert-True ((Run-Setup '0.1.9' 'first-install') -eq 0) 'First installation failed'
     Assert-True ((Get-ItemProperty -LiteralPath $registryKey).DisplayVersion -eq '0.1.9') 'First version registration missing'
     Record-Step ("Shortcut probe: desktop=$desktopLink exists=$(Test-Path -LiteralPath $desktopLink); menu=$menuLink exists=$(Test-Path -LiteralPath $menuLink)")
@@ -39,7 +39,7 @@ try {
     Test-App 'seed'
     Record-Step 'Installed app starts, writes only managed data; running app blocks upgrade and uninstall'
     $before = (Get-FileHash -LiteralPath "$dataDir\library.json").Hash
-    $mediaHash = (Get-FileHash -LiteralPath 'C:\OtohaMedia\RJ123456 Test audio\01 test.wav').Hash
+    $mediaHash = (Get-FileHash -LiteralPath 'C:\OnKyouMedia\RJ123456 Test audio\01 test.wav').Hash
     Assert-True ((Run-Setup '0.3.0' 'upgrade') -eq 0) 'Upgrade failed'
     Assert-True ((Get-ItemProperty -LiteralPath $registryKey).DisplayVersion -eq '0.3.0') 'Upgrade registration wrong'
     Assert-True ((Get-FileHash -LiteralPath "$dataDir\library.json").Hash -eq $before) 'Upgrade changed user data'
@@ -54,13 +54,13 @@ try {
     Test-App 'verify'
     Record-Step 'Upgraded app restores favorite, volume, playback rate and local artwork'
     $protectedHash = (Get-FileHash -LiteralPath "$dataDir\library.json").Hash
-    Set-Content -LiteralPath "$dataDir\.otoha-owned" -Value 'another-application' -Encoding ASCII
+    Set-Content -LiteralPath "$dataDir\.onkyou-owned" -Value 'another-application' -Encoding ASCII
     $rejected = Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$outputDir\ownership-rejected.log`"" -Wait -PassThru -WindowStyle Hidden
     Assert-True ($rejected.ExitCode -ne 0) 'Uninstall accepted invalid data ownership'
     Assert-True ((Get-FileHash -LiteralPath "$dataDir\library.json").Hash -eq $protectedHash) 'Invalid ownership cleanup touched library'
-    Set-Content -LiteralPath "$dataDir\.otoha-owned" -Value 'com.otoha.desktop' -Encoding ASCII -NoNewline
+    Set-Content -LiteralPath "$dataDir\.onkyou-owned" -Value 'com.onkyou.desktop' -Encoding ASCII -NoNewline
     Record-Step 'Invalid data ownership blocks uninstall before deleting files'
-    New-Item -ItemType Junction -Path "$dataDir\external-link" -Target 'C:\OtohaMedia' | Out-Null
+    New-Item -ItemType Junction -Path "$dataDir\external-link" -Target 'C:\OnKyouMedia' | Out-Null
     $uninstall = Start-Process -FilePath "$installDir\unins000.exe" -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$outputDir\uninstall.log`"" -Wait -PassThru -WindowStyle Hidden
     Assert-True ($uninstall.ExitCode -eq 0) 'Uninstall failed'
     for ($i = 0; $i -lt 30 -and (Test-Path -LiteralPath $installDir); $i++) { Start-Sleep -Milliseconds 500 }
@@ -68,7 +68,7 @@ try {
     Assert-True (-not (Test-Path -LiteralPath $installDir)) 'Program files remain after uninstall'
     Assert-True (-not (Test-Path -LiteralPath $registryKey)) 'Uninstall registration remains'
     Assert-True ((-not (Test-Path -LiteralPath $desktopLink)) -and (-not (Test-Path -LiteralPath $menuLink))) 'Shortcuts remain'
-    Assert-True ((Get-FileHash -LiteralPath 'C:\OtohaMedia\RJ123456 Test audio\01 test.wav').Hash -eq $mediaHash) 'External audio changed'
+    Assert-True ((Get-FileHash -LiteralPath 'C:\OnKyouMedia\RJ123456 Test audio\01 test.wav').Hash -eq $mediaHash) 'External audio changed'
     Record-Step 'Uninstall removes program, data, caches, shortcuts and registration; junction target and audio remain unchanged'
     @{ passed = $true; checks = $report; appDirectory = $installDir; dataDirectory = $dataDir } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$outputDir\result.json" -Encoding UTF8
 } catch {

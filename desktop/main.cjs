@@ -10,7 +10,7 @@ const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan
 const { SyncDaemonClient } = require('./sync-client.cjs');
 const { guiPipePath, acquireGuiLock } = require('./single-instance.cjs');
 
-const testMode = process.argv.includes('--test-mode') || process.env.OTOHA_TEST === '1';
+const testMode = process.argv.includes('--test-mode') || process.env.ONKYOU_TEST === '1';
 const startHidden = !testMode && process.argv.includes('--background');
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 const { dataDir } = prepareStorage({
@@ -19,7 +19,7 @@ const { dataDir } = prepareStorage({
   projectRoot: path.join(__dirname, '..'),
   localAppData: process.env.LOCALAPPDATA,
   testMode,
-  override: process.env.OTOHA_DATA_DIR,
+  override: process.env.ONKYOU_DATA_DIR,
 });
 
 // 所有应用数据集中存放，安装版卸载时可按归属标记完整清理。
@@ -28,14 +28,14 @@ app.setPath('userData', path.join(dataDir, 'chromium'));
 app.setPath('sessionData', path.join(dataDir, 'chromium'));
 app.setPath('crashDumps', path.join(dataDir, 'crashes'));
 app.setAppLogsPath(path.join(dataDir, 'logs'));
-app.setName('音羽');
-app.setAppUserModelId('com.otoha.desktop');
-protocol.registerSchemesAsPrivileged([{ scheme: 'oto-media', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }]);
+app.setName('音境');
+app.setAppUserModelId('com.onkyou.desktop');
+protocol.registerSchemesAsPrivileged([{ scheme: 'onkyou-media', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }]);
 
 const pageUrl = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
 let developmentUrl = null;
-if (process.env.OTOHA_DEV_URL) {
-  const parsed = new URL(process.env.OTOHA_DEV_URL);
+if (process.env.ONKYOU_DEV_URL) {
+  const parsed = new URL(process.env.ONKYOU_DEV_URL);
   if (!['http:', 'https:'].includes(parsed.protocol) || !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || parsed.username || parsed.password) throw new Error('开发服务器必须是本机地址。');
   developmentUrl = parsed.href;
 }
@@ -154,7 +154,7 @@ function startMainProcess() {
           height: 960,
           minWidth: 980,
           minHeight: 700,
-          title: '音羽 · 音声库',
+          title: '音境 · 音声库',
           frame: false,
           show: false,
           backgroundColor: '#1c161d',
@@ -181,7 +181,7 @@ function startMainProcess() {
         win.webContents.session.setPermissionCheckHandler(() => false);
         win.on('app-command', (_event, command) => {
           if (command === 'browser-backward' || command === 'browser-forward') {
-            win.webContents.send('otoha:navigate', command === 'browser-backward' ? 'back' : 'forward');
+            win.webContents.send('onkyou:navigate', command === 'browser-backward' ? 'back' : 'forward');
           }
         });
         win.once('ready-to-show', () => {
@@ -218,7 +218,7 @@ function startMainProcess() {
   }
 
   function registerIpc(initialized) {
-    const handle = (name, method) => ipcMain.handle(`otoha:${name}`, async (event, ...args) => {
+    const handle = (name, method) => ipcMain.handle(`onkyou:${name}`, async (event, ...args) => {
       trustedSender(event);
       await initialized;
       trustedSender(event);
@@ -305,10 +305,20 @@ function startMainProcess() {
     handle('getTrackSubtitles', (id, trackPath) => library.getTrackSubtitles(id, trackPath));
     handle('getSubtitle', (id, relative) => library.getSubtitle(id, relative));
     handle('updateWork', notifyDaemonAfter((id, patch) => library.updateWork(id, patch)));
-    handle('syncMetadata', notifyDaemonAfter(id => library.syncMetadata(id)));
+    handle('syncMetadata', notifyDaemonAfter((id, options) => library.syncMetadata(id, null, options)));
     handle('batchSyncMetadata', notifyDaemonAfter(() => library.batchSyncMetadata(progress => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('otoha:batchSyncProgress', progress);
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('onkyou:batchSyncProgress', progress);
     })));
+    handle('previewOrganize', (workIds, options) => library.previewOrganize(workIds, options));
+    handle('organizeWork', notifyDaemonAfter((id, options) => library.organizeWork(id, options)));
+    handle('batchOrganize', notifyDaemonAfter((workIds, options) => library.batchOrganize(workIds, options, progress => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('onkyou:batchOrganizeProgress', progress);
+    })));
+    handle('pickMoveRoot', async () => {
+      const chosen = await dialog.showOpenDialog(mainWindow, { title: '选择整理目标根目录', buttonLabel: '选择此目录', properties: ['openDirectory'] });
+      return chosen.canceled || !chosen.filePaths[0] ? null : chosen.filePaths[0];
+    });
+    handle('clearMetadataCache', () => library.clearMetadataCache());
     handle('openVideo', async (id, relative) => {
       await library.registeredPath(id, relative, ['video']);
       const entry = (await library.getEntries(id)).find(item => item.path === relative && item.type === 'video');
@@ -357,7 +367,7 @@ function startMainProcess() {
     handle('showInFolder', async (id, relative) => { const target = await library.pathToShow(id, relative); shell.showItemInFolder(target); });
     handle('openDLsite', async id => { await shell.openExternal(dlsiteUrl(id)); });
     handle('openCreatorProfile', async () => { await shell.openExternal(CREATOR_URL); });
-    ipcMain.on('otoha:windowControl', (event, action) => {
+    ipcMain.on('onkyou:windowControl', (event, action) => {
       try { trustedSender(event); } catch { return; }
       if (action === 'minimize') mainWindow.minimize();
       if (action === 'maximize') mainWindow.isMaximized() ? mainWindow.unmaximize() : mainWindow.maximize();
@@ -394,9 +404,34 @@ function startMainProcess() {
         const bounded = Math.max(size.width, size.height) > 768 ? image.resize(size.width >= size.height ? { width: 768 } : { height: 768 }) : image;
         return bounded.toJPEG(82);
       },
+      createSquareIconPng: async bytes => {
+        const image = nativeImage.createFromBuffer(bytes);
+        if (image.isEmpty()) throw new Error('无法解码封面图片。');
+        const size = image.getSize();
+        const width = Math.max(1, size.width);
+        const height = Math.max(1, size.height);
+        const scale = Math.min(256 / width, 256 / height);
+        const targetW = Math.max(1, Math.min(256, Math.round(width * scale)));
+        const targetH = Math.max(1, Math.min(256, Math.round(height * scale)));
+        const resized = image.resize({ width: targetW, height: targetH, quality: 'better' });
+        const actual = resized.getSize();
+        const srcBitmap = resized.toBitmap();
+        const canvas = Buffer.alloc(256 * 256 * 4, 0);
+        const ox = Math.floor((256 - actual.width) / 2);
+        const oy = Math.floor((256 - actual.height) / 2);
+        const rowBytes = actual.width * 4;
+        for (let row = 0; row < actual.height; row++) {
+          const srcOffset = row * rowBytes;
+          const dstOffset = ((oy + row) * 256 + ox) * 4;
+          if (srcOffset + rowBytes <= srcBitmap.length && dstOffset + rowBytes <= canvas.length) {
+            srcBitmap.copy(canvas, dstOffset, srcOffset, srcOffset + rowBytes);
+          }
+        }
+        return nativeImage.createFromBitmap(canvas, { width: 256, height: 256 }).toPNG();
+      },
     });
     const initialized = library.init();
-    protocol.handle('oto-media', async request => {
+    protocol.handle('onkyou-media', async request => {
       try { await initialized; return library.mediaResponse(request); }
       catch { return new Response('音声库初始化失败。', { status: 503 }); }
     });
@@ -412,7 +447,7 @@ function startMainProcess() {
     readyToQuit = true;
     markGuiReady();
     console.error(error);
-    if (!testMode) dialog.showErrorBox('音羽启动失败', `无法打开音声库：${error.message}\n请确认应用所在文件夹可写。`);
+    if (!testMode) dialog.showErrorBox('音境启动失败', `无法打开音声库：${error.message}\n请确认应用所在文件夹可写。`);
     app.exit(1);
   });
 

@@ -6,7 +6,10 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
 const { SUBTITLE, isSubtitleExtension, decodeTextBuffer, parseSubtitle, matchSubtitles } = require('./subtitles.cjs');
+const { DEFAULT_ORGANIZER, LOCALES, sanitizeOrganizerConfig, compileWorkName, applyFolderOperation } = require('./renamer.cjs');
+const { applyFolderIcon } = require('./folder-icon.cjs');
 
+const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
 const AUDIO = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma']);
 const VIDEO = new Set(['.mp4']);
 const IMAGE = new Set(['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.gif', '.bmp', '.avif']);
@@ -14,7 +17,7 @@ const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
 const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto' };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', organizer: structuredClone(DEFAULT_ORGANIZER) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
 const isPrivateIPv4 = value => {
@@ -119,10 +122,11 @@ async function walk(base, warnings = [], skipDirectories = []) {
       const absolute = path.join(directory, child.name);
       const rel = relative ? `${relative}/${child.name}` : child.name;
       if (child.isDirectory()) {
-        if (IGNORED.has(child.name.toLowerCase()) || skipped.has(canonical(absolute))) continue;
+        if (IGNORED.has(child.name.toLowerCase()) || child.name.includes('.__onkyou_moving_') || skipped.has(canonical(absolute))) continue;
         entries.push({ path: rel, name: child.name, parent: relative, type: 'folder', size: 0, extension: '', url: null });
         await visit(absolute, rel);
       } else if (child.isFile()) {
+        if (child.name.toLowerCase() === 'desktop.ini' || /^@folder-icon-.*\.ico$/i.test(child.name)) continue;
         const stat = await fsp.lstat(absolute).catch(() => null);
         if (!stat || stat.isSymbolicLink()) continue;
         const extension = path.extname(child.name).toLowerCase();
@@ -134,7 +138,7 @@ async function walk(base, warnings = [], skipDirectories = []) {
   return entries;
 }
 
-function mediaUrl(workId, relative) { return `oto-media://work/${workId}/${relative.split('/').map(encodeURIComponent).join('/')}`; }
+function mediaUrl(workId, relative) { return `onkyou-media://work/${workId}/${relative.split('/').map(encodeURIComponent).join('/')}`; }
 function chooseCover(entries, rjId) {
   const images = entries.filter(entry => entry.type === 'image');
   const rank = entry => {
@@ -150,11 +154,16 @@ class LibraryStore {
   constructor(dataDir, options = {}) {
     this.dataDir = path.resolve(dataDir);
     this.stateFile = path.join(this.dataDir, 'library.json');
+    this.metadataCacheFile = path.join(this.dataDir, 'metadata-cache.json');
     this.fetch = options.fetch || globalThis.fetch;
     this.createThumbnail = options.createThumbnail;
+    this.createSquareIconPng = options.createSquareIconPng;
+    this.setWinAttributes = options.setWinAttributes;
     this.readOnly = Boolean(options.readOnly);
     this.thumbnailJobs = new Map();
     this.thumbnailQueue = Promise.resolve();
+    this.metadataCache = null;
+    this.cacheWriteQueue = Promise.resolve();
     this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
     this.entries = new Map();
     this.writeQueue = Promise.resolve();
@@ -163,6 +172,10 @@ class LibraryStore {
 
   _applySavedState(saved) {
     if (!saved || !Array.isArray(saved.roots) || !Array.isArray(saved.works)) throw new Error('invalid data');
+    let organizer = structuredClone(DEFAULT_ORGANIZER);
+    try {
+      organizer = sanitizeOrganizerConfig(saved.settings?.organizer, DEFAULT_ORGANIZER);
+    } catch { /* 保留默认整理规则 */ }
     this.state = {
       ...this.state,
       ...saved,
@@ -174,6 +187,7 @@ class LibraryStore {
         libraryZoom: savedZoom(saved.settings?.libraryZoom),
         backgroundSync: Boolean(saved.settings?.backgroundSync),
         lanHost: savedLanHost(saved.settings?.lanHost),
+        organizer,
       },
       warnings: [],
     };
@@ -215,7 +229,7 @@ class LibraryStore {
 
   publicWork(work) {
     const copy = Object.fromEntries(Object.entries(work).filter(([key]) => !key.startsWith('_')));
-    copy.coverUrl = work._coverOverride || work._remoteCover ? `oto-media://cover/${work.id}?v=${work._coverVersion || 0}&thumb=1` : work._localCover ? `${mediaUrl(work.id, work._localCover)}?thumb=1` : null;
+    copy.coverUrl = work._coverOverride || work._remoteCover ? `onkyou-media://cover/${work.id}?v=${work._coverVersion || 0}&thumb=1` : work._localCover ? `${mediaUrl(work.id, work._localCover)}?thumb=1` : null;
     return copy;
   }
 
@@ -286,15 +300,27 @@ class LibraryStore {
     folder = path.resolve(folder);
     await safePath(folder);
     if (!(await fsp.stat(folder)).isDirectory()) throw new Error('请选择文件夹。');
-    if (this.state.roots.some(root => canonical(root.path) === canonical(folder))) return this.getLibrary();
-    this.state.roots.push({ id: idFor(folder), path: folder, name: path.basename(folder) || folder, addedAt: new Date().toISOString() });
-    return this.rescan();
+    const runAdd = async () => {
+      if (this.state.roots.some(root => canonical(root.path) === canonical(folder))) return this.getLibrary();
+      this.state.roots.push({ id: idFor(folder), path: folder, name: path.basename(folder) || folder, addedAt: new Date().toISOString() });
+      await this._performRescan();
+      if (!this.readOnly) await this.persist();
+      return this.getLibrary();
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runAdd);
+    return this.scanQueue;
   }
 
-  async removeRoot(id) {
-    this.state.roots = this.state.roots.filter(root => root.id !== id);
+  removeRoot(id) {
     // 只更新索引，绝不操作作品源文件。
-    return this.rescan();
+    const runRemove = async () => {
+      this.state.roots = this.state.roots.filter(root => root.id !== id);
+      await this._performRescan();
+      if (!this.readOnly) await this.persist();
+      return this.getLibrary();
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runRemove);
+    return this.scanQueue;
   }
 
   async _performRescan() {
@@ -344,7 +370,7 @@ class LibraryStore {
         const stat = await fsp.stat(workPath);
         const now = new Date().toISOString();
         const rjId = old?._rjOverride ? old.rjId : extractId(path.basename(workPath));
-        const work = { id, rootId: root.id, path: workPath, title: old?._titleOverride || old?.metadataStatus === 'synced' ? old.title : local.title, rjId, circle: old?.circle || local.circle, cvs: old?.cvs?.length ? old.cvs : local.cvs, tags: old?.tags || [], description: old?.description || '', coverUrl: null, audioCount: media.filter(entry => entry.type === 'audio').length, videoCount: media.filter(entry => entry.type === 'video').length, formats: [...new Set(media.map(entry => entry.extension.slice(1).toUpperCase()))].sort(), addedAt: old?.addedAt || now, modifiedAt: stat.mtime.toISOString(), favorite: old?.favorite || false, metadataStatus: old?.metadataStatus || 'local', ...(old?.lastPlayedAt ? { lastPlayedAt: old.lastPlayedAt } : {}), _localCover: chooseCover(files, rjId), _coverOverride: old?._coverOverride, _remoteCover: old?._remoteCover, _coverVersion: old?._coverVersion, _titleOverride: old?._titleOverride, _rjOverride: old?._rjOverride };
+        const work = { id, rootId: root.id, path: workPath, title: old?._titleOverride || old?.metadataStatus === 'synced' ? old.title : local.title, rjId, circle: old?.circle || local.circle, makerId: old?.makerId || '', seriesId: old?.seriesId || '', seriesName: old?.seriesName || '', releaseDate: old?.releaseDate || '', ageCategory: old?.ageCategory || '', cvs: old?.cvs?.length ? old.cvs : local.cvs, tags: old?.tags || [], description: old?.description || '', coverUrl: null, audioCount: media.filter(entry => entry.type === 'audio').length, videoCount: media.filter(entry => entry.type === 'video').length, formats: [...new Set(media.map(entry => entry.extension.slice(1).toUpperCase()))].sort(), addedAt: old?.addedAt || now, modifiedAt: stat.mtime.toISOString(), favorite: old?.favorite || false, metadataStatus: old?.metadataStatus || 'local', ...(old?.lastPlayedAt ? { lastPlayedAt: old.lastPlayedAt } : {}), _localCover: chooseCover(files, rjId), _coverOverride: old?._coverOverride, _remoteCover: old?._remoteCover, _coverVersion: old?._coverVersion, _titleOverride: old?._titleOverride, _rjOverride: old?._rjOverride };
         works.push(work);
         allEntries.set(id, files);
       }
@@ -359,7 +385,7 @@ class LibraryStore {
         for (const field of preservedFields) if (field in live) work[field] = live[field];
         if (live._titleOverride || live.metadataStatus === 'synced') work.title = live.title;
         if (live._rjOverride) work.rjId = live.rjId;
-        if (live.metadataStatus === 'synced') for (const field of ['circle', 'cvs', 'tags', 'description']) work[field] = live[field];
+        if (live.metadataStatus === 'synced') for (const field of ['circle', 'makerId', 'seriesId', 'seriesName', 'releaseDate', 'ageCategory', 'cvs', 'tags', 'description']) if (field in live) work[field] = live[field];
       }
     }
     this.state.works = works;
@@ -449,7 +475,7 @@ class LibraryStore {
     if ('rjId' in patch) {
       const value = patch.rjId === null ? null : typeof patch.rjId === 'string' ? patch.rjId.trim().toUpperCase() : '';
       if (value !== null && !/^(RJ|BJ|VJ)\d{6,10}$/.test(value)) throw new Error('请输入有效作品编号，例如 RJ123456。');
-      if (work.rjId !== value) { work._remoteCover = null; work.metadataStatus = 'local'; }
+      if (work.rjId !== value) { work._remoteCover = null; work.metadataStatus = 'local'; work.makerId = ''; work.seriesId = ''; work.seriesName = ''; work.releaseDate = ''; work.ageCategory = ''; }
       work.rjId = value; work._rjOverride = true;
     }
     if ('lastPlayedAt' in patch) { if (typeof patch.lastPlayedAt !== 'string' || !Number.isFinite(Date.parse(patch.lastPlayedAt))) throw new Error('播放时间无效。'); work.lastPlayedAt = new Date(patch.lastPlayedAt).toISOString(); }
@@ -479,6 +505,9 @@ class LibraryStore {
     if ('lanHost' in patch) {
       if (!validLanHost(patch.lanHost)) throw new Error('局域网监听地址无效。');
       updated.lanHost = patch.lanHost;
+    }
+    if ('organizer' in patch) {
+      updated.organizer = sanitizeOrganizerConfig(patch.organizer, updated.organizer);
     }
     if ('playback' in patch) {
       const item = patch.playback;
@@ -517,7 +546,7 @@ class LibraryStore {
 
   async resolveMedia(rawUrl) {
     const url = new URL(rawUrl);
-    if (url.protocol !== 'oto-media:' || url.username || url.password || url.port) throw new Error('无效媒体地址。');
+    if (url.protocol !== 'onkyou-media:' || url.username || url.password || url.port) throw new Error('无效媒体地址。');
     const segments = url.pathname.slice(1).split('/').map(segment => {
       const decoded = decodeURIComponent(segment);
       if (!decoded || decoded === '.' || decoded === '..' || /[\\/\0:]/.test(decoded)) throw new Error('无效媒体路径。');
@@ -608,6 +637,66 @@ class LibraryStore {
     } catch { return new Response('文件已移动、不可读取或不在音声库中。', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }); }
   }
 
+  async _loadMetadataCache() {
+    if (this.metadataCache) return this.metadataCache;
+    try {
+      const parsed = JSON.parse(await fsp.readFile(this.metadataCacheFile, 'utf8'));
+      this.metadataCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      this.metadataCache = {};
+    }
+    return this.metadataCache;
+  }
+
+  async _persistMetadataCache() {
+    if (this.readOnly || !this.metadataCache) return;
+    const keys = Object.keys(this.metadataCache);
+    if (keys.length > 5000) {
+      for (const oldKey of keys.slice(0, keys.length - 5000)) delete this.metadataCache[oldKey];
+    }
+    const content = JSON.stringify(this.metadataCache);
+    const write = async () => {
+      await fsp.mkdir(this.dataDir, { recursive: true });
+      const temporary = `${this.metadataCacheFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fsp.writeFile(temporary, content, 'utf8');
+        await fsp.rename(temporary, this.metadataCacheFile);
+      } finally {
+        await fsp.rm(temporary, { force: true }).catch(() => {});
+      }
+    };
+    this.cacheWriteQueue = this.cacheWriteQueue.catch(() => {}).then(write);
+    return this.cacheWriteQueue;
+  }
+
+  async clearMetadataCache() {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
+    this.metadataCache = {};
+    await this._persistMetadataCache();
+    return { cleared: true };
+  }
+
+  async _fetchDlsiteProduct(workno, locale) {
+    let product = null;
+    let lastError = null;
+    for (const url of [
+      `https://www.dlsite.com/maniax/api/=/product.json?workno=${workno}&locale=${locale}`,
+      `https://www.dlsite.com/maniax/product/info/ajax?product_id=${workno}`,
+    ]) {
+      try {
+        const bytes = await fetchBytes(this.fetch, url, 2 * 1024 * 1024);
+        product = parseProduct(JSON.parse(bytes.toString('utf8')), workno);
+        if (!product || !product.work_name) throw new Error('未找到作品资料');
+        break;
+      } catch (error) {
+        lastError = error;
+        product = null;
+      }
+    }
+    if (!product) throw lastError || new Error('未找到作品资料');
+    return product;
+  }
+
   async searchByTitle(work) {
     const local = parseFolderName(path.basename(work.path));
     if (local.title.length < 4 || local.title.length > 180) return null;
@@ -618,7 +707,7 @@ class LibraryStore {
     // 只检查首屏候选；有下一页时无法证明标题唯一，留给用户手工确认。
     if (Number(result.page_info?.count) > Number(result.page_info?.last_indice || 30)) return null;
     const matches = [];
-    for (const item of result.search_result.matchAll(/<li\b(?=[^>]*data-list_item_product_id="(RJ\d{6,10})")[^>]*>([\s\S]*?)(?=<li\b(?=[^>]*data-list_item_product_id=)|$)/gi)) {
+    for (const item of result.search_result.matchAll(/<li\b(?=[^>]*data-list_item_product_id="((?:RJ|BJ|VJ)\d{6,10})")[^>]*>([\s\S]*?)(?=<li\b(?=[^>]*data-list_item_product_id=)|$)/gi)) {
       const title = item[2].match(/<(?:dt|dd)\b[^>]*class="[^"]*\bwork_name\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*>([\s\S]*?)<\/a>/i)?.[1];
       const circle = item[2].match(/<dd\b[^>]*class="[^"]*\bmaker_name\b[^"]*"[^>]*>[\s\S]*?<a\b[^>]*>([\s\S]*?)<\/a>/i)?.[1];
       if (normalizedTitle(title) !== normalizedTitle(local.title)) continue;
@@ -634,24 +723,38 @@ class LibraryStore {
     this.batchRunning = true;
     const ids = this.state.works.map(work => work.id);
     const result = { total: ids.length, matched: 0, skipped: 0, failed: 0, failures: [] };
+    const interval = Number.isFinite(this.state.settings.organizer?.scraperSleepIntervalMs)
+      ? Math.max(0, Math.min(10000, this.state.settings.organizer.scraperSleepIntervalMs))
+      : 350;
     let lastRequestAt = 0;
     const pace = async () => {
-      const wait = Math.max(0, 350 - (Date.now() - lastRequestAt));
+      const wait = Math.max(0, interval - (Date.now() - lastRequestAt));
       if (wait) await new Promise(resolve => setTimeout(resolve, wait));
       lastRequestAt = Date.now();
     };
+    const cache = await this._loadMetadataCache();
+    const locale = LOCALES.includes(this.state.settings.organizer?.scraperLocale)
+      ? this.state.settings.organizer.scraperLocale
+      : 'ja_jp';
     try {
       for (const id of ids) {
         const work = this.state.works.find(item => item.id === id);
         try {
-          if (!work || work.metadataStatus === 'synced' || (work.rjId && !/^RJ\d{6,10}$/.test(work.rjId))) result.skipped++;
-          else if (work.rjId) { await pace(); await this.syncMetadata(id); result.matched++; }
-          else {
+          if (!work || work.metadataStatus === 'synced' || (work.rjId && !WORKNO_RE.test(work.rjId))) result.skipped++;
+          else if (work.rjId) {
+            if (!cache[`${work.rjId}:${locale}`]) await pace();
+            await this.syncMetadata(id, null, { useCache: true });
+            result.matched++;
+          } else {
             await pace();
             const candidate = await this.searchByTitle(work);
             if (!candidate) result.skipped++;
             else if (!this.state.works.includes(work) || work.rjId !== null) result.skipped++;
-            else { await pace(); await this.syncMetadata(id, candidate); result.matched++; }
+            else {
+              if (!cache[`${candidate.rjId}:${locale}`]) await pace();
+              await this.syncMetadata(id, candidate, { useCache: true });
+              result.matched++;
+            }
           }
         } catch (error) {
           result.failed++;
@@ -664,31 +767,62 @@ class LibraryStore {
     } finally { this.batchRunning = false; }
   }
 
-  async syncMetadata(id, candidate = null) {
+  async syncMetadata(id, candidate = null, options = {}) {
     if (this.readOnly) throw new Error('只读音声库不允许写入。');
     const work = this.work(id);
     const previousId = work.rjId;
-    const requestedId = candidate?.rjId || previousId;
+    const requestedId = String(candidate?.rjId || previousId || '').trim().toUpperCase();
     if (candidate && previousId !== null) throw new Error('作品关联在请求期间已更改，请重新匹配。');
-    if (!/^RJ\d{6,10}$/.test(requestedId || '')) throw new Error('请先关联有效的 RJ 编号；当前自动补全支持 DLsite 同人作品。');
+    if (!WORKNO_RE.test(requestedId)) throw new Error('请先关联有效的 RJ / BJ / VJ 编号。');
+    const org = { ...DEFAULT_ORGANIZER, ...(this.state.settings.organizer || {}) };
+    const locale = LOCALES.includes(options.locale) ? options.locale : (LOCALES.includes(org.scraperLocale) ? org.scraperLocale : 'ja_jp');
+    const cacheKey = `${requestedId}:${locale}`;
+    const cache = await this._loadMetadataCache();
+    const allowCache = options.forceRefresh !== true && (options.useCache === true || work.metadataStatus !== 'synced');
     const unchanged = () => work.rjId === previousId && this.state.works.includes(work);
     try {
-      let product;
-      let lastError;
-      for (const url of [`https://www.dlsite.com/maniax/api/=/product.json?workno=${requestedId}&locale=ja_JP`, `https://www.dlsite.com/maniax/product/info/ajax?product_id=${requestedId}`]) {
-        try {
-          const bytes = await fetchBytes(this.fetch, url, 2 * 1024 * 1024);
-          product = parseProduct(JSON.parse(bytes.toString('utf8')), requestedId);
-          if (!product || !product.work_name) throw new Error('未找到作品资料');
-          break;
-        } catch (error) { lastError = error; product = null; }
+      let parsedMeta = allowCache ? cache[cacheKey] || null : null;
+      if (!parsedMeta) {
+        const product = await this._fetchDlsiteProduct(requestedId, locale);
+        const origId = typeof product.translation_info?.original_workno === 'string'
+          ? product.translation_info.original_workno.trim().toUpperCase()
+          : '';
+        let originalProduct = null;
+        if (origId && origId !== requestedId && WORKNO_RE.test(origId)) {
+          originalProduct = await this._fetchDlsiteProduct(origId, locale).catch(() => null);
+        }
+        const circleSource = originalProduct || product;
+        const rawImage = product.image_main?.url || product.work_image?.main || product.work_image?.main_url || product.work_image_url || (typeof product.work_image === 'string' ? product.work_image : null) || product.image_main || product.main_image_url || '';
+        const directCvs = names(product.creaters?.voice_by || product.creators?.voice_by || product.voice_actor || product.cvs || product.voice_by);
+        const fallbackCvs = originalProduct ? names(originalProduct.creaters?.voice_by || originalProduct.creators?.voice_by || originalProduct.voice_actor || originalProduct.cvs || originalProduct.voice_by) : [];
+        const ageNum = Number(product.age_category);
+        parsedMeta = {
+          rjcode: requestedId,
+          workName: plain(product.work_name).slice(0, 1000),
+          circle: plain(circleSource.maker_name || circleSource.circle_name || circleSource.maker?.name || product.maker_name || product.circle_name || product.maker?.name || ''),
+          makerId: plain(circleSource.maker_id || product.maker_id || ''),
+          seriesId: plain(circleSource.series_id || product.series_id || ''),
+          seriesName: plain(circleSource.series_name || product.series_name || ''),
+          releaseDate: typeof product.regist_date === 'string' ? product.regist_date.slice(0, 10) : '',
+          ageCategory: ageNum === 1 ? 'GEN' : ageNum === 2 ? 'R15' : ageNum === 3 ? 'R18' : '',
+          cvs: directCvs.length ? directCvs : fallbackCvs,
+          tags: names(product.genres_replaced || product.genres || product.genre || product.tags),
+          description: plain(product.work_intro || product.description || product.work_description || product.intro_s || product.intro || '').slice(0, 30000),
+          imageUrl: typeof rawImage === 'string' ? rawImage : '',
+        };
       }
-      if (!product) throw lastError || new Error('未找到作品资料');
-      if (candidate && (normalizedTitle(product.work_name) !== normalizedTitle(candidate.title) || (candidate.circle && normalizedTitle(product.maker_name || product.circle_name || product.maker?.name) !== normalizedTitle(candidate.circle)))) throw new Error('搜索候选与作品名称或サークル不一致');
+
+      if (candidate && (normalizedTitle(parsedMeta.workName) !== normalizedTitle(candidate.title) || (candidate.circle && normalizedTitle(parsedMeta.circle) !== normalizedTitle(candidate.circle)))) {
+        throw new Error('搜索候选与作品名称或サークル不一致');
+      }
       if (!unchanged()) throw new Error('作品关联在请求期间已更改');
+
+      cache[cacheKey] = parsedMeta;
+      await this._persistMetadataCache().catch(() => {});
+
       let remoteCover = null;
       let coverFailed = false;
-      const imageUrl = product.image_main?.url || product.work_image?.main || product.work_image?.main_url || product.work_image_url || (typeof product.work_image === 'string' ? product.work_image : null) || product.image_main || product.main_image_url;
+      const imageUrl = parsedMeta.imageUrl;
       if (typeof imageUrl === 'string' && imageUrl) {
         try {
           const bytes = await fetchBytes(this.fetch, imageUrl.startsWith('//') ? `https:${imageUrl}` : imageUrl, 12 * 1024 * 1024);
@@ -700,28 +834,287 @@ class LibraryStore {
           await fsp.writeFile(path.join(this.dataDir, 'covers', remoteCover), bytes);
         } catch { coverFailed = true; remoteCover = null; }
       }
-      if (!unchanged()) throw new Error('作品关联在请求期间已更改');
-      if (candidate) { work.rjId = requestedId; work._rjOverride = true; }
-      if (!work._titleOverride) work.title = plain(product.work_name).slice(0, 1000);
-      work.circle = plain(product.maker_name || product.circle_name || product.maker?.name || '');
-      work.cvs = names(product.creaters?.voice_by || product.creators?.voice_by || product.voice_actor || product.cvs || product.voice_by);
-      work.tags = names(product.genres_replaced || product.genres || product.genre || product.tags);
-      work.description = plain(product.work_intro || product.description || product.work_description || product.intro_s || product.intro || '').slice(0, 30000);
-      if (remoteCover) { work._remoteCover = remoteCover; work._coverVersion = Date.now(); }
-      if (coverFailed) this.state.warnings = [...new Set([...this.state.warnings, `${work.rjId}：资料已更新，封面下载失败；仍可使用本地封面。`])];
-      work.metadataStatus = 'synced';
-      await this.persist();
-      return this.publicWork(work);
+      const stagedApply = async () => {
+        if (!unchanged()) throw new Error('作品关联在请求期间已更改');
+        if (candidate) { work.rjId = requestedId; work._rjOverride = true; }
+        if (!work._titleOverride) work.title = parsedMeta.workName;
+        work.circle = parsedMeta.circle;
+        work.makerId = parsedMeta.makerId;
+        work.seriesId = parsedMeta.seriesId;
+        work.seriesName = parsedMeta.seriesName;
+        work.releaseDate = parsedMeta.releaseDate;
+        work.ageCategory = parsedMeta.ageCategory;
+        work.cvs = parsedMeta.cvs;
+        work.tags = parsedMeta.tags;
+        work.description = parsedMeta.description;
+        if (remoteCover) { work._remoteCover = remoteCover; work._coverVersion = Date.now(); }
+        if (coverFailed) this.state.warnings = [...new Set([...this.state.warnings, `${work.rjId}：资料已更新，封面下载失败；仍可使用本地封面。`])];
+        work.metadataStatus = 'synced';
+        await this.persist();
+
+        if (!options.skipAutoOrganize && (org.autoRenameOnMatch || org.autoFolderIconOnMatch)) {
+          try {
+            const organized = await this._organizeWorkUnlocked(work.id, {
+              rename: Boolean(org.autoRenameOnMatch),
+              folderIcon: Boolean(org.autoFolderIconOnMatch),
+            });
+            return organized.work;
+          } catch (orgError) {
+            this.state.warnings = [...new Set([...this.state.warnings, `${work.rjId}：资料已匹配，但文件夹整理未完成：${orgError.message}`])];
+            await this.persist();
+          }
+        }
+        return this.publicWork(work);
+      };
+      this.scanQueue = this.scanQueue.catch(() => {}).then(stagedApply);
+      return await this.scanQueue;
     } catch (error) {
       if (!unchanged()) throw new Error('作品关联或音声库在请求期间已更改，请重新同步。');
       if (!candidate) { work.metadataStatus = 'error'; await this.persist(); }
       throw new Error(`DLsite 资料暂时无法获取，请稍后重试。${error.name === 'TimeoutError' || error.name === 'AbortError' ? '请求已超时。' : ''}`);
     }
   }
+
+  _coverBytesForWork(work) {
+    const customOrRemote = work._coverOverride || work._remoteCover;
+    if (customOrRemote && path.basename(customOrRemote) === customOrRemote) {
+      const file = path.join(this.dataDir, 'covers', customOrRemote);
+      if (fs.existsSync(file)) return fsp.readFile(file);
+    }
+    if (work._localCover) {
+      return safePath(work.path, work._localCover).then(file => fsp.readFile(file)).catch(() => null);
+    }
+    return Promise.resolve(null);
+  }
+
+  _computeTargetForWork(work, org, rename = true) {
+    if (!rename) return { targetPath: work.path, linkPath: null, willRename: false };
+    if (!work.rjId || !WORKNO_RE.test(work.rjId)) throw new Error('作品缺少有效的 RJ/BJ/VJ 编号。');
+    const compiled = compileWorkName(work, org, org.mode);
+    if (org.mode === 'RENAME') {
+      const targetPath = path.join(path.dirname(work.path), compiled.folderName);
+      return { targetPath, linkPath: null, willRename: canonical(targetPath) !== canonical(work.path) };
+    }
+    if (!org.moveRoot || !path.isAbsolute(org.moveRoot)) {
+      throw new Error('使用移动或链接模式时，请先在偏好设置中指定目标根目录。');
+    }
+    const targetDir = path.join(path.resolve(org.moveRoot), ...compiled.segments);
+    if (org.mode === 'LINK') {
+      return { targetPath: work.path, linkPath: path.join(targetDir, path.basename(work.path)), linkContainer: targetDir, willRename: true };
+    }
+    return { targetPath: targetDir, linkPath: null, willRename: canonical(targetDir) !== canonical(work.path) };
+  }
+
+  _resolveOrganizerConfig(overrideConfig) {
+    const base = { ...DEFAULT_ORGANIZER, ...(this.state.settings.organizer || {}) };
+    if (!overrideConfig || typeof overrideConfig !== 'object') return base;
+    return sanitizeOrganizerConfig({ ...base, ...overrideConfig }, base);
+  }
+
+  async previewOrganize(workIds = null, options = {}) {
+    const org = this._resolveOrganizerConfig(options.config);
+    const doRename = options.rename !== undefined ? Boolean(options.rename) : true;
+    const doIcon = options.folderIcon !== undefined ? Boolean(options.folderIcon) : Boolean(org.makeFolderIcon);
+    const targets = Array.isArray(workIds)
+      ? workIds.map(id => this.state.works.find(w => w.id === id)).filter(Boolean)
+      : this.state.works;
+    const items = [];
+    for (const work of targets) {
+      if (!work.rjId || !WORKNO_RE.test(work.rjId)) {
+        items.push({ workId: work.id, title: work.title, rjId: work.rjId, currentPath: work.path, targetPath: work.path, mode: org.mode, willRename: false, willWriteIcon: false, status: 'skip', reason: '缺少有效 RJ/BJ/VJ 编号' });
+        continue;
+      }
+      let plan;
+      try {
+        plan = this._computeTargetForWork(work, org, doRename);
+      } catch (error) {
+        items.push({ workId: work.id, title: work.title, rjId: work.rjId, currentPath: work.path, targetPath: work.path, mode: org.mode, willRename: false, willWriteIcon: false, status: 'skip', reason: error.message });
+        continue;
+      }
+      const displayTarget = org.mode === 'LINK' ? (plan.linkPath || work.path) : plan.targetPath;
+      let conflict = false;
+      if (doRename && plan.willRename) {
+        try {
+          await fsp.lstat(displayTarget);
+          if (org.mode === 'LINK') {
+            const realTarget = await fsp.realpath(displayTarget).catch(() => null);
+            const realSrc = await fsp.realpath(work.path).catch(() => null);
+            if (!realTarget || !realSrc || canonical(realTarget) !== canonical(realSrc)) conflict = true;
+          } else {
+            conflict = true;
+          }
+        } catch (err) {
+          if (!err || err.code !== 'ENOENT') conflict = true;
+        }
+      }
+      const hasCover = Boolean(work._coverOverride || work._remoteCover || work._localCover);
+      const willWriteIcon = doIcon && hasCover;
+      const status = conflict ? 'conflict' : (plan.willRename || willWriteIcon ? 'ready' : 'unchanged');
+      items.push({
+        workId: work.id,
+        title: work.title,
+        rjId: work.rjId,
+        currentPath: work.path,
+        targetPath: displayTarget,
+        mode: org.mode,
+        willRename: plan.willRename && !conflict,
+        willWriteIcon: willWriteIcon && !conflict,
+        status,
+        reason: conflict ? '目标路径已存在' : status === 'unchanged' ? '无需变更' : '',
+      });
+    }
+    return items;
+  }
+
+  async organizeWork(id, options = {}) {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
+    const runTask = () => this._organizeWorkUnlocked(id, options);
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runTask);
+    return this.scanQueue;
+  }
+
+  async _organizeWorkUnlocked(id, options = {}) {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
+    const org = this._resolveOrganizerConfig(options.config);
+    const doRename = options.rename !== undefined ? Boolean(options.rename) : true;
+    const doIcon = options.folderIcon !== undefined ? Boolean(options.folderIcon) : Boolean(org.makeFolderIcon);
+    const work = this.work(id);
+    const previousId = work.id;
+    const plan = this._computeTargetForWork(work, org, doRename);
+
+    let opResult = { changed: false, targetPath: work.path, linked: false };
+    if (doRename) {
+      const destArg = org.mode === 'LINK' ? plan.linkContainer : plan.targetPath;
+      opResult = await applyFolderOperation({ srcPath: work.path, destPath: destArg, mode: org.mode });
+    }
+
+    if (doRename && (org.mode === 'RENAME' || org.mode === 'MOVE') && opResult.changed) {
+      const oldPath = work.path;
+      const newPath = opResult.targetPath;
+      const newId = idFor(newPath);
+      const exactRoot = this.state.roots.find(root => canonical(root.path) === canonical(oldPath));
+      if (exactRoot) {
+        if (org.mode === 'RENAME') {
+          exactRoot.path = newPath;
+          exactRoot.name = path.basename(newPath) || newPath;
+          exactRoot.id = idFor(newPath);
+        } else if (org.mode === 'MOVE') {
+          this.state.roots = this.state.roots.filter(root => root !== exactRoot);
+        }
+      }
+      const existingRoot = this.state.roots.find(root => within(root.path, newPath));
+      if (existingRoot) {
+        work.rootId = existingRoot.id;
+      } else if (org.mode === 'MOVE' && org.moveRoot && within(org.moveRoot, newPath)) {
+        const resolvedMoveRoot = path.resolve(org.moveRoot);
+        const moveRootId = idFor(resolvedMoveRoot);
+        if (!this.state.roots.some(root => root.id === moveRootId)) {
+          this.state.roots.push({
+            id: moveRootId,
+            path: resolvedMoveRoot,
+            name: path.basename(resolvedMoveRoot) || resolvedMoveRoot,
+            addedAt: new Date().toISOString(),
+          });
+        }
+        work.rootId = moveRootId;
+      }
+      work.path = newPath;
+      if (newId !== previousId) {
+        work.id = newId;
+        const oldEntries = this.entries.get(previousId) || [];
+        this.entries.delete(previousId);
+        this.entries.set(newId, oldEntries.map(entry => ({
+          ...entry,
+          url: ['audio', 'video', 'image'].includes(entry.type) ? mediaUrl(newId, entry.path) : null,
+        })));
+        for (const playlist of this.state.playlists) {
+          if (playlist.workIds.includes(previousId)) {
+            playlist.workIds = [...new Set(playlist.workIds.map(wid => (wid === previousId ? newId : wid)))];
+            playlist.updatedAt = new Date().toISOString();
+          }
+        }
+        if (this.state.settings.playback?.workId === previousId) {
+          this.state.settings.playback.workId = newId;
+        }
+      }
+      // 磁盘目录已实际变更，先持久化新索引再写入文件夹图标，防止后续图标解码失败造成状态撕裂。
+      await this.persist();
+    }
+
+    let iconWritten = false;
+    if (doIcon) {
+      const coverBytes = await this._coverBytesForWork(work);
+      if (coverBytes) {
+        await applyFolderIcon({
+          workDir: work.path,
+          workno: work.rjId,
+          coverBytes,
+          removeJpgFile: org.removeJpgFile,
+          createSquarePng: this.createSquareIconPng,
+          setWinAttributes: this.setWinAttributes,
+        });
+        iconWritten = true;
+      }
+    }
+
+    if (!opResult.changed) await this.persist();
+    return {
+      work: this.publicWork(work),
+      previousId,
+      renamed: Boolean(opResult.changed && org.mode !== 'LINK'),
+      linked: Boolean(opResult.linked && opResult.changed),
+      iconWritten,
+      targetPath: org.mode === 'LINK' ? opResult.targetPath : work.path,
+    };
+  }
+
+  async batchOrganize(workIds = null, options = {}, onProgress = () => {}) {
+    if (this.batchOrganizeRunning) throw new Error('批量整理正在进行。');
+    this.batchOrganizeRunning = true;
+    const runBatch = async () => {
+      const ids = Array.isArray(workIds) ? [...workIds] : this.state.works.map(w => w.id);
+      const result = { total: ids.length, renamed: 0, linked: 0, iconWritten: 0, skipped: 0, failed: 0, failures: [], idMap: {} };
+      let processed = 0;
+      for (const id of ids) {
+        const work = this.state.works.find(item => item.id === id);
+        if (!work || !work.rjId || !WORKNO_RE.test(work.rjId)) {
+          result.skipped++;
+        } else {
+          try {
+            const single = await this._organizeWorkUnlocked(work.id, options);
+            result.idMap[id] = single.work.id;
+            if (single.renamed) result.renamed++;
+            if (single.linked) result.linked++;
+            if (single.iconWritten) result.iconWritten++;
+            if (!single.renamed && !single.linked && !single.iconWritten) result.skipped++;
+          } catch (error) {
+            if (error && error.code === 'EEXIST') {
+              result.skipped++;
+              result.failures.push(`${work.title}：${error.message}`);
+            } else {
+              result.failed++;
+              result.failures.push(`${work.title}：${error.message}`);
+            }
+          }
+        }
+        processed++;
+        try {
+          onProgress({ processed, total: result.total, renamed: result.renamed, iconWritten: result.iconWritten, skipped: result.skipped, failed: result.failed });
+        } catch { /* ignore */ }
+      }
+      return result;
+    };
+    try {
+      this.scanQueue = this.scanQueue.catch(() => {}).then(runBatch);
+      return await this.scanQueue;
+    } finally {
+      this.batchOrganizeRunning = false;
+    }
+  }
 }
 
 function dlsiteUrl(rjId) {
-  if (typeof rjId !== 'string' || !/^RJ\d{6,10}$/i.test(rjId)) throw new Error('DLsite 作品编号无效。');
+  if (typeof rjId !== 'string' || !/^(?:RJ|BJ|VJ)\d{6,10}$/i.test(rjId)) throw new Error('DLsite 作品编号无效。');
   return `https://www.dlsite.com/maniax/work/=/product_id/${rjId.toUpperCase()}.html`;
 }
 function trustedUrl(value) {
@@ -774,4 +1167,4 @@ function imageExtension(bytes) {
   return null;
 }
 
-module.exports = { LibraryStore, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName };
+module.exports = { LibraryStore, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName };

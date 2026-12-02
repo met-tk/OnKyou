@@ -9,10 +9,10 @@ const { LibraryStore, mediaUrl, dlsiteUrl, trustedUrl, within, parseFolderName }
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
 
 async function fixture(t, options = {}) {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-test-'));
   t.after(() => {
     assert.equal(path.dirname(path.resolve(directory)), path.resolve(os.tmpdir()));
-    assert.ok(path.basename(directory).startsWith('otoha-test-'));
+    assert.ok(path.basename(directory).startsWith('onkyou-test-'));
     return fs.rm(directory, { recursive: true, force: true });
   });
   const root = path.join(directory, '音声');
@@ -80,7 +80,7 @@ test('收藏、手工信息、封面与播放位置跨重启保存；移出根�
   assert.equal(library.works[0].favorite, true);
   assert.equal(library.works[0].title, '我的雨夜');
   assert.equal(library.works[0].rjId, 'RJ654321');
-  assert.match(library.works[0].coverUrl, /^oto-media:\/\/cover\//);
+  assert.match(library.works[0].coverUrl, /^onkyou-media:\/\/cover\//);
   assert.equal(library.settings.playback.currentTime, 12.5);
   assert.equal(library.settings.volume, 0.42);
   assert.equal(library.settings.theme, 'light-pink');
@@ -143,7 +143,7 @@ test('媒体请求只能访问登记的音频与图片，支持 Range 与 HEAD',
   await assert.rejects(store.resolveMedia(mediaUrl(work.id, 'readme.txt')), /未登记/);
   await write('RJ123456/late.mp3');
   await assert.rejects(store.resolveMedia(mediaUrl(work.id, 'late.mp3')), /未登记/);
-  await assert.rejects(store.resolveMedia(`oto-media://work/${work.id}/%2e%2e%2fsecret.txt`), /无效媒体路径/);
+  await assert.rejects(store.resolveMedia(`onkyou-media://work/${work.id}/%2e%2e%2fsecret.txt`), /无效媒体路径/);
   const url = mediaUrl(work.id, '01.mp3');
   const response = await store.mediaResponse(new Request(url, { headers: { Range: 'bytes=2-5' } }));
   assert.equal(response.status, 206);
@@ -294,7 +294,7 @@ test('DLsite JSON 数组资料、可信封面和手工标题共存', async t => 
   assert.deepEqual(updated.tags, ['癒し']);
   assert.equal(updated.description, '雨音\n深呼吸');
   assert.equal(updated.metadataStatus, 'synced');
-  assert.match(updated.coverUrl, /^oto-media:\/\/cover/);
+  assert.match(updated.coverUrl, /^onkyou-media:\/\/cover/);
   assert.equal(calls.length, 2);
   const media = await store.mediaResponse(new Request(updated.coverUrl));
   assert.equal(media.status, 200);
@@ -444,4 +444,74 @@ test('常驻同步与局域网监听设置校验并跨重启保存', async t => 
   const state = await reloaded.init();
   assert.equal(state.settings.backgroundSync, true);
   assert.equal(state.settings.lanHost, '192.168.1.25');
+});
+
+test('DLsite 匹配支持 BJ/VJ、多语言、翻译版原版回溯与本地元数据缓存', async t => {
+  const calls = [];
+  const { root, write, store } = await fixture(t, {
+    fetch: async url => {
+      calls.push(url);
+      if (url.includes('workno=BJ445566')) {
+        return Response.json([{
+          product_id: 'BJ445566',
+          work_name: '翻译作品',
+          maker_id: 'RG_TR',
+          maker_name: '翻译社团',
+          regist_date: '2026-05-01 00:00:00',
+          age_category: 2,
+          translation_info: { original_workno: 'RJ112233' },
+          genres: [{ name: '音声' }],
+        }]);
+      }
+      if (url.includes('workno=RJ112233')) {
+        return Response.json([{
+          product_id: 'RJ112233',
+          work_name: '原版作品',
+          maker_id: 'RG99887',
+          maker_name: '原版社团',
+          series_id: 'SRI0000000123',
+          series_name: '深夜系列',
+          creaters: { voice_by: [{ name: '原版声优' }] },
+        }]);
+      }
+      if (url.includes('workno=VJ778899')) {
+        return Response.json([{
+          product_id: 'VJ778899',
+          work_name: '影像作品',
+          maker_id: 'RG55555',
+          maker_name: '影像社团',
+          regist_date: '2025-02-03',
+          age_category: 3,
+        }]);
+      }
+      throw new Error(`unexpected url ${url}`);
+    },
+  });
+  await write('BJ445566/01.mp3');
+  await write('VJ778899/01.mp3');
+  await store.saveSettings({ organizer: { scraperLocale: 'zh_cn' } });
+  const lib = await store.addRoot(root);
+  const bjWork = lib.works.find(w => w.rjId === 'BJ445566');
+  const vjWork = lib.works.find(w => w.rjId === 'VJ778899');
+
+  const syncedBj = await store.syncMetadata(bjWork.id);
+  assert.equal(syncedBj.circle, '原版社团');
+  assert.equal(syncedBj.makerId, 'RG99887');
+  assert.equal(syncedBj.seriesName, '深夜系列');
+  assert.equal(syncedBj.releaseDate, '2026-05-01');
+  assert.equal(syncedBj.ageCategory, 'R15');
+  assert.deepEqual(syncedBj.cvs, ['原版声优']);
+  assert.ok(calls.some(u => u.includes('locale=zh_cn')));
+
+  const callCountAfterBj = calls.length;
+  // 命中缓存时不再发起网络请求
+  const cachedBj = await store.syncMetadata(bjWork.id, null, { useCache: true });
+  assert.equal(cachedBj.seriesName, '深夜系列');
+  assert.equal(calls.length, callCountAfterBj);
+
+  const syncedVj = await store.syncMetadata(vjWork.id);
+  assert.equal(syncedVj.ageCategory, 'R18');
+  assert.equal(dlsiteUrl('vj778899'), 'https://www.dlsite.com/maniax/work/=/product_id/VJ778899.html');
+
+  await store.clearMetadataCache();
 });

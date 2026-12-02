@@ -1,8 +1,10 @@
-package app.otoha.mobile;
+package app.onkyou.mobile;
 
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Handler;
@@ -31,6 +33,7 @@ import com.google.zxing.client.android.Intents;
 import com.journeyapps.barcodescanner.ScanIntentResult;
 import com.journeyapps.barcodescanner.ScanOptions;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -45,26 +48,31 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
+import okhttp3.HttpUrl;
 import okhttp3.Response;
 
-@CapacitorPlugin(name = "OtohaMobile")
+@CapacitorPlugin(name = "OnKyouMobile")
 @OptIn(markerClass = UnstableApi.class)
-public final class OtohaMobilePlugin extends Plugin {
+public final class OnKyouMobilePlugin extends Plugin {
     private static final String CREATOR_URL = "https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0";
     private static final long MAX_IMAGE_BYTES = 16_000_000L;
     private static final long MAX_IMAGE_CACHE_BYTES = 128_000_000L;
     private static final long REDISCOVER_COOLDOWN_MS = 5_000L;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
+    private final ExecutorService syncIo = Executors.newSingleThreadExecutor();
     private final Object coverCacheLock = new Object();
     private final Object rediscoverLock = new Object();
     private long lastRediscoverAttemptMs = -REDISCOVER_COOLDOWN_MS;
     private long pairingEpoch = 0L;
+    private final AtomicLong playEpoch = new AtomicLong(0L);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ListenableFuture<MediaController> controllerFuture;
     private MediaController controller;
     private LanClient activeClient;
     private String activeClientKey;
+    private LocalLibraryStore localStore;
     private final Player.Listener playerListener = new Player.Listener() {
         @Override public void onEvents(Player player, Player.Events events) { emitPlayback(); }
     };
@@ -77,6 +85,7 @@ public final class OtohaMobilePlugin extends Plugin {
     };
 
     @Override public void load() {
+        localStore = new LocalLibraryStore(getContext());
         PlaybackService.setSleepListener(this::emitPlayback);
         handler.postDelayed(playbackTick, 1000);
     }
@@ -86,6 +95,7 @@ public final class OtohaMobilePlugin extends Plugin {
         handler.removeCallbacks(playbackTick);
         releaseController();
         io.shutdown();
+        syncIo.shutdown();
         super.handleOnDestroy();
     }
 
@@ -95,7 +105,9 @@ public final class OtohaMobilePlugin extends Plugin {
             call.reject("Invalid system bar color"); return;
         }
         handler.post(() -> {
-            ((MainActivity) getActivity()).setSystemBarBackground(Color.parseColor(color));
+            Activity activity = getActivity();
+            if (!(activity instanceof MainActivity)) { call.reject("界面已关闭"); return; }
+            ((MainActivity) activity).setSystemBarBackground(Color.parseColor(color));
             call.resolve();
         });
     }
@@ -119,7 +131,7 @@ public final class OtohaMobilePlugin extends Plugin {
             call.resolve(new JSObject().put("value", scanned.getContents()));
         } else if (scanned.getOriginalIntent() != null &&
                 scanned.getOriginalIntent().getBooleanExtra(Intents.Scan.MISSING_CAMERA_PERMISSION, false)) {
-            call.reject("相机权限未开启。请在系统设置中允许音羽使用相机，或粘贴配对内容。");
+            call.reject("相机权限未开启。请在系统设置中允许音境使用相机，或粘贴配对内容。");
         } else {
             call.reject("cancelled");
         }
@@ -127,7 +139,7 @@ public final class OtohaMobilePlugin extends Plugin {
 
     @PluginMethod public void pair(PluginCall call) {
         String qr = call.getString("qr");
-        String suppliedName = call.getString("deviceName", "Android 音羽");
+        String suppliedName = call.getString("deviceName", "Android 音境");
         final String deviceName = suppliedName.length() > 64 ? suppliedName.substring(0, 64) : suppliedName;
         if (qr == null) { call.reject("请扫描电脑上的配对二维码"); return; }
         io.execute(() -> {
@@ -146,11 +158,7 @@ public final class OtohaMobilePlugin extends Plugin {
                     activeClientKey = null;
                     new PairingStore(getContext()).save(pairing);
                 }
-                handler.post(() -> {
-                    releaseController();
-                    getContext().stopService(new Intent(getContext(), PlaybackService.class));
-                    call.resolve(publicPairing(pairing));
-                });
+                handler.post(() -> call.resolve(publicPairing(pairing)));
             } catch (Exception failure) { call.reject(failure.getMessage()); }
         });
     }
@@ -162,33 +170,66 @@ public final class OtohaMobilePlugin extends Plugin {
 
     @PluginMethod public void disconnect(PluginCall call) {
         handler.post(() -> {
-            PlaybackService.clearSleep();
-            if (controller != null) { controller.stop(); controller.clearMediaItems(); }
-            releaseController();
-            getContext().stopService(new Intent(getContext(), PlaybackService.class));
+            String currentSource = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE)
+                    .getString("playSource", "local");
+            if ("lan".equals(currentSource)) {
+                playEpoch.incrementAndGet();
+                PlaybackService.clearSleep();
+                if (controller != null) { controller.stop(); controller.clearMediaItems(); }
+            }
             synchronized (this) {
                 pairingEpoch++;
                 activeClient = null;
                 activeClientKey = null;
                 new PairingStore(getContext()).clear();
             }
+            emitPlayback();
             call.resolve();
         });
     }
 
     @PluginMethod public void minimize(PluginCall call) {
         handler.post(() -> {
-            getActivity().moveTaskToBack(true);
+            Activity activity = getActivity();
+            if (activity != null) activity.moveTaskToBack(true);
             call.resolve();
         });
     }
 
     @PluginMethod public void openCreatorProfile(PluginCall call) {
+        openWhitelistedExternal(call, CREATOR_URL);
+    }
+
+    @PluginMethod public void openExternalUrl(PluginCall call) {
+        String url = call.getString("url", "");
+        openWhitelistedExternal(call, url);
+    }
+
+    private void openWhitelistedExternal(PluginCall call, String url) {
+        HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
+        boolean allowed = false;
+        if (parsed != null && "https".equalsIgnoreCase(parsed.scheme())
+                && parsed.username().isEmpty() && parsed.password().isEmpty()) {
+            String host = parsed.host().toLowerCase(java.util.Locale.ROOT);
+            String path = parsed.encodedPath();
+            if ("www.dlsite.com".equals(host) && path.startsWith("/")) {
+                allowed = true;
+            } else if ("space.bilibili.com".equals(host)
+                    && ("/24340298".equals(path) || path.startsWith("/24340298/"))) {
+                allowed = true;
+            }
+        }
+        if (!allowed) {
+            call.reject("不允许打开非白名单外部链接");
+            return;
+        }
         handler.post(() -> {
             try {
-                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(CREATOR_URL));
+                Activity activity = getActivity();
+                if (activity == null) { call.reject("界面未就绪"); return; }
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(parsed.toString()));
                 intent.addCategory(Intent.CATEGORY_BROWSABLE);
-                getActivity().startActivity(intent);
+                activity.startActivity(intent);
                 call.resolve();
             } catch (Exception failure) {
                 call.reject("无法打开外部浏览器：" + failure.getMessage());
@@ -210,6 +251,10 @@ public final class OtohaMobilePlugin extends Plugin {
     @PluginMethod public void image(PluginCall call) {
         String path = call.getString("path");
         String revision = call.getString("revision", "0");
+        if (path != null && path.startsWith("local://")) {
+            localImage(call);
+            return;
+        }
         if (!LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+(?:/thumb)?)$")) { call.reject("无效的图片地址"); return; }
         if (revision.length() > 128) { call.reject("无效的音声库版本"); return; }
         io.execute(() -> {
@@ -222,43 +267,87 @@ public final class OtohaMobilePlugin extends Plugin {
     @PluginMethod public void play(PluginCall call) {
         JSArray tracks = call.getArray("tracks");
         Integer selected = call.getInt("index");
+        String callSource = call.getString("source", "");
         if (tracks == null || tracks.length() == 0 || tracks.length() > 1000 || selected == null || selected < 0 || selected >= tracks.length()) {
             call.reject("播放队列无效"); return;
         }
+        final long requestPlayEpoch = playEpoch.incrementAndGet();
         io.execute(() -> {
             try {
-                LanClient client = pairedClient();
+                if (playEpoch.get() != requestPlayEpoch) { call.resolve(); return; }
                 JSONObject first = tracks.getJSONObject(selected);
-                String coverPath = first.optString("coverPath", "");
+                String firstPath = first.optString("path", "");
+                String source = !callSource.isEmpty() ? callSource : first.optString("source", "");
+                if (source.isEmpty()) source = firstPath.startsWith("local://") ? "local" : "lan";
+                boolean isLocal = "local".equals(source);
+
+                LanClient client = isLocal ? null : pairedClient();
+                String requestedCoverPath = first.optString("coverPath", "");
+                String validCoverPath = "";
                 Uri artwork = null;
-                if (LanClient.validPath(coverPath) && coverPath.endsWith("/cover")) {
-                    try { artwork = Uri.fromFile(cacheImage(coverPath, call.getString("revision", "0"))); }
-                    catch (Exception ignored) { /* Playback must work without artwork. */ }
+                if (!requestedCoverPath.isEmpty()) {
+                    try {
+                        if (isLocal && requestedCoverPath.startsWith("local://cover/")) {
+                            artwork = Uri.fromFile(localStore.getImageFile(requestedCoverPath, true));
+                            validCoverPath = requestedCoverPath;
+                        } else if (!isLocal && LanClient.validPath(requestedCoverPath) && requestedCoverPath.endsWith("/cover")) {
+                            artwork = Uri.fromFile(cacheImage(requestedCoverPath, call.getString("revision", "0")));
+                            validCoverPath = requestedCoverPath;
+                        }
+                    } catch (Exception ignored) { /* Playback must work without artwork. */ }
                 }
+
                 List<MediaItem> items = new ArrayList<>();
                 for (int index = 0; index < tracks.length(); index++) {
                     JSONObject track = tracks.getJSONObject(index);
                     String workId = track.getString("workId");
                     String entryId = track.getString("entryId");
-                    String path = track.getString("path");
-                    if (!path.equals("/v1/works/" + workId + "/tracks/" + entryId) || !LanClient.validPath(path)) throw new IllegalArgumentException("播放地址无效");
+                    Uri mediaUri;
+                    if (isLocal) {
+                        LocalLibraryStore.MediaResolution res = localStore.resolveTrack(workId, entryId);
+                        mediaUri = res.uri;
+                        if (artwork == null && index == selected && res.coverToken != null) {
+                            try {
+                                artwork = Uri.fromFile(localStore.getImageFile(res.coverToken, true));
+                                validCoverPath = res.coverToken;
+                            } catch (Exception ignored) {}
+                        }
+                    } else {
+                        String path = track.getString("path");
+                        if (!path.equals("/v1/works/" + workId + "/tracks/" + entryId) || !LanClient.validPath(path)) {
+                            throw new IllegalArgumentException("播放地址无效");
+                        }
+                        mediaUri = Uri.parse(client.url(path));
+                    }
+
                     MediaMetadata.Builder metadata = new MediaMetadata.Builder()
                             .setTitle(track.optString("title", "音轨"))
-                            .setArtist(track.optString("artist", "音羽"));
+                            .setArtist(track.optString("artist", "音境"));
                     if (artwork != null) metadata.setArtworkUri(artwork);
                     items.add(new MediaItem.Builder()
                             .setMediaId(workId + ":" + entryId)
-                            .setUri(client.url(path))
+                            .setUri(mediaUri)
                             .setMediaMetadata(metadata.build())
                             .build());
                 }
-                long saved = getContext().getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE)
-                        .getLong("position:" + items.get(selected).mediaId, 0);
+
+                if (playEpoch.get() != requestPlayEpoch) { call.resolve(); return; }
+                if (isLocal) {
+                    localStore.recordWorkPlayed(first.getString("workId"));
+                }
+
+                SharedPreferences prefs = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
+                long saved = prefs.getLong("position:" + items.get(selected).mediaId, 0);
                 Long position = call.getLong("positionMs");
                 long start = position == null ? saved : Math.max(0, position);
-                getContext().getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE).edit()
-                        .putString("coverPath", coverPath).apply();
+                final String finalCoverPath = validCoverPath;
+
                 withController(call, media -> {
+                    if (playEpoch.get() != requestPlayEpoch) { call.resolve(); return; }
+                    prefs.edit()
+                            .putString("coverPath", finalCoverPath)
+                            .putString("playSource", isLocal ? "local" : "lan")
+                            .apply();
                     media.setMediaItems(items, selected, start);
                     media.prepare();
                     media.play();
@@ -270,14 +359,51 @@ public final class OtohaMobilePlugin extends Plugin {
     }
 
     @PluginMethod public void openVideo(PluginCall call) {
-        String path = call.getString("path");
-        if (path == null || !path.matches("/v1/works/[A-Za-z0-9_-]+/videos/[A-Za-z0-9_-]+")) {
-            call.reject("视频地址无效"); return;
-        }
-        if (new PairingStore(getContext()).load() == null) { call.reject("请先与电脑配对"); return; }
+        String source = call.getString("source", "");
+        String path = call.getString("path", "");
+        String workId = call.getString("workId", "");
+        String entryId = call.getString("entryId", "");
         String title = call.getString("title", "视频");
         if (title.length() > 200) title = title.substring(0, 200);
         final String videoTitle = title;
+
+        boolean isLocal = "local".equals(source) || path.startsWith("local://video/");
+        if (isLocal) {
+            if ((workId.isEmpty() || entryId.isEmpty()) && path.startsWith("local://video/")) {
+                String rest = path.substring("local://video/".length());
+                int slash = rest.indexOf('/');
+                if (slash > 0 && slash < rest.length() - 1) {
+                    workId = rest.substring(0, slash);
+                    entryId = rest.substring(slash + 1);
+                }
+            }
+            final String wid = workId;
+            final String eid = entryId;
+            io.execute(() -> {
+                try {
+                    LocalLibraryStore.MediaResolution res = localStore.resolveVideo(wid, eid);
+                    localStore.recordWorkPlayed(wid);
+                    handler.post(() -> {
+                        try {
+                            if (controller != null) controller.pause();
+                            Intent intent = new Intent(getContext(), VideoActivity.class);
+                            intent.putExtra(VideoActivity.EXTRA_URI, res.uri.toString());
+                            intent.putExtra(VideoActivity.EXTRA_TITLE, videoTitle);
+                            getActivity().startActivity(intent);
+                            call.resolve();
+                        } catch (Exception failure) { call.reject("无法打开视频播放器：" + failure.getMessage()); }
+                    });
+                } catch (Exception failure) {
+                    call.reject(failure.getMessage());
+                }
+            });
+            return;
+        }
+
+        if (!path.matches("/v1/works/[A-Za-z0-9_-]+/videos/[A-Za-z0-9_-]+")) {
+            call.reject("视频地址无效"); return;
+        }
+        if (new PairingStore(getContext()).load() == null) { call.reject("请先与电脑配对"); return; }
         handler.post(() -> {
             try {
                 if (controller != null) controller.pause();
@@ -306,8 +432,24 @@ public final class OtohaMobilePlugin extends Plugin {
                         call.reject("无效的播放模式"); return;
                     }
                     media.setRepeatMode(value.intValue());
-                    getContext().getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE).edit()
+                    getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE).edit()
                             .putInt("repeatMode", value.intValue()).apply();
+                    break;
+                case "shuffle":
+                    if (value == null || !Double.isFinite(value)) {
+                        call.reject("无效的随机播放参数"); return;
+                    }
+                    boolean enabled = value.intValue() != 0;
+                    media.setShuffleModeEnabled(enabled);
+                    getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                            .putBoolean("shuffleMode", enabled).apply();
+                    break;
+                case "jump":
+                    if (value == null || !Double.isFinite(value) || value < 0 || value >= media.getMediaItemCount() || value % 1 != 0) {
+                        call.reject("无效的队列序号"); return;
+                    }
+                    media.seekToDefaultPosition(value.intValue());
+                    media.play();
                     break;
                 case "retry": media.prepare(); media.play(); break;
                 default: call.reject("未知的播放操作"); return;
@@ -317,7 +459,6 @@ public final class OtohaMobilePlugin extends Plugin {
     }
 
     @PluginMethod public void getPlayback(PluginCall call) {
-        if (new PairingStore(getContext()).load() == null) { call.resolve(emptyPlayback()); return; }
         withController(call, media -> call.resolve(playbackState(media)));
     }
 
@@ -338,9 +479,273 @@ public final class OtohaMobilePlugin extends Plugin {
         });
     }
 
-    private synchronized void resetActiveClient() {
-        activeClient = null;
-        activeClientKey = null;
+    // ---- Local Library Plugin Methods ----
+
+    @PluginMethod public void localGetLibrary(PluginCall call) {
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.getLibrary()));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localPickRoot(PluginCall call) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(call, intent, "onPickRootResult");
+        } catch (Exception err) {
+            call.reject("无法打开文件夹选择器：" + err.getMessage());
+        }
+    }
+
+    @ActivityCallback private void onPickRootResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+            call.reject("cancelled");
+            return;
+        }
+        Uri treeUri = result.getData().getData();
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.addRootUri(treeUri)));
+            } catch (Exception err) {
+                call.reject(err.getMessage());
+            }
+        });
+    }
+
+    @PluginMethod public void localRemoveRoot(PluginCall call) {
+        String rootId = call.getString("rootId", "");
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.removeRoot(rootId)));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localRescan(PluginCall call) {
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.rescanAll()));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localGetEntries(PluginCall call) {
+        String workId = call.getString("workId", "");
+        io.execute(() -> {
+            try {
+                JSONObject out = new JSONObject().put("entries", localStore.getEntries(workId));
+                call.resolve(toJsObject(out));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localGetText(PluginCall call) {
+        String workId = call.getString("workId", "");
+        String entryId = call.getString("entryId", "");
+        io.execute(() -> {
+            try {
+                String text = localStore.getText(workId, entryId);
+                call.resolve(new JSObject().put("text", text));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localGetTrackSubtitles(PluginCall call) {
+        String workId = call.getString("workId", "");
+        String trackId = call.getString("trackId", "");
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.getTrackSubtitles(workId, trackId)));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localGetSubtitle(PluginCall call) {
+        String workId = call.getString("workId", "");
+        String subtitleId = call.getString("subtitleId", "");
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.getSubtitle(workId, subtitleId)));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localUpdateWork(PluginCall call) {
+        String workId = call.getString("workId", "");
+        JSObject patch = call.getObject("patch");
+        if (patch == null) { call.reject("缺少更新内容"); return; }
+        io.execute(() -> {
+            try {
+                JSONObject work = localStore.updateWork(workId, patch);
+                call.resolve(new JSObject().put("work", toJsObject(work)).put("library", toJsObject(localStore.getLibrary())));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localPickCover(PluginCall call) {
+        String workId = call.getString("workId", "");
+        if (workId.isEmpty()) { call.reject("缺少作品标识"); return; }
+        try {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("image/*");
+            startActivityForResult(call, intent, "onPickCoverResult");
+        } catch (Exception err) {
+            call.reject("无法打开图片选择器：" + err.getMessage());
+        }
+    }
+
+    @ActivityCallback private void onPickCoverResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        if (result.getResultCode() != Activity.RESULT_OK || result.getData() == null || result.getData().getData() == null) {
+            call.reject("cancelled");
+            return;
+        }
+        String workId = call.getString("workId", "");
+        Uri imageUri = result.getData().getData();
+        io.execute(() -> {
+            try {
+                JSONObject work = localStore.setCoverFromUri(workId, imageUri);
+                call.resolve(new JSObject().put("work", toJsObject(work)).put("library", toJsObject(localStore.getLibrary())));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localCreatePlaylist(PluginCall call) {
+        String name = call.getString("name", "");
+        io.execute(() -> {
+            try { call.resolve(toJsObject(localStore.createPlaylist(name))); }
+            catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localRenamePlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        String name = call.getString("name", "");
+        io.execute(() -> {
+            try { call.resolve(toJsObject(localStore.renamePlaylist(playlistId, name))); }
+            catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localDeletePlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        io.execute(() -> {
+            try { call.resolve(toJsObject(localStore.deletePlaylist(playlistId))); }
+            catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localAddWorkToPlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        String workId = call.getString("workId", "");
+        JSArray workIds = call.getArray("workIds");
+        io.execute(() -> {
+            try {
+                JSONObject lib = null;
+                if (workIds != null && workIds.length() > 0) {
+                    for (int i = 0; i < workIds.length(); i++) {
+                        String wid = workIds.optString(i, "");
+                        if (!wid.isEmpty()) lib = localStore.addWorkToPlaylist(playlistId, wid);
+                    }
+                } else {
+                    lib = localStore.addWorkToPlaylist(playlistId, workId);
+                }
+                if (lib == null) lib = localStore.getLibrary();
+                call.resolve(toJsObject(lib));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localRemoveWorkFromPlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        String workId = call.getString("workId", "");
+        io.execute(() -> {
+            try { call.resolve(toJsObject(localStore.removeWorkFromPlaylist(playlistId, workId))); }
+            catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localSyncMetadata(PluginCall call) {
+        String workId = call.getString("workId", "");
+        boolean force = Boolean.TRUE.equals(call.getBoolean("force", true));
+        syncIo.execute(() -> {
+            try {
+                JSONObject work = localStore.syncWorkMetadata(workId, force);
+                call.resolve(new JSObject().put("work", toJsObject(work)).put("library", toJsObject(localStore.getLibrary())));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localBatchSyncMetadata(PluginCall call) {
+        JSArray arr = call.getArray("workIds");
+        boolean force = Boolean.TRUE.equals(call.getBoolean("force", false));
+        List<String> ids = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String id = arr.optString(i, "");
+                if (!id.isEmpty()) ids.add(id);
+            }
+        }
+        syncIo.execute(() -> {
+            try {
+                JSONObject res = localStore.batchSyncMetadata(ids, force, (completed, total, wid, title, status) -> {
+                    JSObject evt = new JSObject()
+                            .put("completed", completed)
+                            .put("total", total)
+                            .put("workId", wid)
+                            .put("title", title)
+                            .put("status", status);
+                    handler.post(() -> notifyListeners("batchSyncProgress", evt));
+                });
+                call.resolve(toJsObject(res));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localClearMetadataCache(PluginCall call) {
+        io.execute(() -> {
+            localStore.clearMetadataCache();
+            call.resolve();
+        });
+    }
+
+    @PluginMethod public void localGetSettings(PluginCall call) {
+        io.execute(() -> {
+            try { call.resolve(toJsObject(localStore.getSettings())); }
+            catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localSaveSettings(PluginCall call) {
+        JSObject patch = call.getData();
+        io.execute(() -> {
+            try { call.resolve(toJsObject(localStore.saveSettings(patch))); }
+            catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localImage(PluginCall call) {
+        String path = call.getString("path", "");
+        boolean defaultThumb = path.startsWith("local://cover/") || path.endsWith("/thumb");
+        boolean thumb = call.getData().has("thumb")
+                ? Boolean.TRUE.equals(call.getBoolean("thumb", defaultThumb))
+                : defaultThumb;
+        io.execute(() -> {
+            try {
+                File f = localStore.getImageFile(path, thumb);
+                call.resolve(new JSObject().put("fileUri", Uri.fromFile(f).toString()));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    // ---- Internal LAN & MediaController helpers ----
+
+    private static JSObject toJsObject(JSONObject json) throws Exception {
+        return JSObject.fromJSONObject(json);
     }
 
     private synchronized LanClient pairedClient() throws Exception {
@@ -417,7 +822,6 @@ public final class OtohaMobilePlugin extends Plugin {
 
     private void withController(PluginCall call, ControllerAction action) {
         handler.post(() -> {
-            if (new PairingStore(getContext()).load() == null) { call.reject("请先与电脑配对"); return; }
             if (controller != null) { action.accept(controller); return; }
             if (controllerFuture == null) {
                 SessionToken token = new SessionToken(getContext(), new ComponentName(getContext(), PlaybackService.class));
@@ -430,7 +834,11 @@ public final class OtohaMobilePlugin extends Plugin {
                     controller.removeListener(playerListener);
                     controller.addListener(playerListener);
                     action.accept(controller);
-                } catch (Exception failure) { call.reject("播放器无法启动：" + failure.getMessage()); }
+                } catch (Exception failure) {
+                    if (controllerFuture == future) controllerFuture = null;
+                    controller = null;
+                    call.reject("播放器无法启动：" + failure.getMessage());
+                }
             }, ContextCompat.getMainExecutor(getContext()));
         });
     }
@@ -448,34 +856,65 @@ public final class OtohaMobilePlugin extends Plugin {
     }
 
     private JSObject playbackState(MediaController media) {
+        SharedPreferences prefs = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
+        String source = prefs.getString("playSource", "local");
         MediaItem item = media.getCurrentMediaItem();
         String[] ids = item == null ? new String[0] : item.mediaId.split(":", 2);
+
+        JSArray queue = new JSArray();
+        int count = Math.min(media.getMediaItemCount(), 1000);
+        for (int i = 0; i < count; i++) {
+            MediaItem mi = media.getMediaItemAt(i);
+            String[] qIds = mi.mediaId.split(":", 2);
+            queue.put(new JSObject()
+                    .put("workId", qIds.length == 2 ? qIds[0] : "")
+                    .put("entryId", qIds.length == 2 ? qIds[1] : "")
+                    .put("title", mi.mediaMetadata.title == null ? "" : mi.mediaMetadata.title.toString())
+                    .put("artist", mi.mediaMetadata.artist == null ? "" : mi.mediaMetadata.artist.toString()));
+        }
+
+        String errorMsg = null;
+        if (media.getPlayerError() != null) {
+            errorMsg = "local".equals(source)
+                    ? "本地音频读取失败，请检查文件权限后重试。"
+                    : "播放中断。请确认电脑仍在运行、手机连接同一 Wi-Fi，然后重试。";
+        }
+
         return new JSObject()
                 .put("workId", ids.length == 2 ? ids[0] : JSONObject.NULL)
                 .put("entryId", ids.length == 2 ? ids[1] : JSONObject.NULL)
+                .put("source", source)
                 .put("title", item == null || item.mediaMetadata.title == null ? "" : item.mediaMetadata.title.toString())
                 .put("artist", item == null || item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist.toString())
-                .put("coverPath", getContext().getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE).getString("coverPath", null))
+                .put("coverPath", prefs.getString("coverPath", null))
                 .put("playing", media.isPlaying())
-                .put("error", media.getPlayerError() == null ? JSONObject.NULL : "播放中断。请确认电脑仍在运行、手机连接同一 Wi-Fi，然后重试。")
+                .put("error", errorMsg == null ? JSONObject.NULL : errorMsg)
                 .put("positionMs", Math.max(0, media.getCurrentPosition()))
                 .put("durationMs", Math.max(0, media.getDuration()))
                 .put("index", Math.max(0, media.getCurrentMediaItemIndex()))
                 .put("repeatMode", media.getRepeatMode())
+                .put("shuffle", media.getShuffleModeEnabled())
+                .put("speed", media.getPlaybackParameters().speed)
                 .put("count", media.getMediaItemCount())
+                .put("queue", queue)
                 .put("sleepMode", PlaybackService.getSleepMode())
                 .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs());
     }
 
     private JSObject emptyPlayback() {
-        return new JSObject().put("workId", JSONObject.NULL).put("entryId", JSONObject.NULL).put("title", "")
+        SharedPreferences prefs = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
+        return new JSObject().put("workId", JSONObject.NULL).put("entryId", JSONObject.NULL)
+                .put("source", prefs.getString("playSource", "local"))
+                .put("title", "")
                 .put("artist", "").put("coverPath", JSONObject.NULL).put("playing", false)
                 .put("error", JSONObject.NULL)
                 .put("positionMs", 0).put("durationMs", 0).put("index", 0).put("count", 0)
+                .put("queue", new JSArray())
+                .put("speed", 1f)
                 .put("sleepMode", PlaybackService.getSleepMode())
                 .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs())
-                .put("repeatMode", getContext().getSharedPreferences("otoha_mobile_progress", Context.MODE_PRIVATE)
-                        .getInt("repeatMode", Player.REPEAT_MODE_OFF));
+                .put("shuffle", prefs.getBoolean("shuffleMode", false))
+                .put("repeatMode", prefs.getInt("repeatMode", Player.REPEAT_MODE_OFF));
     }
 
     private JSObject publicPairing(JSONObject pairing) {
@@ -493,7 +932,7 @@ public final class OtohaMobilePlugin extends Plugin {
         byte[] digest = MessageDigest.getInstance("SHA-256").digest((pairing.getString("fingerprint") + ":" + revision + ":" + path).getBytes(StandardCharsets.UTF_8));
         StringBuilder name = new StringBuilder();
         for (byte value : digest) name.append(String.format("%02x", value & 0xff));
-        File directory = new File(getContext().getCacheDir(), "otoha-covers");
+        File directory = new File(getContext().getCacheDir(), "onkyou-covers");
         if (!directory.exists() && !directory.mkdirs()) throw new IOException("无法缓存封面");
         File[] cached = directory.listFiles((dir, fileName) -> fileName.startsWith(name + ".") && fileName.matches("[0-9a-f]{64}\\.(?:jpg|png|webp|gif|bmp|avif)"));
         File image = cached != null && cached.length > 0 ? cached[0] : null;

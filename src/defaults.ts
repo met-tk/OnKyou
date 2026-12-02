@@ -1,4 +1,45 @@
-import type { Library, Settings } from './types';
+import type { Library, OrganizerSettings, Settings } from './types';
 
-export const defaultSettings: Settings = { volume: .7, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto' };
+export const defaultOrganizer: OrganizerSettings = {
+  scraperLocale: 'ja_jp',
+  scraperSleepIntervalMs: 500,
+  autoRenameOnMatch: false,
+  autoFolderIconOnMatch: false,
+  mode: 'RENAME',
+  template: 'age_cat[maker_name][rjcode] work_name cv_list_str',
+  moveRoot: '',
+  moveTemplate: 'maker_name/series_name/age_cat[rjcode] work_name cv_list_str',
+  releaseDateFormat: '%y%m%d',
+  excludeSquareBrackets: true,
+  illegalCharToFullWidth: true,
+  makeFolderIcon: true,
+  removeJpgFile: true,
+  delimiter: ' ',
+  cvListLeft: '(CV ',
+  cvListRight: ')',
+  tagsMaxNumber: 5,
+  tagsOrderedList: [],
+  ageCatMapGen: '全年龄',
+  ageCatMapR15: 'R15',
+  ageCatMapR18: 'R18',
+  ageCatLeft: '(',
+  ageCatRight: ')',
+  ageCatIgnoreR18: true,
+  seriesNameLeft: '',
+  seriesNameRight: '',
+};
+
+export const defaultSettings: Settings = {
+  volume: .7,
+  playbackRate: 1,
+  repeat: 'off',
+  shuffle: false,
+  playback: null,
+  theme: 'dark-pink',
+  libraryZoom: 1,
+  backgroundSync: false,
+  lanHost: 'auto',
+  organizer: defaultOrganizer,
+};
+
 export const emptyLibrary: Library = { roots: [], works: [], playlists: [], warnings: [], settings: defaultSettings };

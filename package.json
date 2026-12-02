@@ -1,8 +1,8 @@
 {
-  "name": "otoha",
+  "name": "onkyou",
   "version": "0.11.0",
   "private": true,
-  "description": "音羽 · 本地音声收藏与播放器",
+  "description": "音境（おんきょう / OnKyou）· 本地音声收藏与播放器",
   "type": "module",
   "main": "desktop/main.cjs",
   "scripts": {

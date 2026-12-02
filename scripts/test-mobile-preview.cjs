@@ -72,7 +72,7 @@ const fixture = {
       ],
     },
   },
-  playback: { workId, entryId: trackId, title: LONG_TITLE, artist: '测试社团', coverPath: null, playing: true, error: null, positionMs: 15000, durationMs: 60000, index: 0, count: 1, repeatMode: 0, sleepMode: 'off', sleepRemainingMs: 0 },
+  playback: { workId, entryId: trackId, source: 'lan', title: LONG_TITLE, artist: '测试社团', coverPath: null, playing: true, error: null, positionMs: 15000, durationMs: 60000, index: 0, count: 1, repeatMode: 0, shuffle: false, queue: [{ workId, entryId: trackId, title: LONG_TITLE, artist: '测试社团' }], sleepMode: 'off', sleepRemainingMs: 0 },
   tinyPng: TINY_PNG,
 };
 
@@ -103,11 +103,48 @@ async function ready() {
         window.__sleepCalls = [];
         window.__minimized = false;
         window.__creatorOpened = false;
-        const names = ['getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener', 'openVideo', 'openCreatorProfile', 'play', 'control', 'setSleep', 'disconnect', 'pair', 'scan', 'minimize'];
+        const localLib = {
+          revision: 1,
+          roots: data.__withLocalRoots ? [{ id: 'root-1', treeUri: 'content://test/tree', name: '手机本地测试', workCount: 2, error: '' }] : [],
+          works: data.__withLocalRoots ? [
+            { ...data.library.works[0], rootId: 'root-1', formats: ['FLAC', 'MP4'], metadataStatus: 'synced' },
+            { ...data.library.works[1], rootId: 'root-1', formats: ['MP3'], metadataStatus: 'local' },
+          ] : [],
+          playlists: [{ id: 'local-pl', name: '睡前本地列表', workIds: [data.library.works[0].id] }],
+        };
+        const names = [
+          'getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener',
+          'openVideo', 'openCreatorProfile', 'openExternalUrl', 'play', 'control', 'setSleep',
+          'disconnect', 'pair', 'scan', 'minimize', 'setSystemBarBackground',
+          'localGetLibrary', 'localGetSettings', 'localSaveSettings', 'localClearMetadataCache',
+          'localPickRoot', 'localRemoveRoot', 'localRescan', 'localGetEntries', 'localGetText',
+          'localGetTrackSubtitles', 'localGetSubtitle', 'localUpdateWork', 'localPickCover',
+          'localCreatePlaylist', 'localRenamePlaylist', 'localDeletePlaylist',
+          'localAddWorkToPlaylist', 'localRemoveWorkFromPlaylist', 'localSyncMetadata',
+          'localBatchSyncMetadata', 'localImage',
+        ];
         window.Capacitor = {
-          PluginHeaders: [{ name: 'OtohaMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
+          PluginHeaders: [{ name: 'OnKyouMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
           nativePromise: async (_plugin, method, options) => {
-            if (method === 'getPairing') return { pairing: { host: '192.168.1.2', port: 38271, deviceId: 'test-device' } };
+            if (method === 'getPairing') return { pairing: data.__withLocalRoots ? null : { host: '192.168.1.2', port: 38271, deviceId: 'test-device' } };
+            if (method === 'localGetLibrary' || method === 'localRescan') return localLib;
+            if (method === 'localGetSettings' || method === 'localSaveSettings') return { scraperLocale: options?.scraperLocale || 'zh_cn', scraperSleepIntervalMs: options?.scraperSleepIntervalMs ?? 300 };
+            if (method === 'localGetEntries') return { entries: data.entries };
+            if (method === 'localGetText') return { text: '测试台本内容\n第二行' };
+            if (method === 'localGetTrackSubtitles') return { trackId: data.playback.entryId, subtitles: data.subtitles };
+            if (method === 'localGetSubtitle') return data.subtitleContents[options.subtitleId] || { id: options.subtitleId, path: '', name: '', format: 'lrc', timed: false, cues: [] };
+            if (method === 'localUpdateWork') {
+              const target = localLib.works.find(w => w.id === options.workId);
+              if (target) Object.assign(target, options.patch);
+              return { work: target, library: localLib };
+            }
+            if (method === 'localSyncMetadata') {
+              const target = localLib.works.find(w => w.id === options.workId);
+              if (target) { target.metadataStatus = 'synced'; target.seriesName = '测试系列'; }
+              return { work: target, library: localLib };
+            }
+            if (method === 'localBatchSyncMetadata') return { total: 2, synced: 1, failed: 0, skipped: 1, failures: [], library: localLib };
+            if (method === 'localImage' || method === 'image') return { fileUri: data.tinyPng };
             if (method === 'request') {
               if (options.path === '/v1/library') return { data: data.library };
               if (options.path === `/v1/works/${data.playback.workId}/entries`) return { data: { entries: data.entries } };
@@ -116,13 +153,13 @@ async function ready() {
               if (subMatch && data.subtitleContents[subMatch[1]]) return { data: data.subtitleContents[subMatch[1]] };
               return { data: { entries: [] } };
             }
-            if (method === 'getPlayback') return data.playback;
+            if (method === 'getPlayback') return data.__withLocalRoots ? { ...data.playback, source: 'local' } : data.playback;
             if (method === 'openVideo') { window.__videoOpened = options.path; return {}; }
             if (method === 'openCreatorProfile') { window.__creatorOpened = true; return {}; }
+            if (method === 'openExternalUrl') { window.__externalOpened = options.url; return {}; }
             if (method === 'control') { window.__controls.push(options); return {}; }
             if (method === 'setSleep') { window.__sleepCalls.push(options); return {}; }
             if (method === 'minimize') { window.__minimized = true; return {}; }
-            if (method === 'image') return { fileUri: data.tinyPng };
             return {};
           },
           nativeCallback: async () => 'test-listener',
@@ -146,7 +183,7 @@ async function ready() {
       assert.equal(await page.locator('.library-screen').evaluate(element => element.inert), false, 'drawer close must restore background focusability');
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '浏览播放列表', 'drawer close must restore trigger focus');
       await page.getByRole('button', { name: '浏览播放列表' }).click();
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       assert.equal(await page.getByRole('dialog', { name: '播放列表' }).count(), 0, 'back must close the drawer first');
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '浏览播放列表');
       await page.getByRole('button', { name: '浏览播放列表' }).click();
@@ -261,7 +298,7 @@ async function ready() {
       await page.getByRole('button', { name: '查看滚动字幕' }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: '查看滚动字幕' }).click();
       await page.locator('.subtitle-panel').waitFor({ state: 'visible' });
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.getByRole('button', { name: '查看滚动字幕' }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: /播放模式：顺序播放/ }).click();
       assert(await page.evaluate(() => window.__controls.some(item => item.action === 'repeat' && item.value === 1)), 'repeat mode control missing');
@@ -281,29 +318,29 @@ async function ready() {
       await page.getByText('2 / 2').waitFor({ state: 'visible' });
       await page.getByRole('button', { name: '放大查看', exact: true }).click();
       await page.getByRole('button', { name: '还原大小', exact: true }).waitFor({ state: 'visible' });
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.locator('.lightbox-overlay').waitFor({ state: 'detached' });
       await page.getByRole('tab', { name: '目录', exact: true }).click();
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.locator('.work-hero h1').getByText('测试音声').waitFor();
       await page.getByRole('button', { name: '按社团筛选：测试社团' }).click();
       await page.locator('.active-filter').getByText('社团：测试社团').waitFor({ state: 'visible' });
       assert.equal(await page.locator('.work-card').count(), 2, 'circle filter must match both works from same circle');
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.locator('.work-hero h1').getByText('测试音声').waitFor();
       await page.locator('.mini-player').click();
       await page.locator('.player-credits').getByRole('button', { name: '按声优筛选：声优甲' }).click();
       await page.locator('.active-filter').getByText('声优：声优甲').waitFor({ state: 'visible' });
       assert.equal(await page.locator('.work-card').count(), 1, 'CV filter must match works with selected CV');
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.locator('.player-credits').getByRole('button', { name: '按社团筛选：测试社团' }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: '收起播放器' }).click();
       await page.locator('.work-hero h1').getByText('测试音声').waitFor();
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
-      await page.evaluate(() => window.dispatchEvent(new Event('otoha:back')));
+      await page.evaluate(() => window.dispatchEvent(new Event('onkyou:back')));
       await page.waitForFunction(() => window.__minimized);
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('button', { name: '断开这台电脑' }).click();
@@ -315,6 +352,91 @@ async function ready() {
       assert.deepEqual(errors, []);
       await page.close();
       console.log(`PASS mobile preview ${width}px: CV, tag, back navigation, repeat, track location, video entry, layout`);
+    }
+
+    // Smoke test local library mode at 390px: format filter, list view, multi-select, work edit/match, queue & shuffle.
+    {
+      const page = await browser.newPage({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 1 });
+      const errors = [];
+      page.on('pageerror', error => errors.push(error.message));
+      await page.addInitScript(data => {
+        window.androidBridge = {};
+        window.__controls = [];
+        const localLib = {
+          revision: 1,
+          roots: [{ id: 'root-1', treeUri: 'content://test/tree', name: '手机本地测试', workCount: 2, error: '' }],
+          works: [
+            { ...data.library.works[0], rootId: 'root-1', formats: ['FLAC', 'MP4'], metadataStatus: 'synced' },
+            { ...data.library.works[1], rootId: 'root-1', formats: ['MP3'], metadataStatus: 'local' },
+          ],
+          playlists: [{ id: 'local-pl', name: '睡前本地列表', workIds: [data.library.works[0].id] }],
+        };
+        const names = [
+          'getPairing', 'request', 'image', 'getPlayback', 'addListener', 'removeListener',
+          'openVideo', 'openCreatorProfile', 'openExternalUrl', 'play', 'control', 'setSleep',
+          'disconnect', 'pair', 'scan', 'minimize', 'setSystemBarBackground',
+          'localGetLibrary', 'localGetSettings', 'localSaveSettings', 'localClearMetadataCache',
+          'localPickRoot', 'localRemoveRoot', 'localRescan', 'localGetEntries', 'localGetText',
+          'localGetTrackSubtitles', 'localGetSubtitle', 'localUpdateWork', 'localPickCover',
+          'localCreatePlaylist', 'localRenamePlaylist', 'localDeletePlaylist',
+          'localAddWorkToPlaylist', 'localRemoveWorkFromPlaylist', 'localSyncMetadata',
+          'localBatchSyncMetadata', 'localImage',
+        ];
+        window.Capacitor = {
+          PluginHeaders: [{ name: 'OnKyouMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
+          nativePromise: async (_plugin, method, options) => {
+            if (method === 'getPairing') return { pairing: null };
+            if (method === 'localGetLibrary' || method === 'localRescan') return localLib;
+            if (method === 'localGetSettings') return { scraperLocale: 'zh_cn', scraperSleepIntervalMs: 300 };
+            if (method === 'localGetEntries') return { entries: data.entries };
+            if (method === 'localGetText') return { text: '本地文本内容' };
+            if (method === 'localGetTrackSubtitles') return { trackId: data.playback.entryId, subtitles: data.subtitles };
+            if (method === 'localGetSubtitle') return data.subtitleContents[options.subtitleId];
+            if (method === 'localUpdateWork') {
+              const target = localLib.works.find(w => w.id === options.workId);
+              if (target) Object.assign(target, options.patch);
+              return { work: target, library: localLib };
+            }
+            if (method === 'localSyncMetadata') {
+              const target = localLib.works.find(w => w.id === options.workId);
+              if (target) { target.metadataStatus = 'synced'; target.seriesName = '测试系列'; }
+              return { work: target, library: localLib };
+            }
+            if (method === 'localBatchSyncMetadata') return { total: 2, synced: 1, failed: 0, skipped: 1, failures: [], library: localLib };
+            if (method === 'localImage' || method === 'image') return { fileUri: data.tinyPng };
+            if (method === 'getPlayback') return { ...data.playback, source: 'local' };
+            if (method === 'control') { window.__controls.push(options); return {}; }
+            return {};
+          },
+          nativeCallback: async () => 'test-listener',
+        };
+      }, fixture);
+      await page.goto(url, { waitUntil: 'networkidle' });
+      await page.getByRole('heading', { name: '音声库', exact: true }).waitFor();
+      assert.equal(await page.locator('.work-card').count(), 2);
+      await page.getByRole('group', { name: '格式筛选' }).getByRole('button', { name: 'FLAC', exact: true }).click();
+      assert.equal(await page.locator('.work-card').count(), 1);
+      await page.getByRole('group', { name: '格式筛选' }).getByRole('button', { name: '全部', exact: true }).click();
+      await page.getByRole('button', { name: '多选作品' }).click();
+      await page.getByRole('toolbar', { name: '批量操作' }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '退出多选' }).first().click();
+      await page.getByRole('button', { name: '批量匹配 DLsite 资料' }).click();
+      await page.locator('.batch-banner').getByText(/匹配完成/).waitFor({ state: 'visible' });
+      await page.locator('.work-card').first().click();
+      await page.getByRole('button', { name: '编辑与匹配资料' }).click();
+      await page.getByRole('button', { name: '从 DLsite 匹配' }).click();
+      await page.locator('.work-meta').getByText('测试系列').waitFor({ state: 'visible' });
+      await page.locator('.mini-player').click();
+      await page.getByRole('button', { name: '开启随机播放' }).click();
+      assert(await page.evaluate(() => window.__controls.some(c => c.action === 'shuffle' && c.value === 1)), 'shuffle action missing');
+      await page.getByRole('button', { name: '播放队列' }).click();
+      await page.getByRole('dialog', { name: '播放队列' }).waitFor({ state: 'visible' });
+      await page.locator('.queue-row').first().click();
+      assert(await page.evaluate(() => window.__controls.some(c => c.action === 'jump' && c.value === 0)), 'queue jump action missing');
+      assert(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, 'local mode overflows 390px');
+      assert.deepEqual(errors, []);
+      await page.close();
+      console.log('PASS mobile local-mode preview 390px: format filter, multiselect, batch match, editor, queue, shuffle');
     }
   } finally {
     if (browser) await browser.close();

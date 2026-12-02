@@ -17,7 +17,7 @@ function quoteWinArg(arg) {
 }
 
 const WIN_SPAWN_SCRIPT = Buffer.from(
-  "$ErrorActionPreference = 'Stop'\nStart-Process -FilePath $env:OTOHA_DAEMON_EXE -ArgumentList $env:OTOHA_DAEMON_ARG_LINE -WindowStyle Hidden",
+  "$ErrorActionPreference = 'Stop'\nStart-Process -FilePath $env:ONKYOU_DAEMON_EXE -ArgumentList $env:ONKYOU_DAEMON_ARG_LINE -WindowStyle Hidden",
   'utf16le'
 ).toString('base64');
 
@@ -27,8 +27,8 @@ function spawnDetachedWindows(execPath, args, childEnv) {
   const powershell = fs.existsSync(systemPs) ? systemPs : 'powershell.exe';
   const env = {
     ...childEnv,
-    OTOHA_DAEMON_EXE: execPath,
-    OTOHA_DAEMON_ARG_LINE: args.map(quoteWinArg).join(' '),
+    ONKYOU_DAEMON_EXE: execPath,
+    ONKYOU_DAEMON_ARG_LINE: args.map(quoteWinArg).join(' '),
   };
   return new Promise((resolve, reject) => {
     const launcher = spawn(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', WIN_SPAWN_SCRIPT], {
@@ -66,7 +66,7 @@ function pipePathForDataDir(dataDir) {
   const normalized = path.resolve(dataDir);
   const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
   const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 24);
-  if (process.platform === 'win32') return `\\\\.\\pipe\\otoha-sync-${hash}`;
+  if (process.platform === 'win32') return `\\\\.\\pipe\\onkyou-sync-${hash}`;
   return path.join(normalized, 'lan', 'sync.sock');
 }
 
@@ -200,7 +200,7 @@ class SyncDaemonClient {
       if (this.port !== undefined) args.push(`--port=${this.port}`);
       if (this.discoveryPort !== undefined) args.push(`--discovery-port=${this.discoveryPort}`);
       const childEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };
-      delete childEnv.OTOHA_DEV_URL;
+      delete childEnv.ONKYOU_DEV_URL;
       let spawnError = null;
       this.lastSpawnedAt = Date.now();
       if (process.platform === 'win32') {

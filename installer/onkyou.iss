@@ -12,15 +12,15 @@
 
 [Setup]
 AppId={{F1296328-D860-4A42-B0A6-7CA2F0269C18}
-AppName=音羽 Otoha
+AppName=音境 OnKyou
 AppVersion={#AppVersion}
-AppVerName=音羽 Otoha {#AppVersion}
-AppPublisher=Otoha
+AppVerName=音境 OnKyou {#AppVersion}
+AppPublisher=OnKyou
 VersionInfoVersion={#AppVersion}.0
-VersionInfoDescription=音羽 Otoha 安装程序
-VersionInfoProductName=音羽 Otoha
-DefaultDirName={localappdata}\Programs\Otoha
-DefaultGroupName=音羽 Otoha
+VersionInfoDescription=音境 OnKyou 安装程序
+VersionInfoProductName=音境 OnKyou
+DefaultDirName={localappdata}\Programs\OnKyou
+DefaultGroupName=音境 OnKyou
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -32,21 +32,21 @@ DisableReadyPage=no
 AllowNoIcons=no
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
-UninstallDisplayName=音羽 Otoha
-UninstallDisplayIcon={app}\Otoha.exe
+UninstallDisplayName=音境 OnKyou
+UninstallDisplayIcon={app}\OnKyou.exe
 UninstallLogMode=append
 UninstallLogging=no
 SetupLogging=no
 CloseApplications=yes
 RestartApplications=no
-SetupMutex=OtohaSetup
+SetupMutex=OnKyouSetup
 WizardStyle=modern dark
 WizardSizePercent=115
 SetupIconFile=..\public\icon.ico
 WizardSmallImageFile=..\public\icon.png
 InfoBeforeFile=information.txt
 OutputDir={#OutputPath}
-OutputBaseFilename=Otoha-{#AppVersion}-setup-win-x64
+OutputBaseFilename=OnKyou-{#AppVersion}-setup-win-x64
 Compression=lzma2/normal
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
@@ -57,9 +57,9 @@ LZMANumFastBytes=64
 Name: "zhcn"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Messages]
-ConfirmUninstall=确定要卸载音羽吗？%n%n这会删除音羽的设置、收藏、播放列表、播放进度、自定义封面及缓存。%n导入的音声原文件不会被删除。%n%n如需保留记录，请先退出音羽并备份 %%LOCALAPPDATA%%\Otoha。
-FinishedHeadingLabel=音羽已准备就绪
-FinishedLabel=音羽已安装到你的电脑。可以打开程序并添加音声文件夹。
+ConfirmUninstall=确定要卸载音境吗？%n%n这会删除音境的设置、收藏、播放列表、播放进度、自定义封面及缓存。%n导入的音声原文件不会被删除。%n%n如需保留记录，请先退出音境并备份 %%LOCALAPPDATA%%\OnKyou。
+FinishedHeadingLabel=音境已准备就绪
+FinishedLabel=音境已安装到你的电脑。可以打开程序并添加音声文件夹。
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："; Flags: unchecked
@@ -71,15 +71,15 @@ Source: "information.txt"; DestDir: "{app}"; DestName: "使用与卸载说明.tx
 Source: "..\.tools\innosetup\app\License.txt"; DestDir: "{app}\licenses"; DestName: "Inno-Setup.txt"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\音羽 Otoha"; Filename: "{app}\Otoha.exe"; AppUserModelID: "com.otoha.desktop"
-Name: "{autodesktop}\音羽 Otoha"; Filename: "{app}\Otoha.exe"; Tasks: desktopicon; AppUserModelID: "com.otoha.desktop"
+Name: "{autoprograms}\音境 OnKyou"; Filename: "{app}\OnKyou.exe"; AppUserModelID: "com.onkyou.desktop"
+Name: "{autodesktop}\音境 OnKyou"; Filename: "{app}\OnKyou.exe"; Tasks: desktopicon; AppUserModelID: "com.onkyou.desktop"
 
 [Run]
-Filename: "{app}\Otoha.exe"; Description: "打开音羽"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\OnKyou.exe"; Description: "打开音境"; Flags: nowait postinstall skipifsilent
 
 [Code]
 const
-  OwnedId = 'com.otoha.desktop';
+  OwnedId = 'com.onkyou.desktop';
   InvalidHandle = -1;
 var
   UninstallLock: THandle;
@@ -108,13 +108,13 @@ end;
 
 function DataPath: String;
 begin
-  Result := ExpandConstant('{localappdata}\Otoha');
+  Result := ExpandConstant('{localappdata}\OnKyou');
 end;
 
 function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo,
   MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
 begin
-  Result := '音羽 Otoha {#AppVersion}' + NewLine + NewLine +
+  Result := '音境 OnKyou {#AppVersion}' + NewLine + NewLine +
     '程序位置：' + NewLine + Space + ExpandConstant('{app}') + NewLine + NewLine +
     '应用数据：' + NewLine + Space + DataPath + NewLine + NewLine +
     '仅为当前 Windows 用户安装，并添加开始菜单快捷方式。' + NewLine +
@@ -126,10 +126,10 @@ end;
 function ValidData: Boolean;
 var Owner: AnsiString;
 begin
-  Result := PlainAncestors(DataPath) and PlainAncestors(DataPath + '\.otoha-owned');
+  Result := PlainAncestors(DataPath) and PlainAncestors(DataPath + '\.onkyou-owned');
   if not Result then Exit;
   if not DirExists(DataPath) then Exit;
-  Result := LoadStringFromFile(DataPath + '\.otoha-owned', Owner) and (Trim(String(Owner)) = OwnedId);
+  Result := LoadStringFromFile(DataPath + '\.onkyou-owned', Owner) and (Trim(String(Owner)) = OwnedId);
 end;
 
 function InstalledMarker: Boolean;
@@ -137,7 +137,7 @@ var Marker: AnsiString;
 begin
   Result := PlainAncestors(ExpandConstant('{app}\installed.json')) and
     LoadStringFromFile(ExpandConstant('{app}\installed.json'), Marker) and
-    (Trim(String(Marker)) = '{"appId":"com.otoha.desktop","installed":true}');
+    (Trim(String(Marker)) = '{"appId":"com.onkyou.desktop","installed":true}');
 end;
 
 function HasEntries(Directory: String): Boolean;
@@ -171,15 +171,15 @@ begin
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('', 'root\CIMV2');
-    Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''Otoha.exe''');
+    Processes := Service.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''OnKyou.exe''');
     for I := 0 to Processes.Count - 1 do begin
       Item := Processes.ItemIndex(I);
       if VarIsNull(Item.ExecutablePath) or VarIsEmpty(Item.ExecutablePath) then Exit;
-      if CompareText(String(Item.ExecutablePath), ExpandConstant('{app}\Otoha.exe')) = 0 then Exit;
+      if CompareText(String(Item.ExecutablePath), ExpandConstant('{app}\OnKyou.exe')) = 0 then Exit;
     end;
     Result := True;
   except
-    Log('Cannot verify running Otoha processes: ' + GetExceptionMessage);
+    Log('Cannot verify running OnKyou processes: ' + GetExceptionMessage);
   end;
 end;
 
@@ -193,17 +193,17 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var Handle: THandle;
 begin
   Result := '';
-  if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\Otoha')) <> 0 then begin
+  if CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\OnKyou')) <> 0 then begin
     Result := '安装版使用固定的当前用户目录。请移除自定义 /DIR 参数后重试。'; Exit;
   end;
   if not PlainAncestors(ExpandConstant('{app}')) then begin Result := '安装路径经过目录联接，已停止安装。'; Exit; end;
   if HasEntries(ExpandConstant('{app}')) and not InstalledMarker then begin Result := '安装目录已被其他文件占用。请先备份或移走该目录。'; Exit; end;
   if DirExists(DataPath) and not ValidData then begin Result := '数据目录缺少有效归属标记或经过目录联接。请先备份该目录，再重试。'; Exit; end;
   if not NotDowngrade then begin Result := '已安装的版本更新，不能降级覆盖。'; Exit; end;
-  if not AppClosed then begin Result := '音羽仍在运行，或无法核实进程状态。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后点击重试。'; Exit; end;
-  if FileExists(ExpandConstant('{app}\Otoha.exe')) then begin
-    Handle := CreateFileW(ExpandConstant('{app}\Otoha.exe'), $80000000, 4, 0, 3, 0, 0);
-    if Handle = InvalidHandle then Result := '音羽仍在运行，或程序文件被占用。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后点击重试。'
+  if not AppClosed then begin Result := '音境仍在运行，或无法核实进程状态。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音境后点击重试。'; Exit; end;
+  if FileExists(ExpandConstant('{app}\OnKyou.exe')) then begin
+    Handle := CreateFileW(ExpandConstant('{app}\OnKyou.exe'), $80000000, 4, 0, 3, 0, 0);
+    if Handle = InvalidHandle then Result := '音境仍在运行，或程序文件被占用。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音境后点击重试。'
     else CloseHandle(Handle);
   end;
 end;
@@ -211,20 +211,20 @@ end;
 function InitializeUninstall: Boolean;
 begin
   UninstallLock := InvalidHandle;
-  Result := (CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\Otoha')) = 0)
+  Result := (CompareText(RemoveBackslashUnlessRoot(ExpandConstant('{app}')), ExpandConstant('{localappdata}\Programs\OnKyou')) = 0)
     and PlainAncestors(ExpandConstant('{app}')) and InstalledMarker and ValidData;
   if not Result then begin
     SuppressibleMsgBox('路径或数据归属校验未通过。为避免误删，卸载已停止。请先备份数据并修复安装目录。', mbError, MB_OK, IDOK); Exit;
   end;
-  if FileExists(ExpandConstant('{app}\Otoha.exe')) then begin
+  if FileExists(ExpandConstant('{app}\OnKyou.exe')) then begin
     { Share DELETE allows uninstall, but prevents a new app instance from starting. }
-    UninstallLock := CreateFileW(ExpandConstant('{app}\Otoha.exe'), $80000000, 4, 0, 3, 0, 0);
+    UninstallLock := CreateFileW(ExpandConstant('{app}\OnKyou.exe'), $80000000, 4, 0, 3, 0, 0);
     Result := UninstallLock <> InvalidHandle;
-    if not Result then SuppressibleMsgBox('音羽仍在运行，或程序文件被占用。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后重新卸载。', mbError, MB_OK, IDOK);
+    if not Result then SuppressibleMsgBox('音境仍在运行，或程序文件被占用。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音境后重新卸载。', mbError, MB_OK, IDOK);
   end;
   if Result and not AppClosed then begin
     Result := False;
-    SuppressibleMsgBox('音羽仍在运行，或无法核实进程状态。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音羽后重新卸载。', mbError, MB_OK, IDOK);
+    SuppressibleMsgBox('音境仍在运行，或无法核实进程状态。若已开启后台同步服务，请先在「偏好设置」中关闭同步服务，再退出音境后重新卸载。', mbError, MB_OK, IDOK);
     if UninstallLock <> InvalidHandle then begin CloseHandle(UninstallLock); UninstallLock := InvalidHandle; end;
   end;
 end;
@@ -235,14 +235,14 @@ begin
     if not ValidData then RaiseException('数据路径发生变化，已停止清理。');
     { DelTree removes nested reparse points without traversing their targets. }
     if DirExists(DataPath) and not DelTree(DataPath, True, True, True) then begin
-      SaveStringToFile(DataPath + '\.otoha-owned', OwnedId, False);
-      RaiseException('音羽数据未能全部清理，请关闭占用数据的程序后重试卸载。');
+      SaveStringToFile(DataPath + '\.onkyou-owned', OwnedId, False);
+      RaiseException('音境数据未能全部清理，请关闭占用数据的程序后重试卸载。');
     end;
   end;
   if Step = usPostUninstall then begin
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'com.otoha.desktop');
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.音羽');
-    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.Otoha');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'com.onkyou.desktop');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.音境');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'electron.app.OnKyou');
     if UninstallLock <> InvalidHandle then begin CloseHandle(UninstallLock); UninstallLock := InvalidHandle; end;
     RemoveDir(ExpandConstant('{app}'));
   end;

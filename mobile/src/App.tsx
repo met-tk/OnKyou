@@ -1,24 +1,47 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, ArrowRight, ChevronDown, ChevronRight, Disc3, Heart, Image as ImageIcon, Moon, Video,
-  ListMusic, LoaderCircle, Music2, Pause, Play, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine,
-  Search, Settings2, SkipBack, SkipForward, Unplug, Wifi, X, Check, Palette,
+  ArrowDownUp, ArrowLeft, ArrowRight, Check, CheckCheck, ChevronDown, ChevronRight,
+  Clock3, Disc3, ExternalLink, FileText, FolderOpen, FolderPlus, Heart,
+  Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
+  ListPlus, LoaderCircle, Moon, Music2, Palette, Pause, Pencil, Play, Plus,
+  RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
+  Shuffle, SkipBack, SkipForward, Smartphone, Sparkles, Trash2, Unplug, Video, Wifi, X,
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
-import { getImage, getJson, native, type LibraryResponse, type MobileEntry, type MobileSubtitleOption, type MobileWork, type Pairing, type PlaybackState, type QueueTrack, type SubtitleContentResponse, type TrackSubtitlesResponse } from './api';
+import {
+  fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getImage, native,
+  type BatchSyncProgress, type LibraryResponse, type LibrarySource, type LocalSettings,
+  type MobileEntry, type MobileSubtitleOption, type MobileWork, type Pairing,
+  type PlaybackState, type QueueTrack, type SubtitleContentResponse,
+} from './api';
 import ImageLightbox from './ImageLightbox';
 import MarqueeText from './MarqueeText';
+import PlaylistSheet from './PlaylistSheet';
+import QueueSheet from './QueueSheet';
 import SleepSheet, { formatSleepClock } from './SleepSheet';
 import SubtitleView from './SubtitleView';
+import TextPreviewModal from './TextPreviewModal';
 import { version as appVersion } from '../package.json';
 
-type Shelf = 'all' | 'favorites' | string;
-type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings';
+type Shelf = 'all' | 'recent' | 'favorites' | string;
+type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings' | 'sources';
 type ThemeId = 'dark-pink' | 'night-blue' | 'ink-green' | 'light-pink' | 'mist-blue' | 'warm-cream';
 type GridColumns = 1 | 2 | 3;
+type ViewMode = 'grid' | 'list';
+type SortMode = 'added' | 'title' | 'recent' | 'playlist';
+type FormatFilter = 'all' | 'FLAC' | 'WAV' | 'MP3' | 'MP4';
 type LibraryFilter = { kind: 'tag' | 'circle' | 'cv'; value: string } | null;
 
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
+const FORMAT_FILTERS: FormatFilter[] = ['all', 'FLAC', 'WAV', 'MP3', 'MP4'];
+const LOCALE_OPTIONS: { value: LocalSettings['scraperLocale']; label: string }[] = [
+  { value: 'zh_cn', label: '简中' },
+  { value: 'zh_tw', label: '繁中' },
+  { value: 'ja_jp', label: '日语' },
+  { value: 'en_us', label: 'English' },
+  { value: 'ko_kr', label: '한국어' },
+];
 
 const themeOptions: { id: ThemeId; name: string; mode: '暗色' | '亮色'; swatches: [string, string, string] }[] = [
   { id: 'dark-pink', name: '暗粉', mode: '暗色', swatches: ['#1d1720', '#342634', '#e4b4ca'] },
@@ -29,29 +52,40 @@ const themeOptions: { id: ThemeId; name: string; mode: '暗色' | '亮色'; swat
   { id: 'warm-cream', name: '米白', mode: '亮色', swatches: ['#faf8f1', '#ebe7d9', '#75684e'] },
 ];
 
-function readTheme(): ThemeId {
+function readStorage(key: string, legacyKey?: string): string | null {
   try {
-    const stored = localStorage.getItem('otoha.mobile.theme');
-    if (themeOptions.some(option => option.id === stored)) return stored as ThemeId;
-  } catch { /* Storage may be unavailable in a browser preview. */ }
+    return localStorage.getItem(key) ?? (legacyKey ? localStorage.getItem(legacyKey) : null);
+  } catch {
+    return null;
+  }
+}
+
+function readTheme(): ThemeId {
+  const stored = readStorage('onkyou.mobile.theme', 'otoha.mobile.theme');
+  if (themeOptions.some(option => option.id === stored)) return stored as ThemeId;
   return 'dark-pink';
 }
 
 function readSpeed(): number {
-  try {
-    const stored = Number(localStorage.getItem('otoha.mobile.speed'));
-    if ([1, 1.25, 1.5, 2].includes(stored)) return stored;
-  } catch { /* Keep the standard playback speed. */ }
+  const stored = Number(readStorage('onkyou.mobile.speed', 'otoha.mobile.speed'));
+  if ((SPEEDS as readonly number[]).includes(stored)) return stored;
   return 1;
 }
 
 function readColumns(): GridColumns {
-  try {
-    const stored = localStorage.getItem('otoha.mobile.columns');
-    if (stored === '1') return 1;
-    if (stored === '3') return 3;
-  } catch { /* Default to two columns when storage is unavailable. */ }
+  const stored = readStorage('onkyou.mobile.columns', 'otoha.mobile.columns');
+  if (stored === '1') return 1;
+  if (stored === '3') return 3;
   return 2;
+}
+
+function readViewMode(): ViewMode {
+  return readStorage('onkyou.mobile.viewMode') === 'list' ? 'list' : 'grid';
+}
+
+function readSource(): LibrarySource | null {
+  const s = readStorage('onkyou.mobile.source');
+  return s === 'local' || s === 'lan' ? s : null;
 }
 
 function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) {
@@ -65,9 +99,9 @@ function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) {
 }
 
 const initialPlayback: PlaybackState = {
-  workId: null, entryId: null, title: '', artist: '', coverPath: null,
+  workId: null, entryId: null, source: 'local', title: '', artist: '', coverPath: null,
   playing: false, error: null, positionMs: 0, durationMs: 0, index: 0, count: 0, repeatMode: 0,
-  sleepMode: 'off', sleepRemainingMs: 0,
+  shuffle: false, speed: 1, queue: [], sleepMode: 'off', sleepRemainingMs: 0,
 };
 
 function formatTime(ms: number) {
@@ -78,10 +112,12 @@ function formatTime(ms: number) {
 
 function errorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (/ECONNREFUSED|Failed to connect|timeout|unreachable|UnknownHost/i.test(message)) return '连接不到电脑。请确认音羽仍在运行，且手机与电脑连接同一 Wi-Fi。';
+  if (/ECONNREFUSED|Failed to connect|timeout|unreachable|UnknownHost/i.test(message)) {
+    return '连接不到电脑。请确认音境仍在运行，且手机与电脑连接同一 Wi-Fi。';
+  }
   if (/401|403|revoked|授权/i.test(message)) return '这台手机的授权已失效，请在电脑端重新配对。';
   if (/SSL|certificate|fingerprint|证书/i.test(message)) return '电脑身份验证失败。请重新扫描电脑当前显示的二维码。';
-  return message || '连接失败，请稍后重试。';
+  return message || '操作失败，请稍后重试。';
 }
 
 function useCover(path: string | null, revision: string | number) {
@@ -105,24 +141,35 @@ function useCover(path: string | null, revision: string | number) {
 
 function Cover({ path, title, className = '', revision = 0, fallback = 'disc' }: { path: string | null; title: string; className?: string; revision?: string | number; fallback?: 'disc' | 'image' }) {
   const { element, source } = useCover(path, revision);
-  return <div className={`cover ${className}`} ref={element}>
-    {source
-      ? <img src={source} alt={fallback === 'image' ? title : `${title}封面`} />
-      : <div className="cover-fallback">{fallback === 'image' ? <ImageIcon size={28} strokeWidth={1.25} /> : <Disc3 size={38} strokeWidth={1.25} />}</div>}
-  </div>;
+  return (
+    <div className={`cover ${className}`} ref={element}>
+      {source
+        ? <img src={source} alt={fallback === 'image' ? title : `${title}封面`} />
+        : <div className="cover-fallback">{fallback === 'image' ? <ImageIcon size={28} strokeWidth={1.25} /> : <Disc3 size={38} strokeWidth={1.25} />}</div>}
+    </div>
+  );
 }
 
 function App() {
+  const [librarySource, setLibrarySource] = useState<LibrarySource>(() => readSource() ?? 'local');
   const [pairing, setPairing] = useState<Pairing | null>(null);
-  const [library, setLibrary] = useState<LibraryResponse | null>(null);
+  const [localLibrary, setLocalLibrary] = useState<LibraryResponse | null>(null);
+  const [lanLibrary, setLanLibrary] = useState<LibraryResponse | null>(null);
+  const [localSettings, setLocalSettings] = useState<LocalSettings>({ scraperLocale: 'zh_cn', scraperSleepIntervalMs: 300 });
+
   const [screen, setScreen] = useState<Screen>('connection');
   const [playlistDrawerOpen, setPlaylistDrawerOpen] = useState(false);
   const [settingsReturnScreen, setSettingsReturnScreen] = useState<'library' | 'connection'>('library');
+  const [sourcesReturnScreen, setSourcesReturnScreen] = useState<'library' | 'settings'>('library');
   const [playerReturnScreen, setPlayerReturnScreen] = useState<'library' | 'work'>('library');
+
   const [theme, setTheme] = useState<ThemeId>(readTheme);
   const [shelf, setShelf] = useState<Shelf>('all');
   const [query, setQuery] = useState('');
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
+  const [sortMode, setSortMode] = useState<SortMode>('added');
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>(null);
+
   const [work, setWork] = useState<MobileWork | null>(null);
   const [entries, setEntries] = useState<MobileEntry[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -133,10 +180,12 @@ function App() {
   const [error, setError] = useState('');
   const [speed, setSpeed] = useState(readSpeed);
   const [columns, setColumns] = useState<GridColumns>(readColumns);
+  const [viewMode, setViewMode] = useState<ViewMode>(readViewMode);
   const [seekPosition, setSeekPosition] = useState<number | null>(null);
   const [online, setOnline] = useState(false);
   const [focusEntryId, setFocusEntryId] = useState<string | null>(null);
   const [locatingTrack, setLocatingTrack] = useState(false);
+
   const [subtitleOpen, setSubtitleOpen] = useState(false);
   const [trackSubtitles, setTrackSubtitles] = useState<MobileSubtitleOption[]>([]);
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null);
@@ -145,16 +194,50 @@ function App() {
   const [subtitleContentLoading, setSubtitleContentLoading] = useState(false);
   const [subtitleError, setSubtitleError] = useState('');
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
+
   const [workTab, setWorkTab] = useState<'files' | 'images'>('files');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [sleepSheetOpen, setSleepSheetOpen] = useState(false);
   const [sleepCustomMinutes, setSleepCustomMinutes] = useState('');
+  const [queueSheetOpen, setQueueSheetOpen] = useState(false);
+  const [playlistSheetTarget, setPlaylistSheetTarget] = useState<string[] | null>(null);
+  const [textPreviewEntry, setTextPreviewEntry] = useState<MobileEntry | null>(null);
+
+  // Local multi-select & batch sync
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedWorkIds, setSelectedWorkIds] = useState<Set<string>>(new Set());
+  const [batchSyncing, setBatchSyncing] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<BatchSyncProgress | null>(null);
+  const [batchSummary, setBatchSummary] = useState<string>('');
+
+  // Playlist editing inside drawer
+  const [newPlaylistName, setNewPlaylistName] = useState('');
+  const [renamingPlaylistId, setRenamingPlaylistId] = useState<string | null>(null);
+  const [renamingPlaylistValue, setRenamingPlaylistValue] = useState('');
+  const [confirmRemoveRootId, setConfirmRemoveRootId] = useState<string | null>(null);
+
+  // Work detail inline metadata editor
+  const [workEditorOpen, setWorkEditorOpen] = useState(false);
+  const [editTitle, setEditTitle] = useState('');
+  const [editRjId, setEditRjId] = useState('');
+  const [editCircle, setEditCircle] = useState('');
+  const [editCvs, setEditCvs] = useState('');
+  const [editTags, setEditTags] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [workSyncing, setWorkSyncing] = useState(false);
+
   const playlistTrigger = useRef<HTMLButtonElement>(null);
   const playlistDrawer = useRef<HTMLElement>(null);
   const playlistClose = useRef<HTMLButtonElement>(null);
   const filterReturn = useRef<{ screen: 'work' | 'player'; work: MobileWork | null; entries: MobileEntry[]; expanded: Set<string>; playerReturnScreen: 'library' | 'work' } | null>(null);
   const subtitleListCache = useRef<Map<string, MobileSubtitleOption[]>>(new Map());
   const subtitleContentCache = useRef<Map<string, SubtitleContentResponse>>(new Map());
+
+  const library = librarySource === 'local' ? localLibrary : lanLibrary;
+  const setActiveLibrary = useCallback((next: LibraryResponse | null, src: LibrarySource = librarySource) => {
+    if (src === 'local') setLocalLibrary(next);
+    else setLanLibrary(next);
+  }, [librarySource]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -167,60 +250,120 @@ function App() {
         .then(() => native.setSystemBarBackground({ color }))
         .catch(console.error);
     }
-    try { localStorage.setItem('otoha.mobile.theme', theme); } catch { /* Theme still applies for this session. */ }
+    try { localStorage.setItem('onkyou.mobile.theme', theme); } catch { /* Ignore storage error */ }
   }, [theme]);
 
   useEffect(() => {
-    try { localStorage.setItem('otoha.mobile.speed', String(speed)); } catch { /* Playback remains available. */ }
+    try { localStorage.setItem('onkyou.mobile.speed', String(speed)); } catch {}
   }, [speed]);
 
   useEffect(() => {
-    try { localStorage.setItem('otoha.mobile.columns', String(columns)); } catch { /* Layout remains available. */ }
+    try { localStorage.setItem('onkyou.mobile.columns', String(columns)); } catch {}
   }, [columns]);
+
+  useEffect(() => {
+    try { localStorage.setItem('onkyou.mobile.viewMode', viewMode); } catch {}
+  }, [viewMode]);
+
+  useEffect(() => {
+    try { localStorage.setItem('onkyou.mobile.source', librarySource); } catch {}
+  }, [librarySource]);
 
   useEffect(() => {
     subtitleListCache.current.clear();
     subtitleContentCache.current.clear();
-  }, [library?.revision]);
+  }, [library?.revision, librarySource]);
 
-  const refresh = useCallback(async () => {
+  const refreshSource = useCallback(async (targetSource: LibrarySource, rescanLocal = false) => {
     setRefreshing(true);
     try {
-      const value = await getJson<LibraryResponse>('/v1/library');
-      setLibrary(value);
-      setOnline(true);
-      setError('');
-      if (Capacitor.isNativePlatform()) {
-        native.getPairing().then(({ pairing: latest }) => { if (latest) setPairing(latest); }).catch(() => {});
+      const value = targetSource === 'local'
+        ? (rescanLocal ? await native.localRescan() : await native.localGetLibrary())
+        : await fetchLibrary('lan');
+      if (targetSource === 'local') {
+        setLocalLibrary(value);
+      } else {
+        setLanLibrary(value);
+        setOnline(true);
+        if (Capacitor.isNativePlatform()) {
+          native.getPairing().then(({ pairing: latest }) => { if (latest) setPairing(latest); }).catch(() => {});
+        }
       }
+      setError('');
+      return value;
     } catch (failure) {
-      setOnline(false);
+      if (targetSource === 'lan') setOnline(false);
       setError(errorMessage(failure));
+      return null;
     } finally {
       setRefreshing(false);
     }
   }, []);
 
+  const refresh = useCallback(() => refreshSource(librarySource, librarySource === 'local'), [librarySource, refreshSource]);
+
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
-    native.getPairing().then(({ pairing: saved }) => {
-      if (saved) { setPairing(saved); setScreen('library'); refresh(); }
+    let active = true;
+    Promise.all([
+      native.localGetLibrary().catch(() => null),
+      native.getPairing().catch(() => ({ pairing: null })),
+      native.localGetSettings().catch(() => null),
+    ]).then(([localLib, pairRes, settingsRes]) => {
+      if (!active) return;
+      if (settingsRes) setLocalSettings(settingsRes);
+      if (localLib) setLocalLibrary(localLib);
+      const savedPairing = pairRes?.pairing ?? null;
+      if (savedPairing) setPairing(savedPairing);
+
+      const hasLocalRoots = (localLib?.roots?.length ?? 0) > 0;
+      const savedSource = readSource();
+
+      if (savedPairing && !hasLocalRoots) {
+        setLibrarySource('lan');
+        setScreen('library');
+        void refreshSource('lan');
+      } else if (savedSource === 'lan' && savedPairing) {
+        setLibrarySource('lan');
+        setScreen('library');
+        void refreshSource('lan');
+      } else if (hasLocalRoots) {
+        setLibrarySource('local');
+        setScreen('library');
+      } else if (savedPairing) {
+        setLibrarySource('lan');
+        setScreen('library');
+        void refreshSource('lan');
+      }
     }).catch(failure => setError(errorMessage(failure)));
+
     native.getPlayback().then(setPlayback).catch(() => {});
-    const listener = native.addListener('playback', setPlayback);
-    const onVisible = () => { if (document.visibilityState === 'visible') { native.getPlayback().then(setPlayback).catch(() => {}); native.getPairing().then(({ pairing: saved }) => { if (saved) refresh(); }).catch(() => {}); } };
+    const playListener = native.addListener('playback', setPlayback);
+    const syncListener = native.addListener('batchSyncProgress', setBatchProgress);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        native.getPlayback().then(setPlayback).catch(() => {});
+      }
+    };
     document.addEventListener('visibilitychange', onVisible);
-    return () => { listener.then(item => item.remove()); document.removeEventListener('visibilitychange', onVisible); };
-  }, [refresh]);
+    return () => {
+      active = false;
+      playListener.then(item => item.remove());
+      syncListener.then(item => item.remove());
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [refreshSource]);
 
   useEffect(() => {
-    if (!pairing || screen !== 'library') return;
-    const timer = window.setInterval(refresh, 30000);
+    if (librarySource !== 'lan' || !pairing || screen !== 'library') return;
+    const timer = window.setInterval(() => { void refreshSource('lan'); }, 30000);
     return () => window.clearInterval(timer);
-  }, [pairing, screen, refresh]);
+  }, [librarySource, pairing, screen, refreshSource]);
 
   useEffect(() => {
-    if (library && shelf !== 'all' && shelf !== 'favorites' && !library.playlists.some(list => list.id === shelf)) setShelf('all');
+    if (library && shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !library.playlists.some(list => list.id === shelf)) {
+      setShelf('all');
+    }
   }, [library, shelf]);
 
   useEffect(() => {
@@ -231,7 +374,7 @@ function App() {
     playlistClose.current?.focus();
     const onTab = (event: KeyboardEvent) => {
       if (event.key !== 'Tab' || !playlistDrawer.current) return;
-      const focusable = [...playlistDrawer.current.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+      const focusable = [...playlistDrawer.current.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled)')];
       const first = focusable[0];
       const last = focusable.at(-1);
       if (!first || !last) return;
@@ -246,15 +389,23 @@ function App() {
     };
   }, [playlistDrawerOpen, screen]);
 
+  const hasLocalRoots = (localLibrary?.roots?.length ?? 0) > 0;
+  const canReturnLibrary = Boolean(pairing || hasLocalRoots);
+
   useEffect(() => {
     const onBack = () => {
       if (lightboxIndex !== null) setLightboxIndex(null);
+      else if (textPreviewEntry !== null) setTextPreviewEntry(null);
+      else if (playlistSheetTarget !== null) setPlaylistSheetTarget(null);
+      else if (queueSheetOpen) setQueueSheetOpen(false);
       else if (sleepSheetOpen) setSleepSheetOpen(false);
       else if (playlistDrawerOpen) setPlaylistDrawerOpen(false);
+      else if (selectMode) { setSelectMode(false); setSelectedWorkIds(new Set()); }
+      else if (screen === 'sources') setScreen(sourcesReturnScreen);
       else if (screen === 'settings') setScreen(settingsReturnScreen);
       else if (screen === 'player' && subtitleOpen) setSubtitleOpen(false);
       else if (screen === 'player') setScreen(playerReturnScreen);
-      else if (screen === 'work' || (screen === 'connection' && pairing)) setScreen('library');
+      else if (screen === 'work' || (screen === 'connection' && canReturnLibrary)) setScreen('library');
       else if (screen === 'library' && libraryFilter && filterReturn.current) {
         const saved = filterReturn.current;
         setWork(saved.work);
@@ -264,19 +415,29 @@ function App() {
         setLibraryFilter(null);
         filterReturn.current = null;
         setScreen(saved.screen);
-      }
-      else void native.minimize().catch(failure => setError(errorMessage(failure)));
+      } else void native.minimize().catch(failure => setError(errorMessage(failure)));
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && (sleepSheetOpen || playlistDrawerOpen)) { event.preventDefault(); onBack(); }
+      if (event.key === 'Escape' && (sleepSheetOpen || playlistDrawerOpen || queueSheetOpen || playlistSheetTarget !== null || textPreviewEntry !== null)) {
+        event.preventDefault();
+        onBack();
+      }
     };
-    window.addEventListener('otoha:back', onBack);
+    window.addEventListener('onkyou:back', onBack);
     window.addEventListener('keydown', onKeyDown);
-    return () => { window.removeEventListener('otoha:back', onBack); window.removeEventListener('keydown', onKeyDown); };
-  }, [screen, pairing, work, libraryFilter, playerReturnScreen, playlistDrawerOpen, settingsReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen]);
+    return () => { window.removeEventListener('onkyou:back', onBack); window.removeEventListener('keydown', onKeyDown); };
+  }, [
+    screen, canReturnLibrary, work, libraryFilter, playerReturnScreen, playlistDrawerOpen,
+    settingsReturnScreen, sourcesReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen,
+    queueSheetOpen, playlistSheetTarget, textPreviewEntry, selectMode,
+  ]);
+
+  const activePlaybackSource: LibrarySource = playback.source === 'lan' || playback.source === 'local'
+    ? playback.source
+    : (pairing ? 'lan' : 'local');
 
   useEffect(() => {
-    if (screen !== 'player' || !pairing || !playback.workId || !playback.entryId) {
+    if (screen !== 'player' || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
       if (!playback.workId || !playback.entryId) {
         setTrackSubtitles([]);
         setSelectedSubtitleId(null);
@@ -289,11 +450,11 @@ function App() {
     }
     const workId = playback.workId;
     const entryId = playback.entryId;
-    const cacheKey = `${workId}:${entryId}`;
+    const cacheKey = `${activePlaybackSource}:${workId}:${entryId}`;
     const cached = subtitleListCache.current.get(cacheKey);
     if (cached) {
       const nextSub = cached.find(item => item.matched)?.id ?? null;
-      const cachedBody = nextSub ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null : null;
+      const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
       setTrackSubtitles(cached);
       setSelectedSubtitleId(nextSub);
       setSubtitleContent(cachedBody);
@@ -307,13 +468,13 @@ function App() {
     setSubtitleContent(null);
     setSubtitleError('');
     setSubtitleListLoading(true);
-    getJson<TrackSubtitlesResponse>(`/v1/works/${workId}/tracks/${entryId}/subtitles`)
+    fetchTrackSubtitles(activePlaybackSource, workId, entryId)
       .then(response => {
         if (!active) return;
         const list = Array.isArray(response.subtitles) ? response.subtitles : [];
         setBoundedCache(subtitleListCache.current, cacheKey, list);
         const nextSub = list.find(item => item.matched)?.id ?? null;
-        const cachedBody = nextSub ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null : null;
+        const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
         setTrackSubtitles(list);
         setSelectedSubtitleId(nextSub);
         setSubtitleContent(cachedBody);
@@ -325,16 +486,16 @@ function App() {
         setSubtitleListLoading(false);
       });
     return () => { active = false; };
-  }, [screen, pairing, playback.workId, playback.entryId, subtitleReloadKey]);
+  }, [screen, activePlaybackSource, pairing, playback.workId, playback.entryId, subtitleReloadKey]);
 
   useEffect(() => {
-    if (screen !== 'player' || !subtitleOpen || !pairing || !playback.workId || !selectedSubtitleId) {
+    if (screen !== 'player' || !subtitleOpen || !playback.workId || !selectedSubtitleId || (activePlaybackSource === 'lan' && !pairing)) {
       if (!selectedSubtitleId) { setSubtitleContent(null); setSubtitleContentLoading(false); }
       return;
     }
     const workId = playback.workId;
     const subtitleId = selectedSubtitleId;
-    const cacheKey = `${workId}:${subtitleId}`;
+    const cacheKey = `${activePlaybackSource}:${workId}:${subtitleId}`;
     const cached = subtitleContentCache.current.get(cacheKey);
     if (cached) {
       setSubtitleContent(cached);
@@ -345,7 +506,7 @@ function App() {
     let active = true;
     setSubtitleContentLoading(true);
     setSubtitleError('');
-    getJson<SubtitleContentResponse>(`/v1/works/${workId}/subtitles/${subtitleId}`)
+    fetchSubtitle(activePlaybackSource, workId, subtitleId)
       .then(data => {
         if (!active) return;
         setBoundedCache(subtitleContentCache.current, cacheKey, data);
@@ -358,18 +519,63 @@ function App() {
         setSubtitleContentLoading(false);
       });
     return () => { active = false; };
-  }, [screen, subtitleOpen, pairing, playback.workId, selectedSubtitleId, subtitleReloadKey]);
+  }, [screen, subtitleOpen, activePlaybackSource, pairing, playback.workId, selectedSubtitleId, subtitleReloadKey]);
+
+  const switchSource = (next: LibrarySource) => {
+    if (next === librarySource) return;
+    setSelectMode(false);
+    setSelectedWorkIds(new Set());
+    setLibraryFilter(null);
+    setFormatFilter('all');
+    setShelf('all');
+    setError('');
+    setLibrarySource(next);
+    if (next === 'local') {
+      void refreshSource('local', false).then(() => setScreen('library'));
+    } else if (pairing) {
+      setScreen('library');
+      void refreshSource('lan');
+    } else {
+      setScreen('connection');
+    }
+  };
+
+  const pickLocalFolder = async () => {
+    setBusy(true);
+    setError('');
+    try {
+      const nextLib = await native.localPickRoot();
+      setLocalLibrary(nextLib);
+      setLibrarySource('local');
+      setScreen('library');
+    } catch (failure) {
+      if (!/cancel/i.test(String(failure))) setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeLocalRoot = async (rootId: string) => {
+    try {
+      const nextLib = await native.localRemoveRoot({ rootId });
+      setLocalLibrary(nextLib);
+      setConfirmRemoveRootId(null);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  };
 
   const connect = async (qr: string) => {
     if (!qr.trim()) return;
     setBusy(true);
     setError('');
     try {
-      const connected = await native.pair({ qr: qr.trim(), deviceName: 'Android 音羽' });
+      const connected = await native.pair({ qr: qr.trim(), deviceName: 'Android 音境' });
       setPairing(connected);
       setQrInput('');
+      setLibrarySource('lan');
       setScreen('library');
-      await refresh();
+      await refreshSource('lan');
     } catch (failure) { setError(errorMessage(failure)); }
     finally { setBusy(false); }
   };
@@ -385,21 +591,52 @@ function App() {
     subtitleContentCache.current.clear();
     setSubtitleOpen(false);
     setSleepSheetOpen(false);
+    setQueueSheetOpen(false);
     setLightboxIndex(null);
-    setPairing(null); setLibrary(null); setWork(null); setEntries([]);
-    setScreen('connection'); setOnline(false); setError(''); setPlayback(initialPlayback);
+    setPairing(null);
+    setLanLibrary(null);
+    setOnline(false);
+    setError('');
+    if (hasLocalRoots) {
+      setLibrarySource('local');
+      setScreen('library');
+    } else {
+      setWork(null);
+      setEntries([]);
+      setPlayback(initialPlayback);
+      setScreen('connection');
+    }
   };
 
-  const openWork = async (selected: MobileWork, activeEntryId?: string) => {
+  const syncEditorFields = (w: MobileWork) => {
+    setEditTitle(w.manualTitle || w.title || '');
+    setEditRjId(w.manualRjId || w.rjId || '');
+    setEditCircle(w.circle || '');
+    setEditCvs((w.cvs || []).join(', '));
+    setEditTags((w.tags || []).join(', '));
+    setEditDesc(w.description || '');
+  };
+
+  const openWork = async (selected: MobileWork, activeEntryId?: string, overrideSource?: LibrarySource) => {
+    const src = overrideSource ?? librarySource;
     setLightboxIndex(null);
     setWorkTab('files');
+    setWorkEditorOpen(false);
+    setTextPreviewEntry(null);
+    if (overrideSource && overrideSource !== librarySource) setLibrarySource(overrideSource);
     if (!activeEntryId) {
-      setWork(selected); setEntries([]); setExpanded(new Set()); setFocusEntryId(null);
-      setError(''); setScreen('work');
+      setWork(selected);
+      syncEditorFields(selected);
+      setEntries([]);
+      setExpanded(new Set());
+      setFocusEntryId(null);
+      setError('');
+      setScreen('work');
     }
     try {
-      const response = await getJson<{ entries: MobileEntry[] }>(`/v1/works/${selected.id}/entries`);
+      const response = await fetchWorkEntries(src, selected.id);
       setWork(selected);
+      syncEditorFields(selected);
       setEntries(response.entries);
       const activeEntry = response.entries.find(entry => entry.id === activeEntryId);
       if (activeEntry) {
@@ -419,8 +656,11 @@ function App() {
         if (activeEntryId) setError('当前音轨已不在此作品的目录中。');
       }
       if (activeEntryId) setScreen('work');
-      setOnline(true);
-    } catch (failure) { setOnline(false); setError(errorMessage(failure)); }
+      if (src === 'lan') setOnline(true);
+    } catch (failure) {
+      if (src === 'lan') setOnline(false);
+      setError(errorMessage(failure));
+    }
   };
 
   useEffect(() => {
@@ -432,17 +672,18 @@ function App() {
 
   const viewCurrentWork = async () => {
     if (!playback.workId || !playback.entryId) return;
+    const src = activePlaybackSource;
     setLocatingTrack(true);
     setError('');
     try {
-      let currentLibrary = library;
-      if (!currentLibrary?.works.some(item => item.id === playback.workId)) {
-        currentLibrary = await getJson<LibraryResponse>('/v1/library');
-        setLibrary(currentLibrary);
+      let targetLib = src === 'local' ? localLibrary : lanLibrary;
+      if (!targetLib?.works.some(item => item.id === playback.workId)) {
+        targetLib = await fetchLibrary(src);
+        setActiveLibrary(targetLib, src);
       }
-      const selected = currentLibrary.works.find(item => item.id === playback.workId);
+      const selected = targetLib.works.find(item => item.id === playback.workId);
       if (!selected) { setError('当前作品已不在音声库中。'); return; }
-      await openWork(selected, playback.entryId);
+      await openWork(selected, playback.entryId, src);
     } catch (failure) { setError(errorMessage(failure)); }
     finally { setLocatingTrack(false); }
   };
@@ -470,11 +711,18 @@ function App() {
     setQuery('');
     clearLibraryFilter();
     setPlaylistDrawerOpen(false);
+    setSortMode(next !== 'all' && next !== 'recent' && next !== 'favorites' ? 'playlist' : 'added');
   };
 
   const openSettings = (from: 'library' | 'connection') => {
     setSettingsReturnScreen(from);
     setScreen('settings');
+  };
+
+  const openSources = (from: 'library' | 'settings') => {
+    setSourcesReturnScreen(from);
+    setPlaylistDrawerOpen(false);
+    setScreen('sources');
   };
 
   const openPlayer = () => {
@@ -485,6 +733,7 @@ function App() {
 
   const audioEntries = useMemo(() => entries.filter(entry => entry.type === 'audio' && entry.url && entry.extension.toLowerCase() !== '.wma'), [entries]);
   const imageEntries = useMemo(() => entries.filter(entry => entry.type === 'image' && entry.url), [entries]);
+
   const applySleep = async (mode: 'off' | 'timer' | 'track', minutes?: number) => {
     try {
       await native.setSleep({ mode, minutes });
@@ -497,33 +746,234 @@ function App() {
       setSleepSheetOpen(false);
     } catch (failure) { setError(errorMessage(failure)); }
   };
+
   const playTrack = async (selected: MobileEntry) => {
     if (!work) return;
     const tracks: QueueTrack[] = audioEntries.map(entry => ({
-      workId: work.id, entryId: entry.id, title: entry.name.replace(/\.[^.]+$/, ''),
-      artist: work.circle || work.title, coverPath: work.coverUrl, path: entry.url!,
+      workId: work.id,
+      entryId: entry.id,
+      source: librarySource,
+      title: entry.name.replace(/\.[^.]+$/, ''),
+      artist: work.circle || work.title,
+      coverPath: work.coverUrl,
+      path: entry.url!,
     }));
     const index = tracks.findIndex(track => track.entryId === selected.id);
     if (index < 0) return;
     try {
-      await native.play({ tracks, index, revision: String(library?.revision ?? 0) });
+      await native.play({ tracks, index, source: librarySource, revision: String(library?.revision ?? 0) });
       if (speed !== 1) await native.control({ action: 'speed', value: speed });
-    }
-    catch (failure) { setError(errorMessage(failure)); }
+      if (librarySource === 'local') {
+        void native.localGetLibrary().then(setLocalLibrary).catch(() => {});
+      }
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  const quickPlayWork = async (target: MobileWork) => {
+    try {
+      const { entries: list } = await fetchWorkEntries(librarySource, target.id);
+      const audios = list.filter(e => e.type === 'audio' && e.url && e.extension.toLowerCase() !== '.wma');
+      if (!audios.length) {
+        await openWork(target);
+        return;
+      }
+      const tracks: QueueTrack[] = audios.map(entry => ({
+        workId: target.id,
+        entryId: entry.id,
+        source: librarySource,
+        title: entry.name.replace(/\.[^.]+$/, ''),
+        artist: target.circle || target.title,
+        coverPath: target.coverUrl,
+        path: entry.url!,
+      }));
+      await native.play({ tracks, index: 0, source: librarySource, revision: String(library?.revision ?? 0) });
+      if (speed !== 1) await native.control({ action: 'speed', value: speed });
+    } catch (failure) { setError(errorMessage(failure)); }
   };
 
   const openVideo = async (selected: MobileEntry) => {
-    if (!selected.url) return;
-    try { await native.openVideo({ path: selected.url, title: selected.name.replace(/\.[^.]+$/, '') }); }
-    catch (failure) { setError(errorMessage(failure)); }
+    if (!selected.url || !work) return;
+    try {
+      await native.openVideo({
+        path: selected.url,
+        title: selected.name.replace(/\.[^.]+$/, ''),
+        source: librarySource,
+        workId: work.id,
+        entryId: selected.id,
+      });
+    } catch (failure) { setError(errorMessage(failure)); }
   };
 
-  const control = async (action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat', value?: number) => {
+  const control = async (
+    action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump',
+    value?: number,
+  ) => {
     try {
       await native.control({ action, value });
       if (action === 'repeat' && value !== undefined) setPlayback(previous => ({ ...previous, repeatMode: value }));
+      if (action === 'shuffle' && value !== undefined) setPlayback(previous => ({ ...previous, shuffle: value !== 0 }));
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  // ---- Local Editing, Playlists & Sync Handlers ----
+
+  const toggleWorkFavorite = async (target: MobileWork) => {
+    if (librarySource !== 'local') return;
+    try {
+      const res = await native.localUpdateWork({ workId: target.id, patch: { favorite: !target.favorite } });
+      setLocalLibrary(res.library);
+      if (work?.id === target.id) setWork(res.work);
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  const saveWorkEdits = async () => {
+    if (!work || librarySource !== 'local') return;
+    setWorkSyncing(true);
+    setError('');
+    try {
+      const patch = {
+        title: editTitle.trim(),
+        rjId: editRjId.trim(),
+        circle: editCircle.trim(),
+        cvs: editCvs.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
+        tags: editTags.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
+        description: editDesc.trim(),
+      };
+      const res = await native.localUpdateWork({ workId: work.id, patch });
+      setLocalLibrary(res.library);
+      setWork(res.work);
+      syncEditorFields(res.work);
+      setWorkEditorOpen(false);
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setWorkSyncing(false); }
+  };
+
+  const syncSingleWork = async () => {
+    if (!work || librarySource !== 'local') return;
+    setWorkSyncing(true);
+    setError('');
+    try {
+      if (editRjId.trim() !== (work.rjId || '')) {
+        await native.localUpdateWork({ workId: work.id, patch: { rjId: editRjId.trim() } });
+      }
+      const res = await native.localSyncMetadata({ workId: work.id, force: true });
+      setLocalLibrary(res.library);
+      setWork(res.work);
+      syncEditorFields(res.work);
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setWorkSyncing(false); }
+  };
+
+  const pickLocalWorkCover = async () => {
+    if (!work || librarySource !== 'local') return;
+    try {
+      const res = await native.localPickCover({ workId: work.id });
+      setLocalLibrary(res.library);
+      setWork(res.work);
+    } catch (failure) {
+      if (!/cancel/i.test(String(failure))) setError(errorMessage(failure));
     }
-    catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  const startBatchSync = async (workIds?: string[]) => {
+    if (librarySource !== 'local' || batchSyncing) return;
+    setBatchSyncing(true);
+    setBatchSummary('');
+    setBatchProgress(null);
+    setError('');
+    try {
+      const result = await native.localBatchSyncMetadata({ workIds, force: Boolean(workIds?.length) });
+      setLocalLibrary(result.library);
+      setBatchSummary(`匹配完成：成功 ${result.synced}，未匹配 ${result.skipped}，失败 ${result.failed}`);
+      if (workIds?.length) {
+        setSelectMode(false);
+        setSelectedWorkIds(new Set());
+      }
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally {
+      setBatchSyncing(false);
+      setBatchProgress(null);
+    }
+  };
+
+  const handleBulkFavorite = async (fav: boolean) => {
+    if (librarySource !== 'local' || selectedWorkIds.size === 0) return;
+    setBusy(true);
+    try {
+      let latest: LibraryResponse | null = null;
+      for (const id of selectedWorkIds) {
+        const res = await native.localUpdateWork({ workId: id, patch: { favorite: fav } });
+        latest = res.library;
+      }
+      if (latest) setLocalLibrary(latest);
+      setSelectMode(false);
+      setSelectedWorkIds(new Set());
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  };
+
+  const handlePlaylistSheetToggle = async (playlistId: string, included: boolean) => {
+    if (!playlistSheetTarget || librarySource !== 'local') return;
+    setBusy(true);
+    try {
+      const next = included && playlistSheetTarget.length === 1
+        ? await native.localRemoveWorkFromPlaylist({ playlistId, workId: playlistSheetTarget[0] })
+        : await native.localAddWorkToPlaylist({ playlistId, workIds: playlistSheetTarget });
+      setLocalLibrary(next);
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  };
+
+  const handlePlaylistSheetCreate = async (name: string) => {
+    if (!playlistSheetTarget || librarySource !== 'local') return;
+    setBusy(true);
+    try {
+      const created = await native.localCreatePlaylist({ name });
+      const newList = created.playlists.find(p => p.name.toLowerCase() === name.trim().toLowerCase());
+      if (newList) {
+        const updated = await native.localAddWorkToPlaylist({ playlistId: newList.id, workIds: playlistSheetTarget });
+        setLocalLibrary(updated);
+      } else {
+        setLocalLibrary(created);
+      }
+    } catch (failure) { setError(errorMessage(failure)); }
+    finally { setBusy(false); }
+  };
+
+  const createDrawerPlaylist = async () => {
+    const trimmed = newPlaylistName.trim();
+    if (!trimmed || librarySource !== 'local') return;
+    try {
+      const next = await native.localCreatePlaylist({ name: trimmed });
+      setLocalLibrary(next);
+      setNewPlaylistName('');
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  const commitRenamePlaylist = async () => {
+    const trimmed = renamingPlaylistValue.trim();
+    if (!renamingPlaylistId || !trimmed || librarySource !== 'local') return;
+    try {
+      const next = await native.localRenamePlaylist({ playlistId: renamingPlaylistId, name: trimmed });
+      setLocalLibrary(next);
+      setRenamingPlaylistId(null);
+      setRenamingPlaylistValue('');
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  const deleteDrawerPlaylist = async (playlistId: string) => {
+    if (librarySource !== 'local') return;
+    try {
+      const next = await native.localDeletePlaylist({ playlistId });
+      setLocalLibrary(next);
+    } catch (failure) { setError(errorMessage(failure)); }
+  };
+
+  const updateLocalSetting = async (patch: Partial<LocalSettings>) => {
+    try {
+      const updated = await native.localSaveSettings(patch);
+      setLocalSettings(updated);
+    } catch (failure) { setError(errorMessage(failure)); }
   };
 
   const toggleFolder = (path: string) => setExpanded(previous => {
@@ -533,188 +983,970 @@ function App() {
   });
 
   const renderTree = (parent = '', depth = 0): React.ReactNode => entries.filter(entry => entry.parent === parent).map(entry => {
-    if (entry.type === 'folder') return <div key={entry.id} className="folder-group">
-      <button className="folder-row" style={{ paddingLeft: `${16 + depth * 15}px` }} onClick={() => toggleFolder(entry.path)} aria-expanded={expanded.has(entry.path)}>
-        {expanded.has(entry.path) ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
-        <span className="folder-spine" /><span className="folder-name">{entry.name}</span>
+    if (entry.type === 'folder') return (
+      <div key={entry.id} className="folder-group">
+        <button className="folder-row" style={{ paddingLeft: `${16 + depth * 15}px` }} onClick={() => toggleFolder(entry.path)} aria-expanded={expanded.has(entry.path)}>
+          {expanded.has(entry.path) ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+          <span className="folder-spine" /><span className="folder-name">{entry.name}</span>
+        </button>
+        {expanded.has(entry.path) && <div className="folder-children">{renderTree(entry.path, depth + 1)}</div>}
+      </div>
+    );
+    if (entry.type === 'video') return (
+      <button key={entry.id} className="track-row video-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => openVideo(entry)}>
+        <span className="track-icon"><Video size={17} /></span>
+        <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
+        <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'VIDEO'}</span>
       </button>
-      {expanded.has(entry.path) && <div className="folder-children">{renderTree(entry.path, depth + 1)}</div>}
-    </div>;
-    if (entry.type === 'video') return <button key={entry.id} className="track-row video-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => openVideo(entry)}>
-      <span className="track-icon"><Video size={17} /></span>
-      <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
-      <span className="track-extension">MP4</span>
-    </button>;
+    );
     if (entry.type === 'image' && entry.url) {
       const imageIndex = imageEntries.findIndex(item => item.id === entry.id);
-      return <button key={entry.id} data-entry-id={entry.id} className="track-row image-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}>
-        <span className="track-icon"><ImageIcon size={17} /></span>
-        <span className="track-name">{entry.name}</span>
-        <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'IMG'}</span>
-      </button>;
+      return (
+        <button key={entry.id} data-entry-id={entry.id} className="track-row image-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}>
+          <span className="track-icon"><ImageIcon size={17} /></span>
+          <span className="track-name">{entry.name}</span>
+          <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'IMG'}</span>
+        </button>
+      );
+    }
+    if (entry.type === 'text' && librarySource === 'local') {
+      return (
+        <button key={entry.id} className="track-row text-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => setTextPreviewEntry(entry)}>
+          <span className="track-icon"><FileText size={16} /></span>
+          <span className="track-name">{entry.name}</span>
+          <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'TXT'}</span>
+        </button>
+      );
     }
     if (entry.type !== 'audio') return null;
-    if (entry.extension.toLowerCase() === '.wma') return <div key={entry.id} className="track-row unsupported" style={{ paddingLeft: `${19 + depth * 16}px` }}>
-      <span className="track-icon"><Music2 size={16} /></span>
-      <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
-      <span className="track-extension">WMA · 请在电脑端收听</span>
-    </div>;
+    if (entry.extension.toLowerCase() === '.wma') return (
+      <div key={entry.id} className="track-row unsupported" style={{ paddingLeft: `${19 + depth * 16}px` }}>
+        <span className="track-icon"><Music2 size={16} /></span>
+        <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
+        <span className="track-extension">WMA</span>
+      </div>
+    );
     const active = playback.workId === work?.id && playback.entryId === entry.id;
     const trackTitle = entry.name.replace(/\.[^.]+$/, '');
-    return <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => playTrack(entry)}>
-      <span className="track-icon">{active && playback.playing ? <Music2 size={17} /> : <Play size={15} fill="currentColor" />}</span>
-      {active ? <MarqueeText className="track-name" text={trackTitle} /> : <span className="track-name">{trackTitle}</span>}
-      <span className="track-extension">{entry.extension.replace('.', '').toUpperCase()}</span>
-    </button>;
+    return (
+      <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => playTrack(entry)}>
+        <span className="track-icon">{active && playback.playing ? <Music2 size={17} /> : <Play size={15} fill="currentColor" />}</span>
+        {active ? <MarqueeText className="track-name" text={trackTitle} /> : <span className="track-name">{trackTitle}</span>}
+        <span className="track-extension">{entry.extension.replace('.', '').toUpperCase()}</span>
+      </button>
+    );
   });
 
+  const currentPlaylist = useMemo(() => (
+    shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites'
+      ? library?.playlists.find(list => list.id === shelf) ?? null
+      : null
+  ), [library, shelf]);
+
   const filteredWorks = useMemo(() => {
-    const selected = library?.works.filter(item => shelf === 'all' ? true : shelf === 'favorites' ? item.favorite : library.playlists.find(list => list.id === shelf)?.workIds.includes(item.id)) ?? [];
+    let base: MobileWork[];
+    if (shelf === 'recent') {
+      base = (library?.works ?? [])
+        .filter(item => Boolean(item.lastPlayedAt))
+        .slice()
+        .sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
+    } else if (shelf === 'favorites') {
+      base = (library?.works ?? []).filter(item => item.favorite);
+    } else if (currentPlaylist) {
+      const orderMap = new Map(currentPlaylist.workIds.map((id, idx) => [id, idx]));
+      base = (library?.works ?? [])
+        .filter(item => orderMap.has(item.id))
+        .slice()
+        .sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
+    } else {
+      base = library?.works ?? [];
+    }
+
     const normalized = query.trim().toLocaleLowerCase();
-    return selected.filter(item => {
+    const matched = base.filter(item => {
       const matchesFilter = !libraryFilter
         || (libraryFilter.kind === 'tag' && item.tags?.includes(libraryFilter.value))
         || (libraryFilter.kind === 'circle' && item.circle === libraryFilter.value)
         || (libraryFilter.kind === 'cv' && item.cvs?.includes(libraryFilter.value));
-      return matchesFilter && (!normalized || [item.title, item.circle, item.rjId, ...(item.cvs ?? [])].some(value => value?.toLocaleLowerCase().includes(normalized)));
+      const matchesFormat = formatFilter === 'all'
+        || (formatFilter === 'MP4' ? (item.videoCount > 0 || item.formats?.includes('MP4')) : item.formats?.includes(formatFilter));
+      const matchesQuery = !normalized || [item.title, item.circle, item.rjId, item.seriesName, ...(item.cvs ?? []), ...(item.tags ?? [])]
+        .some(value => value?.toLocaleLowerCase().includes(normalized));
+      return matchesFilter && matchesFormat && matchesQuery;
     });
-  }, [library, shelf, query, libraryFilter]);
+
+    if (sortMode === 'title') {
+      return matched.slice().sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    }
+    if (sortMode === 'recent') {
+      return matched.slice().sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
+    }
+    if (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist) {
+      return matched.slice().sort((a, b) => String(b.addedAt || '').localeCompare(String(a.addedAt || '')));
+    }
+    return matched;
+  }, [library, shelf, currentPlaylist, query, libraryFilter, formatFilter, sortMode]);
+
+  const featuredRecentWork = useMemo(() => {
+    if (shelf !== 'all' || query.trim() || libraryFilter || formatFilter !== 'all' || selectMode) return null;
+    const recent = (library?.works ?? [])
+      .filter(w => Boolean(w.lastPlayedAt))
+      .slice()
+      .sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
+    return recent[0] ?? null;
+  }, [library, shelf, query, libraryFilter, formatFilter, selectMode]);
+
   const currentPlayerWork = useMemo(() => {
     if (!playback.workId) return null;
-    return library?.works.find(item => item.id === playback.workId) ?? (work?.id === playback.workId ? work : null);
-  }, [library, playback.workId, work]);
-  const filterPrefix = libraryFilter?.kind === 'circle' ? '社团' : libraryFilter?.kind === 'cv' ? '声优' : 'ジャンル';
-  const title = shelf === 'all' ? '音声库' : shelf === 'favorites' ? '收藏' : library?.playlists.find(list => list.id === shelf)?.name ?? '播放列表';
+    const activeLib = activePlaybackSource === 'local' ? localLibrary : lanLibrary;
+    return activeLib?.works.find(item => item.id === playback.workId)
+      ?? library?.works.find(item => item.id === playback.workId)
+      ?? (work?.id === playback.workId ? work : null);
+  }, [activePlaybackSource, localLibrary, lanLibrary, library, playback.workId, work]);
+
+  const filterPrefix = libraryFilter?.kind === 'circle' ? '社团' : libraryFilter?.kind === 'cv' ? '声优' : '标签';
+  const title = shelf === 'all' ? '音声库' : shelf === 'recent' ? '最近收听' : shelf === 'favorites' ? '收藏' : currentPlaylist?.name ?? '播放列表';
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
   const repeatLabel = ['顺序播放', '单曲循环', '列表循环'][repeatMode];
+  const shuffleEnabled = Boolean(playback.shuffle);
   const sleepMode = playback.sleepMode === 'timer' || playback.sleepMode === 'track' ? playback.sleepMode : 'off';
   const sleepRemainingMs = typeof playback.sleepRemainingMs === 'number' ? playback.sleepRemainingMs : 0;
-  const sleepLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)} 后暂停` : sleepMode === 'track' ? '播完本曲暂停' : '睡眠定时';
+  const sleepLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)}` : sleepMode === 'track' ? '播完本曲' : '定时';
+  const sleepAriaLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)} 后暂停` : sleepMode === 'track' ? '播完本曲暂停' : '睡眠定时';
+  const sortLabel = sortMode === 'added' ? '添加时间' : sortMode === 'title' ? '标题排序' : sortMode === 'recent' ? '最近收听' : '列表顺序';
+  const queueItems = playback.queue ?? [];
 
-  return <div className="app-shell">
-    {screen === 'connection' && <main className="connection-screen">
-      <div className="connection-heading"><div className="brand-lockup"><img className="brand-icon" src="/icon.png" alt="" /><span>音羽</span></div><button className="icon-button" aria-label="设置" onClick={() => openSettings('connection')}><Settings2 size={23} /></button></div>
-      <h1>连接电脑</h1>
-      <p className="connection-copy">在电脑端开启「手机访问」，然后扫描二维码。</p>
-      <button className="primary-action" onClick={scan} disabled={busy || !Capacitor.isNativePlatform()}><ScanLine size={20} />{busy ? '正在连接…' : '扫描电脑二维码'}</button>
-      <div className="manual-pair"><label htmlFor="pair-code">或粘贴配对内容</label><div className="manual-field"><input id="pair-code" value={qrInput} onChange={event => setQrInput(event.target.value)} placeholder="otoha://pair?..." autoComplete="off" /><button onClick={() => connect(qrInput)} disabled={busy || !qrInput.trim()} aria-label="连接电脑"><ArrowRight size={20} /></button></div></div>
-      {!Capacitor.isNativePlatform() && <p className="hint">请在 Android 应用中扫码连接。浏览器预览仅展示界面。</p>}
-      {error && <p className="error-box" role="alert">{error}</p>}
-    </main>}
+  const cycleSort = () => {
+    const order: SortMode[] = currentPlaylist ? ['playlist', 'added', 'title', 'recent'] : ['added', 'title', 'recent'];
+    const next = order[(order.indexOf(sortMode) + 1) % order.length];
+    setSortMode(next);
+  };
 
-    {screen === 'library' && <main className="library-screen">
-      <header className="library-toolbar"><label className="search-field"><Search size={19} /><input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索作品、社团或 RJ 号" /><span className="sr-only">搜索音声库</span></label><button ref={playlistTrigger} className="playlist-trigger" aria-label="浏览播放列表" aria-expanded={playlistDrawerOpen} onClick={() => setPlaylistDrawerOpen(true)}><ListMusic size={22} /></button></header>
-      <section className="page-intro"><h1>{title}</h1><p>{library ? `${filteredWorks.length} 部作品` : '正在读取电脑音声库'}</p></section>
-      {libraryFilter && <div className="active-filter"><span>{filterPrefix}：{libraryFilter.value}</span><button onClick={clearLibraryFilter} aria-label={`清除 ${libraryFilter.value} 筛选`}><X size={16} />清除</button></div>}
-      {error && <div className="inline-error" role="alert"><span>{error}</span><button onClick={refresh}>重试</button></div>}
-      {!library && !error && <div className="loading-state"><LoaderCircle className="spin" size={26} />正在读取音声库</div>}
-      {library && filteredWorks.length === 0 && <div className="empty-state"><Disc3 size={39} strokeWidth={1.2} /><h2>{libraryFilter || query ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>{!libraryFilter && !query && <p>{shelf === 'all' ? '请在电脑端添加文件夹。' : '请在电脑端整理收藏和播放列表。'}</p>}</div>}
-      {filteredWorks.length > 0 && <div className="work-grid" data-columns={columns}>{filteredWorks.map(item => <button className="work-card" key={item.id} onClick={() => openWork(item)}><Cover path={item.coverUrl} title={item.title} revision={library?.revision} /><span className="work-title">{item.title}</span><span className="work-circle">{item.circle || item.rjId || `${item.audioCount} 条音轨`}</span>{item.cvs?.length > 0 && <span className="work-cvs">{item.cvs.join('、')}</span>}</button>)}</div>}
-      {library && <div className="library-footer"><button onClick={refresh} disabled={refreshing}><RotateCw size={15} className={refreshing ? 'spin' : ''} />刷新音声库</button></div>}
-    </main>}
+  const toggleWorkSelection = (id: string) => {
+    setSelectedWorkIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
-    {screen === 'settings' && <main className="settings-screen">
-      <header className="subbar"><button className="icon-button" aria-label="返回" onClick={() => setScreen(settingsReturnScreen)}><ArrowLeft size={23} /></button><span>设置</span><div className="subbar-spacer" /></header>
-      <div className="settings-content">
-        <section className="settings-group" aria-labelledby="settings-theme"><div className="settings-heading"><Palette size={18} /><h2 id="settings-theme">外观主题</h2></div>
-          <div className="theme-grid">{themeOptions.map(option => <button key={option.id} className={`theme-choice ${theme === option.id ? 'selected' : ''}`} aria-pressed={theme === option.id} aria-label={`${option.mode}主题：${option.name}`} onClick={() => setTheme(option.id)}>
-            <span className="theme-swatch" style={{ background: option.swatches[0] }}><span style={{ background: option.swatches[1] }} /><i style={{ background: option.swatches[2] }} /></span><span className="theme-name">{option.name}</span>{theme === option.id && <Check size={15} className="theme-check" />}
-          </button>)}</div>
-          <div className="setting-row stacked library-view-setting"><span>音声库视图</span><div className="setting-options" role="group" aria-label="音声库视图">{([1, 2, 3] as const).map(count => <button key={count} type="button" className={columns === count ? 'selected' : ''} aria-pressed={columns === count} onClick={() => setColumns(count)}>{count === 1 ? '单栏' : count === 2 ? '双栏' : '三栏'}</button>)}</div></div>
-        </section>
-        <section className="settings-group" aria-labelledby="settings-playback"><div className="settings-heading"><Music2 size={18} /><h2 id="settings-playback">播放</h2></div>
-          <div className="setting-row stacked"><span>播放模式</span><div className="setting-options" role="group" aria-label="播放模式">{['顺序播放', '单曲循环', '列表循环'].map((label, index) => <button key={label} className={repeatMode === index ? 'selected' : ''} aria-pressed={repeatMode === index} disabled={!pairing} onClick={() => control('repeat', index)}>{label}</button>)}</div></div>
-          <div className="setting-row stacked"><span>播放速度</span><div className="setting-options" role="group" aria-label="播放速度">{[1, 1.25, 1.5, 2].map(value => <button key={value} className={speed === value ? 'selected' : ''} aria-pressed={speed === value} onClick={() => { setSpeed(value); if (pairing && playback.entryId) void control('speed', value); }}>{value}×</button>)}</div></div>
-        </section>
-        <section className="settings-group" aria-labelledby="settings-connection"><div className="settings-heading"><Wifi size={18} /><h2 id="settings-connection">电脑连接</h2></div>
-          <div className="connection-summary"><span className={`connection-dot ${online ? 'online' : ''}`} /><div><strong>{pairing ? online ? '已连接' : '暂时离线' : '尚未连接'}</strong>{pairing && <small>{pairing.host}:{pairing.port}</small>}</div></div>
-          {pairing ? <div className="connection-actions"><button onClick={refresh} disabled={refreshing}><RotateCw size={17} className={refreshing ? 'spin' : ''} />刷新音声库</button><button onClick={() => { setError(''); setScreen('connection'); }}><ScanLine size={17} />重新扫码</button><button className="destructive" onClick={() => void disconnect().catch(failure => setError(errorMessage(failure)))}><Unplug size={17} />断开这台电脑</button></div>
-            : <button className="connect-action" onClick={() => setScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>}
-          {error && <p className="error-box" role="alert">{error}</p>}
-        </section>
-        <footer className="settings-version"><span>版本 {appVersion}</span><span className="settings-version-sep" aria-hidden="true">·</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (Capacitor.isNativePlatform()) void native.openCreatorProfile().catch(failure => setError(errorMessage(failure))); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></footer>
-      </div>
-    </main>}
-
-    {screen === 'work' && <main className="work-screen">
-      <header className="subbar"><button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button><span>作品详情</span><div className="subbar-spacer" /></header>
-      {work && <><div className="work-hero"><Cover path={work.coverUrl} title={work.title} className="hero-cover" revision={library?.revision} /><h1>{work.title}</h1><div className="work-credits" aria-label="作品社团与声优">{work.circle ? <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></button> : <span className="credit-fallback">{work.rjId || '未知社团'}</span>}{work.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}</div><div className="work-meta"><span>{work.audioCount} 条音轨</span>{work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}{work.rjId && <span>{work.rjId}</span>}{work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}</div>{work.tags?.length > 0 && <div className="work-tags" aria-label="ジャンル标签">{work.tags.map(tag => <button key={tag} onClick={() => filterLibrary('tag', tag)}>#{tag}</button>)}</div>}</div>
-        <section className="track-section"><div className="section-heading"><h2>音轨与文件夹</h2><span>{imageEntries.length > 0 ? `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 媒体 · ${imageEntries.length} 图` : `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 项`}</span></div>{imageEntries.length > 0 && <div className="work-tabs" role="tablist" aria-label="作品内容分类"><button type="button" role="tab" aria-selected={workTab === 'files'} className={workTab === 'files' ? 'selected' : ''} onClick={() => setWorkTab('files')}>目录</button><button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button></div>}{error && <p className="error-box" role="alert">{error}</p>}{entries.length ? (workTab === 'images' && imageEntries.length > 0 ? <div className="work-image-grid">{imageEntries.map((item, idx) => <button key={item.id} type="button" className="work-image-card" onClick={() => setLightboxIndex(idx)}><Cover path={`${item.url}/thumb`} title={item.name} fallback="image" revision={library?.revision} /><span>{item.name}</span></button>)}</div> : <div className="track-tree">{renderTree()}</div>) : !error && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}</section>
-      </>}
-    </main>}
-
-    {screen === 'player' && <main className="player-screen"><header className="subbar"><button className="icon-button" aria-label="收起播放器" onClick={() => { setSubtitleOpen(false); setScreen(playerReturnScreen); }}><ChevronDown size={26} /></button><span>正在播放</span><div className="subbar-spacer" /></header>
-      <div className={`player-art ${subtitleOpen ? 'is-subtitle' : ''}`}>
-        {subtitleOpen ? (
-          <SubtitleView
-            subtitles={trackSubtitles}
-            selectedId={selectedSubtitleId}
-            content={subtitleContent}
-            loading={subtitleListLoading || subtitleContentLoading}
-            error={subtitleError}
-            positionMs={seekPosition ?? playback.positionMs}
-            onSelectSubtitle={id => setSelectedSubtitleId(id)}
-            onRetry={() => {
-              if (playback.workId && playback.entryId) subtitleListCache.current.delete(`${playback.workId}:${playback.entryId}`);
-              if (playback.workId && selectedSubtitleId) subtitleContentCache.current.delete(`${playback.workId}:${selectedSubtitleId}`);
-              setSubtitleReloadKey(key => key + 1);
-            }}
-            onSeek={ms => {
-              void control('seek', ms);
-              setPlayback(previous => ({ ...previous, positionMs: ms }));
-            }}
-            onExit={() => setSubtitleOpen(false)}
-          />
-        ) : (
-          <>
-            <button className="art-seek" aria-label="后退十五秒" onClick={() => control('seek', Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
-            <button type="button" className="player-cover-trigger" aria-label="查看滚动字幕" onClick={() => setSubtitleOpen(true)}>
-              <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
-              {trackSubtitles.some(item => item.matched) && <span className="cover-subtitle-badge">字幕</span>}
+  return (
+    <div className="app-shell">
+      {screen === 'connection' && (
+        <main className="connection-screen">
+          <div className="connection-heading">
+            <div className="brand-lockup">
+              <img className="brand-icon" src="/icon.png" alt="" />
+              <span>音境</span>
+            </div>
+            <button className="icon-button" aria-label="设置" title="设置" onClick={() => openSettings('connection')}>
+              <Settings2 size={23} />
             </button>
-            <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
-          </>
-        )}
-      </div>
-      <div className="player-title"><MarqueeText as="h1" text={playback.title || '尚未播放'} />{currentPlayerWork && (currentPlayerWork.circle || currentPlayerWork.cvs?.length > 0) ? <div className="player-credits" aria-label="作品社团与声优">{currentPlayerWork.circle && <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', currentPlayerWork.circle)} aria-label={`按社团筛选：${currentPlayerWork.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{currentPlayerWork.circle}</span></button>}{currentPlayerWork.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}</div> : playback.artist ? <MarqueeText as="p" text={playback.artist} /> : <p />}</div>
-      {error && <div className="player-error" role="alert"><span>{error}</span></div>}
-      {playback.error && <div className="player-error" role="alert"><span>{playback.error}</span><button onClick={() => control('retry')}>重试播放</button></div>}
-      <div className="seek-area"><input type="range" aria-label="播放进度" min="0" max={Math.max(1, playback.durationMs)} value={seekPosition ?? playback.positionMs} onChange={event => setSeekPosition(Number(event.target.value))} onPointerUp={event => { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); }} onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); } }} /><div><span>{formatTime(seekPosition ?? playback.positionMs)}</span><span>{formatTime(playback.durationMs)}</span></div></div>
-      <div className="player-controls">
-        <button className={`mode-control ${repeatMode ? 'selected' : ''}`} aria-label={`播放模式：${repeatLabel}，点击切换`} title={repeatLabel} onClick={() => control('repeat', (repeatMode + 1) % 3)}>{repeatMode === 0 ? <ListMusic size={23} /> : repeatMode === 1 ? <Repeat1 size={23} /> : <Repeat2 size={23} />}</button>
-        <button aria-label="上一首" onClick={() => control('previous')}><SkipBack size={25} fill="currentColor" /></button>
-        <button className="play-large" aria-label={playback.playing ? '暂停' : '播放'} onClick={() => control(playback.playing ? 'pause' : 'play')}>{playback.playing ? <Pause size={28} fill="currentColor" /> : <Play size={28} fill="currentColor" />}</button>
-        <button aria-label="下一首" onClick={() => control('next')}><SkipForward size={25} fill="currentColor" /></button>
-        <button className="work-control" aria-label={locatingTrack ? '正在查找所属作品' : '查看所属作品'} title="查看所属作品" onClick={viewCurrentWork} disabled={!playback.workId || locatingTrack}>{locatingTrack ? <LoaderCircle className="spin" size={23} /> : <Disc3 size={23} />}</button>
-      </div>
-      <div className="player-extras"><button onClick={() => { const next = speed === 1 ? 1.25 : speed === 1.25 ? 1.5 : speed === 1.5 ? 2 : 1; setSpeed(next); control('speed', next); }} aria-label="播放速度">{speed.toFixed(speed === 1 ? 0 : speed === 1.5 ? 1 : 2)}× 速度</button><button type="button" className={`player-sleep-btn ${sleepMode !== 'off' ? 'active' : ''}`} aria-label={sleepLabel} onClick={() => setSleepSheetOpen(true)}><Moon size={14} /><span>{sleepLabel}</span></button><span>{playback.count ? `${playback.index + 1} / ${playback.count}` : ''}</span></div>
-    </main>}
+          </div>
+          <h1>连接电脑</h1>
+          <p className="connection-copy">选择本机存储文件夹直接收听，或在电脑端开启手机访问并扫码连接。</p>
+          <button className="primary-action" onClick={() => void pickLocalFolder()} disabled={busy || !Capacitor.isNativePlatform()}>
+            <FolderPlus size={20} />添加本地音声文件夹
+          </button>
+          <button className="secondary-action" onClick={scan} disabled={busy || !Capacitor.isNativePlatform()}>
+            <ScanLine size={20} />{busy ? '正在连接…' : '扫描电脑二维码'}
+          </button>
+          <div className="manual-pair">
+            <label htmlFor="pair-code">或粘贴配对内容</label>
+            <div className="manual-field">
+              <input id="pair-code" value={qrInput} onChange={event => setQrInput(event.target.value)} placeholder="onkyou://pair?..." autoComplete="off" />
+              <button onClick={() => connect(qrInput)} disabled={busy || !qrInput.trim()} aria-label="连接电脑" title="连接电脑">
+                <ArrowRight size={20} />
+              </button>
+            </div>
+          </div>
+          {!Capacitor.isNativePlatform() && <p className="hint">请在 Android 应用中使用本机文件夹或扫码连接。浏览器预览仅展示界面。</p>}
+          {error && <p className="error-box" role="alert">{error}</p>}
+        </main>
+      )}
 
-    {screen === 'connection' && pairing && <button className="connection-back" onClick={() => setScreen('library')}><X size={18} />返回音声库</button>}
-    {screen !== 'connection' && playback.entryId && screen !== 'player' && <button className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} onClick={openPlayer}><Cover path={playback.coverPath} title={playback.title} revision={library?.revision} /><span className="mini-info"><MarqueeText as="strong" text={playback.title} /><small>{playback.artist}</small></span><span className="mini-control" onClick={event => { event.stopPropagation(); control(playback.playing ? 'pause' : 'play'); }}>{playback.playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}</span></button>}
-    {(screen === 'library' || (screen === 'settings' && pairing)) && <nav className="bottom-nav" aria-label="主导航"><button className={screen === 'library' ? 'active' : ''} aria-current={screen === 'library' ? 'page' : undefined} onClick={() => setScreen('library')}><Disc3 size={21} /><span>音声库</span></button><button className={screen === 'settings' ? 'active' : ''} aria-current={screen === 'settings' ? 'page' : undefined} onClick={() => openSettings('library')}><Settings2 size={21} /><span>设置</span></button></nav>}
-    {screen === 'work' && playback.entryId && <div className="work-bottom-space" />}
-    {playlistDrawerOpen && screen === 'library' && <div className="playlist-layer"><button className="playlist-backdrop" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)} /><aside ref={playlistDrawer} className="playlist-drawer" role="dialog" aria-modal="true" aria-label="播放列表"><header><div><ListMusic size={20} /><h2>播放列表</h2></div><button ref={playlistClose} className="icon-button" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)}><X size={22} /></button></header><div className="playlist-drawer-content"><button className={`playlist-item ${shelf === 'all' ? 'selected' : ''}`} onClick={() => selectShelf('all')}><Disc3 size={19} /><span>全部作品</span><small>{library?.works.length ?? 0}</small>{shelf === 'all' && <Check size={17} />}</button><button className={`playlist-item ${shelf === 'favorites' ? 'selected' : ''}`} onClick={() => selectShelf('favorites')}><Heart size={19} /><span>收藏</span><small>{library?.works.filter(item => item.favorite).length ?? 0}</small>{shelf === 'favorites' && <Check size={17} />}</button><h3>我的播放列表</h3>{library?.playlists.length ? library.playlists.map(list => <button key={list.id} className={`playlist-item ${shelf === list.id ? 'selected' : ''}`} onClick={() => selectShelf(list.id)}><ListMusic size={19} /><span>{list.name}</span><small>{list.workIds.length}</small>{shelf === list.id && <Check size={17} />}</button>) : <p className="playlist-empty">还没有播放列表，可在电脑端创建。</p>}</div></aside></div>}
-    <SleepSheet
-      open={sleepSheetOpen}
-      sleepMode={sleepMode}
-      sleepRemainingMs={sleepRemainingMs}
-      customMinutes={sleepCustomMinutes}
-      onCustomMinutesChange={setSleepCustomMinutes}
-      onSelect={(mode, minutes) => void applySleep(mode, minutes)}
-      onClose={() => setSleepSheetOpen(false)}
-      error={error}
-    />
-    {lightboxIndex !== null && imageEntries.length > 0 && (
-      <ImageLightbox
-        images={imageEntries}
-        index={lightboxIndex}
-        revision={library?.revision ?? 0}
-        onChangeIndex={setLightboxIndex}
-        onClose={() => setLightboxIndex(null)}
+      {screen === 'library' && (
+        <main className="library-screen">
+          <header className="library-toolbar">
+            <label className="search-field">
+              <Search size={19} />
+              <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索作品、社团、声优或 RJ 号" />
+              <span className="sr-only">搜索音声库</span>
+            </label>
+            <button ref={playlistTrigger} className="playlist-trigger" aria-label="浏览播放列表" title="浏览播放列表" aria-expanded={playlistDrawerOpen} onClick={() => setPlaylistDrawerOpen(true)}>
+              <ListMusic size={22} />
+            </button>
+          </header>
+
+          <section className="page-intro">
+            <h1>{title}</h1>
+            <p>{library ? `${filteredWorks.length} 部作品` : '正在读取音声库'}</p>
+          </section>
+
+          <div className="library-controls-bar">
+            <div className="format-chips" role="group" aria-label="格式筛选">
+              {FORMAT_FILTERS.map(fmt => (
+                <button
+                  key={fmt}
+                  type="button"
+                  className={formatFilter === fmt ? 'selected' : ''}
+                  aria-pressed={formatFilter === fmt}
+                  onClick={() => setFormatFilter(fmt)}
+                >
+                  {fmt === 'all' ? '全部' : fmt}
+                </button>
+              ))}
+            </div>
+            <div className="library-icon-actions">
+              <button type="button" className="icon-chip-btn" aria-label={`切换排序：当前${sortLabel}`} title={`排序：${sortLabel}`} onClick={cycleSort}>
+                <ArrowDownUp size={17} />
+              </button>
+              {librarySource === 'local' && (
+                <>
+                  <button type="button" className="icon-chip-btn" aria-label="添加本地文件夹" title="添加本地文件夹" onClick={() => void pickLocalFolder()}>
+                    <FolderPlus size={17} />
+                  </button>
+                  <button type="button" className={`icon-chip-btn ${batchSyncing ? 'active' : ''}`} aria-label="批量匹配 DLsite 资料" title="批量匹配 DLsite 资料" disabled={batchSyncing || !library?.works.length} onClick={() => void startBatchSync()}>
+                    {batchSyncing ? <LoaderCircle size={17} className="spin" /> : <Sparkles size={17} />}
+                  </button>
+                  <button type="button" className={`icon-chip-btn ${selectMode ? 'active' : ''}`} aria-label={selectMode ? '退出多选' : '多选作品'} title={selectMode ? '退出多选' : '多选作品'} onClick={() => { setSelectMode(v => !v); setSelectedWorkIds(new Set()); }}>
+                    <ListChecks size={17} />
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+
+          {(batchSyncing || batchSummary) && (
+            <div className="batch-banner">
+              {batchSyncing ? (
+                <div className="batch-progress-row">
+                  <span>{batchProgress ? `${batchProgress.completed} / ${batchProgress.total} · ${batchProgress.title}` : '正在批量匹配资料…'}</span>
+                  <div className="batch-progress-bar">
+                    <span style={{ width: `${batchProgress && batchProgress.total > 0 ? Math.round((batchProgress.completed / batchProgress.total) * 100) : 8}%` }} />
+                  </div>
+                </div>
+              ) : (
+                <div className="batch-summary-row">
+                  <span>{batchSummary}</span>
+                  <button type="button" className="icon-button" aria-label="关闭匹配摘要" onClick={() => setBatchSummary('')}>
+                    <X size={16} />
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {libraryFilter && (
+            <div className="active-filter">
+              <span>{filterPrefix}：{libraryFilter.value}</span>
+              <button onClick={clearLibraryFilter} aria-label={`清除 ${libraryFilter.value} 筛选`}><X size={16} />清除</button>
+            </div>
+          )}
+
+          {error && (
+            <div className="inline-error" role="alert">
+              <span>{error}</span>
+              <button onClick={() => void refresh()}>重试</button>
+            </div>
+          )}
+
+          {featuredRecentWork && (
+            <button type="button" className="featured-card" onClick={() => void quickPlayWork(featuredRecentWork)} aria-label={`继续收听：${featuredRecentWork.title}`}>
+              <Cover path={featuredRecentWork.coverUrl} title={featuredRecentWork.title} revision={library?.revision} />
+              <div className="featured-copy">
+                <small>继续收听</small>
+                <strong>{featuredRecentWork.title}</strong>
+                <span>{featuredRecentWork.circle || featuredRecentWork.rjId || `${featuredRecentWork.audioCount} 条音轨`}</span>
+              </div>
+              <span className="featured-play"><Play size={18} fill="currentColor" /></span>
+            </button>
+          )}
+
+          {!library && !error && <div className="loading-state"><LoaderCircle className="spin" size={26} />正在读取音声库</div>}
+          {library && filteredWorks.length === 0 && (
+            <div className="empty-state">
+              <Disc3 size={39} strokeWidth={1.2} />
+              <h2>{libraryFilter || query || formatFilter !== 'all' ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>
+              {!libraryFilter && !query && formatFilter === 'all' && (
+                <p>{librarySource === 'local' ? '点击上方文件夹图标添加手机内的音声目录。' : shelf === 'all' ? '请在电脑端添加文件夹。' : '请在电脑端整理收藏和播放列表。'}</p>
+              )}
+              {librarySource === 'local' && shelf === 'all' && !hasLocalRoots && (
+                <button type="button" className="icon-pill-action" aria-label="添加本地文件夹" onClick={() => void pickLocalFolder()}>
+                  <FolderPlus size={18} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {filteredWorks.length > 0 && viewMode === 'grid' && (
+            <div className="work-grid" data-columns={columns}>
+              {filteredWorks.map(item => {
+                const picked = selectedWorkIds.has(item.id);
+                return (
+                  <button
+                    className={`work-card ${selectMode && picked ? 'selected' : ''}`}
+                    key={item.id}
+                    onClick={() => selectMode ? toggleWorkSelection(item.id) : void openWork(item)}
+                  >
+                    <div className="work-cover-box">
+                      <Cover path={item.coverUrl} title={item.title} revision={library?.revision} />
+                      {item.favorite && !selectMode && <span className="card-fav-mark" aria-hidden="true"><Heart size={12} fill="currentColor" /></span>}
+                      {selectMode && <span className={`card-select-mark ${picked ? 'checked' : ''}`}>{picked && <Check size={14} />}</span>}
+                    </div>
+                    <span className="work-title">{item.title}</span>
+                    <span className="work-circle">{item.circle || item.rjId || `${item.audioCount} 条音轨`}</span>
+                    {item.cvs?.length > 0 && <span className="work-cvs">{item.cvs.join('、')}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredWorks.length > 0 && viewMode === 'list' && (
+            <div className="work-list">
+              {filteredWorks.map(item => {
+                const picked = selectedWorkIds.has(item.id);
+                return (
+                  <button
+                    key={item.id}
+                    className={`work-list-row ${selectMode && picked ? 'selected' : ''}`}
+                    onClick={() => selectMode ? toggleWorkSelection(item.id) : void openWork(item)}
+                  >
+                    <Cover path={item.coverUrl} title={item.title} revision={library?.revision} />
+                    <div className="work-list-info">
+                      <strong>{item.title}</strong>
+                      <span>{[item.circle, item.rjId, `${item.audioCount} 轨`].filter(Boolean).join(' · ')}</span>
+                    </div>
+                    {selectMode
+                      ? <span className={`card-select-mark static ${picked ? 'checked' : ''}`}>{picked && <Check size={14} />}</span>
+                      : item.favorite && <Heart size={15} fill="currentColor" className="list-fav-icon" />}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {library && (
+            <div className="library-footer">
+              <button onClick={() => void refresh()} disabled={refreshing} aria-label="刷新音声库" title="刷新音声库">
+                <RotateCw size={15} className={refreshing ? 'spin' : ''} />刷新音声库
+              </button>
+            </div>
+          )}
+        </main>
+      )}
+
+      {screen === 'sources' && (
+        <main className="settings-screen">
+          <header className="subbar">
+            <button className="icon-button" aria-label="返回" onClick={() => setScreen(sourcesReturnScreen)}><ArrowLeft size={23} /></button>
+            <span>本地目录</span>
+            <button className="icon-button" aria-label="添加本地文件夹" title="添加本地文件夹" onClick={() => void pickLocalFolder()}><FolderPlus size={21} /></button>
+          </header>
+          <div className="settings-content">
+            <div className="sources-toolbar">
+              <button type="button" className="icon-chip-btn wide" aria-label="全部重新扫描" title="全部重新扫描" disabled={refreshing || !hasLocalRoots} onClick={() => void refreshSource('local', true)}>
+                <RotateCw size={17} className={refreshing ? 'spin' : ''} />
+              </button>
+              <button type="button" className="icon-chip-btn wide" aria-label="添加本地文件夹" title="添加本地文件夹" onClick={() => void pickLocalFolder()}>
+                <FolderPlus size={17} />
+              </button>
+            </div>
+            {(localLibrary?.roots ?? []).length === 0 ? (
+              <div className="empty-state">
+                <FolderOpen size={38} strokeWidth={1.2} />
+                <h2>暂无本地音声目录</h2>
+                <p>添加一个手机文件夹，即刻扫描音频、视频、字幕和图像特典。</p>
+              </div>
+            ) : (
+              <div className="roots-list">
+                {(localLibrary?.roots ?? []).map(root => (
+                  <div key={root.id} className="root-card">
+                    <div className="root-info">
+                      <strong>{root.name}</strong>
+                      <small>{root.workCount} 部作品{root.error ? ` · ${root.error}` : ''}</small>
+                    </div>
+                    {confirmRemoveRootId === root.id ? (
+                      <div className="root-confirm-actions">
+                        <button type="button" className="icon-chip-btn danger" aria-label="确认移出" title="确认移出" onClick={() => void removeLocalRoot(root.id)}>
+                          <Check size={16} />
+                        </button>
+                        <button type="button" className="icon-chip-btn" aria-label="取消移出" title="取消" onClick={() => setConfirmRemoveRootId(null)}>
+                          <X size={16} />
+                        </button>
+                      </div>
+                    ) : (
+                      <button type="button" className="icon-chip-btn" aria-label={`移出目录 ${root.name}`} title="移出目录" onClick={() => setConfirmRemoveRootId(root.id)}>
+                        <Trash2 size={16} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+            {error && <p className="error-box" role="alert">{error}</p>}
+          </div>
+        </main>
+      )}
+
+      {screen === 'settings' && (
+        <main className="settings-screen">
+          <header className="subbar">
+            <button className="icon-button" aria-label="返回" onClick={() => setScreen(settingsReturnScreen)}><ArrowLeft size={23} /></button>
+            <span>设置</span>
+            <div className="subbar-spacer" />
+          </header>
+          <div className="settings-content">
+            <section className="settings-group" aria-labelledby="settings-source">
+              <div className="settings-heading"><Smartphone size={18} /><h2 id="settings-source">音声数据源</h2></div>
+              <div className="setting-options" role="group" aria-label="数据源切换">
+                <button type="button" className={librarySource === 'local' ? 'selected' : ''} aria-pressed={librarySource === 'local'} aria-label="本地存储音声库" onClick={() => switchSource('local')}>
+                  <Smartphone size={15} style={{ verticalAlign: '-2px', marginRight: 5 }} />本地存储
+                </button>
+                <button type="button" className={librarySource === 'lan' ? 'selected' : ''} aria-pressed={librarySource === 'lan'} aria-label="局域网电脑端" onClick={() => switchSource('lan')}>
+                  <Wifi size={15} style={{ verticalAlign: '-2px', marginRight: 5 }} />电脑局域网
+                </button>
+              </div>
+            </section>
+
+            <section className="settings-group" aria-labelledby="settings-theme">
+              <div className="settings-heading"><Palette size={18} /><h2 id="settings-theme">外观主题</h2></div>
+              <div className="theme-grid">
+                {themeOptions.map(option => (
+                  <button key={option.id} className={`theme-choice ${theme === option.id ? 'selected' : ''}`} aria-pressed={theme === option.id} aria-label={`${option.mode}主题：${option.name}`} onClick={() => setTheme(option.id)}>
+                    <span className="theme-swatch" style={{ background: option.swatches[0] }}><span style={{ background: option.swatches[1] }} /><i style={{ background: option.swatches[2] }} /></span>
+                    <span className="theme-name">{option.name}</span>
+                    {theme === option.id && <Check size={15} className="theme-check" />}
+                  </button>
+                ))}
+              </div>
+              <div className="setting-row stacked library-view-setting">
+                <span>音声库视图</span>
+                <div className="setting-options" role="group" aria-label="音声库视图">
+                  {([1, 2, 3] as const).map(count => (
+                    <button key={count} type="button" className={viewMode === 'grid' && columns === count ? 'selected' : ''} aria-pressed={viewMode === 'grid' && columns === count} onClick={() => { setViewMode('grid'); setColumns(count); }}>
+                      {count === 1 ? '单栏' : count === 2 ? '双栏' : '三栏'}
+                    </button>
+                  ))}
+                  <button type="button" className={viewMode === 'list' ? 'selected' : ''} aria-pressed={viewMode === 'list'} onClick={() => setViewMode('list')}>列表</button>
+                </div>
+              </div>
+            </section>
+
+            <section className="settings-group" aria-labelledby="settings-playback">
+              <div className="settings-heading"><Music2 size={18} /><h2 id="settings-playback">播放</h2></div>
+              <div className="setting-row stacked">
+                <span>播放模式</span>
+                <div className="setting-options" role="group" aria-label="播放模式">
+                  {['顺序播放', '单曲循环', '列表循环'].map((label, index) => (
+                    <button key={label} className={repeatMode === index ? 'selected' : ''} aria-pressed={repeatMode === index} onClick={() => control('repeat', index)}>{label}</button>
+                  ))}
+                </div>
+              </div>
+              <div className="setting-row">
+                <span>随机播放</span>
+                <button type="button" className={`icon-chip-btn ${shuffleEnabled ? 'active' : ''}`} aria-label="切换随机播放" aria-pressed={shuffleEnabled} onClick={() => control('shuffle', shuffleEnabled ? 0 : 1)}>
+                  <Shuffle size={17} />
+                </button>
+              </div>
+              <div className="setting-row stacked">
+                <span>播放速度</span>
+                <div className="setting-options speed-wrap" role="group" aria-label="播放速度">
+                  {SPEEDS.map(value => (
+                    <button key={value} className={speed === value ? 'selected' : ''} aria-pressed={speed === value} onClick={() => { setSpeed(value); if (playback.entryId) void control('speed', value); }}>{value}×</button>
+                  ))}
+                </div>
+              </div>
+            </section>
+
+            <section className="settings-group" aria-labelledby="settings-local">
+              <div className="settings-heading"><FolderOpen size={18} /><h2 id="settings-local">本地音声库</h2></div>
+              <button type="button" className="connect-action" onClick={() => openSources('settings')}>
+                <FolderOpen size={18} />管理本地目录 ({localLibrary?.roots?.length ?? 0})<ChevronRight size={17} />
+              </button>
+              <div className="setting-row stacked">
+                <span>DLsite 资料语言</span>
+                <div className="setting-options" role="group" aria-label="DLsite 资料语言">
+                  {LOCALE_OPTIONS.map(opt => (
+                    <button key={opt.value} type="button" className={localSettings.scraperLocale === opt.value ? 'selected' : ''} onClick={() => void updateLocalSetting({ scraperLocale: opt.value })}>
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="setting-row stacked">
+                <span>批量抓取间隔</span>
+                <div className="setting-options" role="group" aria-label="批量抓取间隔">
+                  {[0, 300, 500, 1000].map(ms => (
+                    <button key={ms} type="button" className={localSettings.scraperSleepIntervalMs === ms ? 'selected' : ''} onClick={() => void updateLocalSetting({ scraperSleepIntervalMs: ms })}>
+                      {ms === 0 ? '无等待' : `${ms}ms`}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="setting-row">
+                <span>元数据本地缓存</span>
+                <button type="button" className="icon-chip-btn" aria-label="清空元数据缓存" title="清空元数据缓存" onClick={() => void native.localClearMetadataCache()}>
+                  <Trash2 size={17} />
+                </button>
+              </div>
+            </section>
+
+            <section className="settings-group" aria-labelledby="settings-connection">
+              <div className="settings-heading"><Wifi size={18} /><h2 id="settings-connection">电脑连接</h2></div>
+              <div className="connection-summary">
+                <span className={`connection-dot ${online ? 'online' : ''}`} />
+                <div><strong>{pairing ? online ? '已连接' : '已配对' : '尚未连接'}</strong>{pairing && <small>{pairing.host}:{pairing.port}</small>}</div>
+              </div>
+              {pairing ? (
+                <div className="connection-actions">
+                  <button onClick={() => void refreshSource('lan')} disabled={refreshing}><RotateCw size={17} className={refreshing ? 'spin' : ''} />刷新电脑音声库</button>
+                  <button onClick={() => { setError(''); setScreen('connection'); }}><ScanLine size={17} />重新扫码</button>
+                  <button className="destructive" onClick={() => void disconnect().catch(failure => setError(errorMessage(failure)))}><Unplug size={17} />断开这台电脑</button>
+                </div>
+              ) : (
+                <button className="connect-action" onClick={() => setScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>
+              )}
+              {error && <p className="error-box" role="alert">{error}</p>}
+            </section>
+
+            <footer className="settings-version">
+              <span>音境 · おんきょう / OnKyou</span>
+              <span className="settings-version-sep" aria-hidden="true">·</span>
+              <span>版本 {appVersion}</span>
+              <span className="settings-version-sep" aria-hidden="true">·</span>
+              <a className="creator-link" href={CREATOR_URL} onClick={event => {
+                event.preventDefault();
+                if (Capacitor.isNativePlatform()) void native.openCreatorProfile().catch(failure => setError(errorMessage(failure)));
+                else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer');
+              }}>AI-driven by Taketo</a>
+            </footer>
+          </div>
+        </main>
+      )}
+
+      {screen === 'work' && (
+        <main className="work-screen">
+          <header className="subbar">
+            <button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button>
+            <span>作品详情</span>
+            <div className="subbar-actions">
+              {work && librarySource === 'local' && (
+                <>
+                  <button type="button" className="icon-button" aria-label={work.favorite ? '取消收藏' : '收藏'} title={work.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(work)}>
+                    <Heart size={20} fill={work.favorite ? 'currentColor' : 'none'} />
+                  </button>
+                  <button type="button" className="icon-button" aria-label="加入播放列表" title="加入播放列表" onClick={() => setPlaylistSheetTarget([work.id])}>
+                    <ListPlus size={20} />
+                  </button>
+                  <button type="button" className="icon-button" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
+                    <Pencil size={19} />
+                  </button>
+                </>
+              )}
+              {work?.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={`在 DLsite 打开 ${work.rjId}`}
+                  title="打开 DLsite 页面"
+                  onClick={() => {
+                    const code = work.rjId!.trim().toUpperCase();
+                    const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
+                    if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setError(errorMessage(e)));
+                    else window.open(url, '_blank', 'noopener,noreferrer');
+                  }}
+                >
+                  <ExternalLink size={19} />
+                </button>
+              )}
+            </div>
+          </header>
+          {work && (
+            <>
+              <div className="work-hero">
+                <div className="hero-cover-wrap">
+                  <Cover path={work.coverUrl} title={work.title} className="hero-cover" revision={library?.revision} />
+                  {librarySource === 'local' && (
+                    <button type="button" className="hero-cover-edit" aria-label="更换封面" title="更换本地封面" onClick={() => void pickLocalWorkCover()}>
+                      <ImagePlus size={18} />
+                    </button>
+                  )}
+                </div>
+                <h1>{work.title}</h1>
+                <div className="work-credits" aria-label="作品社团与声优">
+                  {work.circle
+                    ? <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></button>
+                    : <span className="credit-fallback">{work.rjId || '未知社团'}</span>}
+                  {work.cvs?.map(cv => (
+                    <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>
+                  ))}
+                </div>
+                <div className="work-meta">
+                  <span>{work.audioCount} 条音轨</span>
+                  {work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}
+                  {work.rjId && <span>{work.rjId}</span>}
+                  {work.ageCategory && <span>{work.ageCategory}</span>}
+                  {work.releaseDate && <span>{work.releaseDate}</span>}
+                  {work.seriesName && <span>{work.seriesName}</span>}
+                  {work.makerId && <span>{work.makerId}</span>}
+                  {work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}
+                </div>
+                {work.description && <p className="work-desc">{work.description}</p>}
+                {work.tags?.length > 0 && (
+                  <div className="work-tags" aria-label="ジャンル标签">
+                    {work.tags.map(tag => <button key={tag} onClick={() => filterLibrary('tag', tag)}>#{tag}</button>)}
+                  </div>
+                )}
+
+                {workEditorOpen && librarySource === 'local' && (
+                  <div className="work-editor-card">
+                    <div className="work-editor-rj-row">
+                      <input type="text" value={editRjId} onChange={e => setEditRjId(e.target.value)} placeholder="RJ / BJ / VJ 编号" />
+                      <button type="button" className="icon-chip-btn active" aria-label="从 DLsite 匹配" title="从 DLsite 匹配" disabled={workSyncing} onClick={() => void syncSingleWork()}>
+                        {workSyncing ? <LoaderCircle size={17} className="spin" /> : <Sparkles size={17} />}
+                      </button>
+                    </div>
+                    <input type="text" value={editTitle} onChange={e => setEditTitle(e.target.value)} placeholder="作品标题" />
+                    <input type="text" value={editCircle} onChange={e => setEditCircle(e.target.value)} placeholder="社团名称" />
+                    <input type="text" value={editCvs} onChange={e => setEditCvs(e.target.value)} placeholder="声优（逗号分隔）" />
+                    <input type="text" value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="标签（逗号分隔）" />
+                    <textarea rows={3} value={editDesc} onChange={e => setEditDesc(e.target.value)} placeholder="作品简介" />
+                    <div className="work-editor-actions">
+                      <button type="button" className="icon-chip-btn" aria-label="取消编辑" onClick={() => setWorkEditorOpen(false)}>
+                        <X size={17} />
+                      </button>
+                      <button type="button" className="icon-chip-btn active" aria-label="保存修改" disabled={workSyncing} onClick={() => void saveWorkEdits()}>
+                        <Check size={17} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <section className="track-section">
+                <div className="section-heading">
+                  <h2>音轨与文件夹</h2>
+                  <span>{imageEntries.length > 0 ? `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 媒体 · ${imageEntries.length} 图` : `${audioEntries.length + entries.filter(entry => entry.type === 'video').length} 项`}</span>
+                </div>
+                {imageEntries.length > 0 && (
+                  <div className="work-tabs" role="tablist" aria-label="作品内容分类">
+                    <button type="button" role="tab" aria-selected={workTab === 'files'} className={workTab === 'files' ? 'selected' : ''} onClick={() => setWorkTab('files')}>目录</button>
+                    <button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button>
+                  </div>
+                )}
+                {error && <p className="error-box" role="alert">{error}</p>}
+                {entries.length ? (workTab === 'images' && imageEntries.length > 0 ? (
+                  <div className="work-image-grid">
+                    {imageEntries.map((item, idx) => (
+                      <button key={item.id} type="button" className="work-image-card" onClick={() => setLightboxIndex(idx)}>
+                        <Cover path={`${item.url}/thumb`} title={item.name} fallback="image" revision={library?.revision} />
+                        <span>{item.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : <div className="track-tree">{renderTree()}</div>) : !error && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}
+              </section>
+            </>
+          )}
+        </main>
+      )}
+
+      {screen === 'player' && (
+        <main className="player-screen">
+          <header className="subbar">
+            <button className="icon-button" aria-label="收起播放器" onClick={() => { setSubtitleOpen(false); setScreen(playerReturnScreen); }}><ChevronDown size={26} /></button>
+            <span>正在播放</span>
+            {currentPlayerWork && activePlaybackSource === 'local' ? (
+              <button type="button" className="icon-button" aria-label={currentPlayerWork.favorite ? '取消收藏' : '收藏'} title={currentPlayerWork.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(currentPlayerWork)}>
+                <Heart size={20} fill={currentPlayerWork.favorite ? 'currentColor' : 'none'} />
+              </button>
+            ) : <div className="subbar-spacer" />}
+          </header>
+
+          <div className={`player-art ${subtitleOpen ? 'is-subtitle' : ''}`}>
+            {subtitleOpen ? (
+              <SubtitleView
+                subtitles={trackSubtitles}
+                selectedId={selectedSubtitleId}
+                content={subtitleContent}
+                loading={subtitleListLoading || subtitleContentLoading}
+                error={subtitleError}
+                positionMs={seekPosition ?? playback.positionMs}
+                onSelectSubtitle={id => setSelectedSubtitleId(id)}
+                onRetry={() => {
+                  if (playback.workId && playback.entryId) subtitleListCache.current.delete(`${activePlaybackSource}:${playback.workId}:${playback.entryId}`);
+                  if (playback.workId && selectedSubtitleId) subtitleContentCache.current.delete(`${activePlaybackSource}:${playback.workId}:${selectedSubtitleId}`);
+                  setSubtitleReloadKey(key => key + 1);
+                }}
+                onSeek={ms => {
+                  void control('seek', ms);
+                  setPlayback(previous => ({ ...previous, positionMs: ms }));
+                }}
+                onExit={() => setSubtitleOpen(false)}
+              />
+            ) : (
+              <>
+                <button className="art-seek" aria-label="后退十五秒" onClick={() => control('seek', Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
+                <button type="button" className="player-cover-trigger" aria-label="查看滚动字幕" onClick={() => setSubtitleOpen(true)}>
+                  <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
+                  {trackSubtitles.some(item => item.matched) && <span className="cover-subtitle-badge">字幕</span>}
+                </button>
+                <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
+              </>
+            )}
+          </div>
+
+          <div className="player-title">
+            <MarqueeText as="h1" text={playback.title || '尚未播放'} />
+            {currentPlayerWork && (currentPlayerWork.circle || currentPlayerWork.cvs?.length > 0) ? (
+              <div className="player-credits" aria-label="作品社团与声优">
+                {currentPlayerWork.circle && <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', currentPlayerWork.circle)} aria-label={`按社团筛选：${currentPlayerWork.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{currentPlayerWork.circle}</span></button>}
+                {currentPlayerWork.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}
+              </div>
+            ) : playback.artist ? <MarqueeText as="p" text={playback.artist} /> : <p />}
+          </div>
+
+          {error && <div className="player-error" role="alert"><span>{error}</span></div>}
+          {playback.error && <div className="player-error" role="alert"><span>{playback.error}</span><button onClick={() => control('retry')}>重试播放</button></div>}
+
+          <div className="seek-area">
+            <input
+              type="range"
+              aria-label="播放进度"
+              min="0"
+              max={Math.max(1, playback.durationMs)}
+              value={seekPosition ?? playback.positionMs}
+              onChange={event => setSeekPosition(Number(event.target.value))}
+              onPointerUp={event => { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); }}
+              onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); } }}
+            />
+            <div><span>{formatTime(seekPosition ?? playback.positionMs)}</span><span>{formatTime(playback.durationMs)}</span></div>
+          </div>
+
+          <div className="player-controls">
+            <button className={`mode-control ${repeatMode ? 'selected' : ''}`} aria-label={`播放模式：${repeatLabel}，点击切换`} title={repeatLabel} onClick={() => control('repeat', (repeatMode + 1) % 3)}>
+              {repeatMode === 0 ? <ListMusic size={23} /> : repeatMode === 1 ? <Repeat1 size={23} /> : <Repeat2 size={23} />}
+            </button>
+            <button aria-label="上一首" onClick={() => control('previous')}><SkipBack size={25} fill="currentColor" /></button>
+            <button className="play-large" aria-label={playback.playing ? '暂停' : '播放'} onClick={() => control(playback.playing ? 'pause' : 'play')}>
+              {playback.playing ? <Pause size={28} fill="currentColor" /> : <Play size={28} fill="currentColor" />}
+            </button>
+            <button aria-label="下一首" onClick={() => control('next')}><SkipForward size={25} fill="currentColor" /></button>
+            <button className="work-control" aria-label={locatingTrack ? '正在查找所属作品' : '查看所属作品'} title="查看所属作品" onClick={viewCurrentWork} disabled={!playback.workId || locatingTrack}>
+              {locatingTrack ? <LoaderCircle className="spin" size={23} /> : <Disc3 size={23} />}
+            </button>
+          </div>
+
+          <div className="player-extras">
+            <button
+              onClick={() => {
+                const idx = (SPEEDS as readonly number[]).indexOf(speed);
+                const next = SPEEDS[(idx + 1) % SPEEDS.length];
+                setSpeed(next);
+                control('speed', next);
+              }}
+              aria-label="播放速度"
+              title="切换播放速度"
+            >
+              {speed}×
+            </button>
+            <button
+              type="button"
+              className={`player-icon-extra ${shuffleEnabled ? 'active' : ''}`}
+              aria-label={shuffleEnabled ? '关闭随机播放' : '开启随机播放'}
+              title="随机播放"
+              onClick={() => control('shuffle', shuffleEnabled ? 0 : 1)}
+            >
+              <Shuffle size={16} />
+            </button>
+            <button
+              type="button"
+              className="player-icon-extra"
+              aria-label="播放队列"
+              title="播放队列"
+              onClick={() => setQueueSheetOpen(true)}
+            >
+              <ListOrdered size={17} />
+            </button>
+            <button
+              type="button"
+              className={`player-sleep-btn ${sleepMode !== 'off' ? 'active' : ''}`}
+              aria-label={sleepAriaLabel}
+              onClick={() => setSleepSheetOpen(true)}
+            >
+              <Moon size={14} /><span>{sleepLabel}</span>
+            </button>
+            <span>{playback.count ? `${playback.index + 1} / ${playback.count}` : ''}</span>
+          </div>
+        </main>
+      )}
+
+      {screen === 'connection' && canReturnLibrary && (
+        <button className="connection-back" onClick={() => setScreen('library')}><X size={18} />返回音声库</button>
+      )}
+
+      {selectMode && screen === 'library' && (
+        <div className="multiselect-bar" role="toolbar" aria-label="批量操作">
+          <button type="button" aria-label="全选当前列表" title="全选" onClick={() => setSelectedWorkIds(new Set(filteredWorks.map(w => w.id)))}>
+            <CheckCheck size={19} />
+          </button>
+          <button type="button" aria-label="批量收藏" title="批量收藏" disabled={selectedWorkIds.size === 0 || busy} onClick={() => void handleBulkFavorite(true)}>
+            <Heart size={19} fill="currentColor" />
+          </button>
+          <button type="button" aria-label="批量加入播放列表" title="批量加入播放列表" disabled={selectedWorkIds.size === 0 || busy} onClick={() => setPlaylistSheetTarget([...selectedWorkIds])}>
+            <ListPlus size={19} />
+          </button>
+          <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds])}>
+            <Sparkles size={19} />
+          </button>
+          <button type="button" aria-label="退出多选" title="取消" onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); }}>
+            <X size={19} />
+          </button>
+        </div>
+      )}
+
+      {screen !== 'connection' && playback.entryId && screen !== 'player' && !selectMode && (
+        <button className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} onClick={openPlayer}>
+          <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
+          <span className="mini-info"><MarqueeText as="strong" text={playback.title} /><small>{playback.artist}</small></span>
+          <span className="mini-control" onClick={event => { event.stopPropagation(); control(playback.playing ? 'pause' : 'play'); }}>
+            {playback.playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
+          </span>
+        </button>
+      )}
+
+      {(screen === 'library' || screen === 'sources' || (screen === 'settings' && canReturnLibrary)) && !selectMode && (
+        <nav className="bottom-nav" aria-label="主导航">
+          <button className={screen === 'library' ? 'active' : ''} aria-current={screen === 'library' ? 'page' : undefined} onClick={() => setScreen('library')}>
+            <Disc3 size={21} /><span>音声库</span>
+          </button>
+          <button className={screen === 'settings' ? 'active' : ''} aria-current={screen === 'settings' ? 'page' : undefined} onClick={() => openSettings('library')}>
+            <Settings2 size={21} /><span>设置</span>
+          </button>
+        </nav>
+      )}
+
+      {screen === 'work' && playback.entryId && <div className="work-bottom-space" />}
+
+      {playlistDrawerOpen && screen === 'library' && (
+        <div className="playlist-layer">
+          <button className="playlist-backdrop" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)} />
+          <aside ref={playlistDrawer} className="playlist-drawer" role="dialog" aria-modal="true" aria-label="播放列表">
+            <header>
+              <div><ListMusic size={20} /><h2>播放列表</h2></div>
+              <div className="drawer-header-actions">
+                <button type="button" className="icon-button" aria-label={librarySource === 'local' ? '切换为电脑局域网' : '切换为本地存储'} title={librarySource === 'local' ? '切换电脑局域网' : '切换本地存储'} onClick={() => { setPlaylistDrawerOpen(false); switchSource(librarySource === 'local' ? 'lan' : 'local'); }}>
+                  {librarySource === 'local' ? <Smartphone size={19} /> : <Wifi size={19} />}
+                </button>
+                <button ref={playlistClose} className="icon-button" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)}><X size={22} /></button>
+              </div>
+            </header>
+            <div className="playlist-drawer-content">
+              <button className={`playlist-item ${shelf === 'all' ? 'selected' : ''}`} onClick={() => selectShelf('all')}>
+                <Disc3 size={19} /><span>全部作品</span><small>{library?.works.length ?? 0}</small>{shelf === 'all' && <Check size={17} />}
+              </button>
+              <button className={`playlist-item ${shelf === 'recent' ? 'selected' : ''}`} onClick={() => selectShelf('recent')}>
+                <Clock3 size={19} /><span>最近收听</span><small>{library?.works.filter(w => Boolean(w.lastPlayedAt)).length ?? 0}</small>{shelf === 'recent' && <Check size={17} />}
+              </button>
+              <button className={`playlist-item ${shelf === 'favorites' ? 'selected' : ''}`} onClick={() => selectShelf('favorites')}>
+                <Heart size={19} /><span>收藏</span><small>{library?.works.filter(item => item.favorite).length ?? 0}</small>{shelf === 'favorites' && <Check size={17} />}
+              </button>
+              {librarySource === 'local' && (
+                <button className="playlist-item" onClick={() => openSources('library')}>
+                  <FolderOpen size={19} /><span>本地目录</span><small>{localLibrary?.roots?.length ?? 0}</small>
+                </button>
+              )}
+
+              <h3>我的播放列表</h3>
+              {librarySource === 'local' && (
+                <div className="drawer-playlist-create">
+                  <input type="text" value={newPlaylistName} onChange={e => setNewPlaylistName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void createDrawerPlaylist(); }} placeholder="新建列表" maxLength={64} />
+                  <button type="button" aria-label="创建播放列表" disabled={!newPlaylistName.trim()} onClick={() => void createDrawerPlaylist()}><Plus size={17} /></button>
+                </div>
+              )}
+
+              {library?.playlists.length ? library.playlists.map(list => (
+                <div key={list.id} className="drawer-playlist-row">
+                  {renamingPlaylistId === list.id ? (
+                    <div className="drawer-playlist-rename">
+                      <input type="text" value={renamingPlaylistValue} onChange={e => setRenamingPlaylistValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void commitRenamePlaylist(); }} maxLength={64} />
+                      <button type="button" aria-label="确认重命名" onClick={() => void commitRenamePlaylist()}><Check size={16} /></button>
+                      <button type="button" aria-label="取消重命名" onClick={() => setRenamingPlaylistId(null)}><X size={16} /></button>
+                    </div>
+                  ) : (
+                    <>
+                      <button className={`playlist-item ${shelf === list.id ? 'selected' : ''}`} onClick={() => selectShelf(list.id)}>
+                        <ListMusic size={19} /><span>{list.name}</span><small>{list.workIds.length}</small>{shelf === list.id && <Check size={17} />}
+                      </button>
+                      {librarySource === 'local' && (
+                        <div className="drawer-playlist-ops">
+                          <button type="button" className="icon-button" aria-label={`重命名 ${list.name}`} onClick={() => { setRenamingPlaylistId(list.id); setRenamingPlaylistValue(list.name); }}>
+                            <Pencil size={15} />
+                          </button>
+                          <button type="button" className="icon-button" aria-label={`删除 ${list.name}`} onClick={() => void deleteDrawerPlaylist(list.id)}>
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )) : <p className="playlist-empty">{librarySource === 'local' ? '上方可新建播放列表。' : '还没有播放列表，可在电脑端创建。'}</p>}
+            </div>
+          </aside>
+        </div>
+      )}
+
+      <SleepSheet
+        open={sleepSheetOpen}
+        sleepMode={sleepMode}
+        sleepRemainingMs={sleepRemainingMs}
+        customMinutes={sleepCustomMinutes}
+        onCustomMinutesChange={setSleepCustomMinutes}
+        onSelect={(mode, minutes) => void applySleep(mode, minutes)}
+        onClose={() => setSleepSheetOpen(false)}
+        error={error}
       />
-    )}
-  </div>;
+
+      <PlaylistSheet
+        open={playlistSheetTarget !== null}
+        playlists={localLibrary?.playlists ?? []}
+        targetWorkIds={playlistSheetTarget ?? []}
+        busy={busy}
+        onTogglePlaylist={(pid, inc) => void handlePlaylistSheetToggle(pid, inc)}
+        onCreatePlaylist={name => void handlePlaylistSheetCreate(name)}
+        onClose={() => setPlaylistSheetTarget(null)}
+      />
+
+      <QueueSheet
+        open={queueSheetOpen}
+        queue={queueItems}
+        currentIndex={playback.index}
+        playing={playback.playing}
+        onJump={idx => { void control('jump', idx); setQueueSheetOpen(false); }}
+        onClose={() => setQueueSheetOpen(false)}
+      />
+
+      <TextPreviewModal
+        workId={work?.id ?? null}
+        entry={textPreviewEntry}
+        onClose={() => setTextPreviewEntry(null)}
+      />
+
+      {lightboxIndex !== null && imageEntries.length > 0 && (
+        <ImageLightbox
+          images={imageEntries}
+          index={lightboxIndex}
+          revision={library?.revision ?? 0}
+          onChangeIndex={setLightboxIndex}
+          onClose={() => setLightboxIndex(null)}
+        />
+      )}
+    </div>
+  );
 }
 
 export default App;

@@ -10,8 +10,8 @@ const { LanServer } = require('./lan-server.cjs');
 const { plainPath, APP_ID } = require('./storage.cjs');
 const { pipePathForDataDir, daemonMetaPath } = require('./sync-client.cjs');
 
-delete process.env.OTOHA_DAEMON_EXE;
-delete process.env.OTOHA_DAEMON_ARG_LINE;
+delete process.env.ONKYOU_DAEMON_EXE;
+delete process.env.ONKYOU_DAEMON_ARG_LINE;
 
 function parseArgs(argv) {
   let dataDir = '';
@@ -55,10 +55,10 @@ function verifyToken(provided, expectedHex) {
 async function main() {
   const { dataDir, port, discoveryPort } = parseArgs(process.argv.slice(2));
   plainPath(dataDir);
-  const ownershipFile = path.join(dataDir, '.otoha-owned');
+  const ownershipFile = path.join(dataDir, '.onkyou-owned');
   plainPath(ownershipFile);
   if (!fs.existsSync(ownershipFile) || fs.readFileSync(ownershipFile, 'utf8').trim() !== APP_ID) {
-    throw new Error('数据目录未通过音羽归属校验。');
+    throw new Error('数据目录未通过音境归属校验。');
   }
 
   const pipePath = pipePathForDataDir(dataDir);

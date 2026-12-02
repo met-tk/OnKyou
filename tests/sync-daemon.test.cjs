@@ -39,7 +39,7 @@ async function request(status, pathname, { method = 'GET', token, body } = {}) {
 }
 
 test('独立同步守护进程：启动、只读热刷新、缩略图缓存命中、防双开、令牌校验与离线设备管理', async t => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-daemon-test-'));
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-daemon-test-'));
   const dataDir = path.join(dir, 'data');
   const root = path.join(dir, 'media');
   await fs.mkdir(path.join(root, 'RJ123456'), { recursive: true });

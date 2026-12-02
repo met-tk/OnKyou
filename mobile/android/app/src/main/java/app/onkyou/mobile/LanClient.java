@@ -1,4 +1,4 @@
-package app.otoha.mobile;
+package app.onkyou.mobile;
 
 import android.net.Uri;
 
@@ -12,6 +12,7 @@ import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketTimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
@@ -108,7 +109,7 @@ final class LanClient {
 
     static JSONObject parseQr(String raw) throws Exception {
         Uri uri = Uri.parse(raw);
-        if (!"otoha".equals(uri.getScheme()) || !"pair".equals(uri.getHost())) throw new IllegalArgumentException("这不是音羽配对二维码");
+        if (!"onkyou".equals(uri.getScheme()) || !"pair".equals(uri.getHost())) throw new IllegalArgumentException("这不是音境配对二维码");
         String host = uri.getQueryParameter("host");
         String fingerprint = uri.getQueryParameter("fingerprint");
         String code = uri.getQueryParameter("code");
@@ -169,10 +170,10 @@ final class LanClient {
             socket.setBroadcast(true);
             socket.setSoTimeout(350);
             byte[] probe = new JSONObject()
-                    .put("type", "otoha-discover")
+                    .put("type", "onkyou-discover")
                     .put("fingerprint", normalized)
                     .toString()
-                    .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    .getBytes(StandardCharsets.UTF_8);
             Set<InetAddress> targets = new LinkedHashSet<>();
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces != null && interfaces.hasMoreElements()) {
@@ -195,9 +196,9 @@ final class LanClient {
                 DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
                 try {
                     socket.receive(packet);
-                    String raw = new String(packet.getData(), packet.getOffset(), packet.getLength(), java.nio.charset.StandardCharsets.UTF_8);
+                    String raw = new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.UTF_8);
                     JSONObject reply = new JSONObject(raw);
-                    if (!"otoha-here".equals(reply.optString("type"))) continue;
+                    if (!"onkyou-here".equals(reply.optString("type"))) continue;
                     String replyFp = reply.optString("fingerprint", "").toLowerCase(Locale.ROOT);
                     if (!FINGERPRINT.matcher(replyFp).matches()) continue;
                     if (!MessageDigest.isEqual(expectedBytes, hexBytes(replyFp))) continue;

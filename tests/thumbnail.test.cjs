@@ -8,7 +8,7 @@ const os = require('node:os');
 const { LibraryStore, mediaUrl } = require('../desktop/library.cjs');
 
 test('封面缩略图按源文件版本缓存；原图预览与音频路径不受影响', async t => {
-  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'otoha-thumb-test-'));
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-thumb-test-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
   const root = path.join(directory, 'works');
   const workDir = path.join(root, 'RJ123456');
