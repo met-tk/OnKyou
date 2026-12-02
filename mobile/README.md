@@ -16,4 +16,4 @@
 
 在项目根目录运行 `node scripts/setup-android-toolchain.cjs`，使用便携 ZIP 准备项目 `.tools/` 内的 JDK 和 Android 命令行工具。再用项目内 `sdkmanager.bat` 安装 `platforms;android-36`、`build-tools;36.0.0`、`platform-tools` 并接受 SDK 许可证。完成后在 `mobile/` 运行 `npm ci` 与 `npm run android:debug`。构建脚本只使用项目内的 JDK、SDK 与 Gradle 缓存，不修改系统 PATH、注册表或全局安装。
 
-输出位置：`../release/OnKyou-0.10.0-android-debug.apk`，旁边有独立的 SHA-256 校验文件。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。
+输出位置：`../release/OnKyou-0.12.0-android-debug.apk`，旁边有独立的 SHA-256 校验文件。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。

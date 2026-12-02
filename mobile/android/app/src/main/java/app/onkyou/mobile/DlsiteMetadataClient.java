@@ -365,7 +365,7 @@ final class DlsiteMetadataClient {
             }
             Request request = new Request.Builder()
                     .url(parsed)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OnKyou/0.10")
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OnKyou/0.12")
                     .header("Cookie", "adultchecked=1; locale=" + cookieLocale)
                     .header("Accept-Language", "zh-CN,zh;q=0.9,ja;q=0.8")
                     .get()
