@@ -70,7 +70,7 @@ async function validateInputs() {
   assert.throws(() => target(root), /拒绝操作/);
   assert.throws(() => target('other-project'), /拒绝操作/);
   await checkPlainPath(root);
-  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/subtitles.cjs', 'desktop/renamer.cjs', 'desktop/folder-icon.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/sync-daemon.cjs', 'desktop/sync-client.cjs', 'desktop/single-instance.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
+  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/updater.cjs', 'desktop/subtitles.cjs', 'desktop/renamer.cjs', 'desktop/folder-icon.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/sync-daemon.cjs', 'desktop/sync-client.cjs', 'desktop/single-instance.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
   for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
 }
 
@@ -100,7 +100,7 @@ async function packageApp() {
     const appDirectory = path.join(stagedApp, 'resources', 'app');
     await fs.mkdir(path.join(appDirectory, 'desktop'), { recursive: true });
     await fs.cp(path.join(root, 'dist'), path.join(appDirectory, 'dist'), { recursive: true });
-    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'storage.cjs', 'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
+    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'updater.cjs', 'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'storage.cjs', 'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
     await fs.mkdir(path.join(appDirectory, 'node_modules'));
     await fs.cp(path.join(root, 'node_modules', 'node-forge'), path.join(appDirectory, 'node_modules', 'node-forge'), { recursive: true, dereference: true });
     await fs.writeFile(path.join(appDirectory, 'package.json'), JSON.stringify({ name: manifest.name, version: manifest.version, description: manifest.description, private: true, main: 'desktop/main.cjs' }, null, 2) + '\n');

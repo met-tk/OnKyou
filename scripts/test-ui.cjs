@@ -301,7 +301,7 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    assert.match(await page.locator('.about-version-line').innerText(), /v0\.14\.0/);
+    assert.match(await page.locator('.about-version-line').innerText(), /v0\.16\.0/);
     const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
     assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {

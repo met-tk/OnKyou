@@ -171,6 +171,29 @@ export interface BatchSyncResult {
   library: LibraryResponse;
 }
 
+export type MobileUpdatePhase = 'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'verifying' | 'installing' | 'error';
+
+export interface MobileUpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseUrl: string;
+  notes: string;
+  publishedAt: string;
+  assetName: string;
+  assetSize: number;
+}
+
+export interface MobileUpdateState {
+  phase: MobileUpdatePhase;
+  currentVersion: string;
+  update: MobileUpdateInfo | null;
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number | null;
+  error: string;
+}
+
 interface NativeApi {
   setSystemBarBackground(options: { color: string }): Promise<void>;
   scan(): Promise<{ value: string }>;
@@ -212,9 +235,14 @@ interface NativeApi {
   localGetSettings(): Promise<LocalSettings>;
   localSaveSettings(options: Partial<LocalSettings>): Promise<LocalSettings>;
   localImage(options: { path: string; thumb?: boolean }): Promise<{ fileUri: string }>;
+  getUpdateState(): Promise<MobileUpdateState>;
+  checkForUpdates(options?: { silent?: boolean }): Promise<MobileUpdateState>;
+  startUpdate(): Promise<MobileUpdateState>;
+  cancelUpdate(): Promise<MobileUpdateState>;
   addListener(event: 'playback', callback: (state: PlaybackState) => void): Promise<{ remove(): Promise<void> }>;
   addListener(event: 'batchSyncProgress', callback: (progress: BatchSyncProgress) => void): Promise<{ remove(): Promise<void> }>;
   addListener(event: 'floatingLyrics', callback: (state: FloatingLyricsState) => void): Promise<{ remove(): Promise<void> }>;
+  addListener(event: 'updateState', callback: (state: MobileUpdateState) => void): Promise<{ remove(): Promise<void> }>;
 }
 
 export const native = registerPlugin<NativeApi>('OnKyouMobile');

@@ -7,6 +7,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
@@ -54,8 +55,11 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
+import okhttp3.Call;
 import okhttp3.HttpUrl;
 import okhttp3.Response;
 
@@ -69,11 +73,22 @@ public final class OnKyouMobilePlugin extends Plugin {
     private static final int REQ_POST_NOTIFICATIONS = 4103;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final ExecutorService syncIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateIo = Executors.newSingleThreadExecutor();
     private final Object coverCacheLock = new Object();
     private final Object rediscoverLock = new Object();
+    private volatile AtomicBoolean activeUpdateCancelled = new AtomicBoolean(false);
+    private final AtomicReference<Call> activeUpdateCall = new AtomicReference<>();
+    private volatile AppUpdater.UpdateInfo activeUpdateInfo;
+    private volatile File pendingInstallApk;
+    private volatile String updatePhase = "idle";
+    private volatile long updateReceivedBytes = 0L;
+    private volatile long updateTotalBytes = 0L;
+    private volatile Integer updatePercent = null;
+    private volatile String updateError = "";
     private long lastRediscoverAttemptMs = -REDISCOVER_COOLDOWN_MS;
     private long pairingEpoch = 0L;
     private final AtomicLong playEpoch = new AtomicLong(0L);
+    private final AtomicLong updateGeneration = new AtomicLong(0L);
     private final Handler handler = new Handler(Looper.getMainLooper());
     private ListenableFuture<MediaController> controllerFuture;
     private MediaController controller;
@@ -93,6 +108,7 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     @Override public void load() {
         localStore = LocalLibraryStore.getInstance(getContext());
+        updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(getContext()));
         PlaybackService.setSleepListener(this::emitPlayback);
         FloatingLyricsService.setStateListener(this::emitFloatingLyrics);
         if (FloatingLyricsService.isEnabled(getContext())) {
@@ -106,12 +122,20 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     @Override protected void handleOnDestroy() {
+        updateGeneration.incrementAndGet();
+        AtomicBoolean prevCancelled = activeUpdateCancelled;
+        if (prevCancelled != null) prevCancelled.set(true);
+        Call activeCall = activeUpdateCall.getAndSet(null);
+        if (activeCall != null) activeCall.cancel();
+        pendingInstallApk = null;
         PlaybackService.setSleepListener(null);
         FloatingLyricsService.setStateListener(null);
         handler.removeCallbacks(playbackTick);
         releaseController();
         io.shutdown();
         syncIo.shutdown();
+        updateIo.shutdownNow();
+        AppUpdater.cleanupStaleUpdates(getContext());
         super.handleOnDestroy();
     }
 
@@ -225,6 +249,7 @@ public final class OnKyouMobilePlugin extends Plugin {
         HttpUrl parsed = url == null ? null : HttpUrl.parse(url);
         boolean allowed = false;
         if (parsed != null && "https".equalsIgnoreCase(parsed.scheme())
+                && parsed.port() == 443
                 && parsed.username().isEmpty() && parsed.password().isEmpty()) {
             String host = parsed.host().toLowerCase(java.util.Locale.ROOT);
             String path = parsed.encodedPath();
@@ -232,6 +257,10 @@ public final class OnKyouMobilePlugin extends Plugin {
                 allowed = true;
             } else if ("space.bilibili.com".equals(host)
                     && ("/24340298".equals(path) || path.startsWith("/24340298/"))) {
+                allowed = true;
+            } else if ("github.com".equals(host)
+                    && (AppUpdater.RELEASES_PAGE_PREFIX.equals(path)
+                    || path.startsWith(AppUpdater.RELEASES_PAGE_PREFIX + "/"))) {
                 allowed = true;
             }
         }
@@ -589,6 +618,232 @@ public final class OnKyouMobilePlugin extends Plugin {
     @ActivityCallback private void onBatteryOptimizationResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
         call.resolve(floatingLyricsStateJson());
+    }
+
+    @PluginMethod public void getUpdateState(PluginCall call) {
+        call.resolve(buildUpdateStateJson());
+    }
+
+    @PluginMethod public void checkForUpdates(PluginCall call) {
+        boolean silent = Boolean.TRUE.equals(call.getBoolean("silent", false));
+        if ("checking".equals(updatePhase) || "downloading".equals(updatePhase)
+                || "verifying".equals(updatePhase) || "installing".equals(updatePhase)) {
+            call.resolve(buildUpdateStateJson());
+            return;
+        }
+        emitUpdateState("checking", 0L, 0L, null, "");
+        updateIo.execute(() -> {
+            try {
+                AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(currentAppVersion(), activeUpdateCall);
+                if (found == null) {
+                    activeUpdateInfo = null;
+                    emitUpdateState("up-to-date", 0L, 0L, null, "");
+                } else {
+                    activeUpdateInfo = found;
+                    emitUpdateState("available", 0L, 0L, null, "");
+                }
+                handler.post(() -> call.resolve(buildUpdateStateJson()));
+            } catch (Exception err) {
+                if (silent) {
+                    activeUpdateInfo = null;
+                    emitUpdateState("idle", 0L, 0L, null, "");
+                    handler.post(() -> call.resolve(buildUpdateStateJson()));
+                } else {
+                    String msg = err.getMessage() != null && !err.getMessage().isEmpty()
+                            ? err.getMessage()
+                            : "检查更新失败";
+                    emitUpdateState("error", 0L, 0L, null, msg);
+                    handler.post(() -> call.resolve(buildUpdateStateJson()));
+                }
+            }
+        });
+    }
+
+    @PluginMethod public void startUpdate(PluginCall call) {
+        if ("checking".equals(updatePhase) || "downloading".equals(updatePhase)
+                || "verifying".equals(updatePhase) || "installing".equals(updatePhase)) {
+            call.resolve(buildUpdateStateJson());
+            return;
+        }
+        AppUpdater.UpdateInfo target = activeUpdateInfo;
+        if (target == null) {
+            emitUpdateState("error", 0L, 0L, null, "暂无可下载的更新");
+            call.resolve(buildUpdateStateJson());
+            return;
+        }
+        final long gen = updateGeneration.incrementAndGet();
+        final AtomicBoolean taskCancelled = new AtomicBoolean(false);
+        activeUpdateCancelled = taskCancelled;
+        pendingInstallApk = null;
+        emitUpdateState("downloading", 0L, target.assetSize, 0, "");
+        updateIo.execute(() -> {
+            if (gen != updateGeneration.get() || taskCancelled.get()) {
+                handler.post(() -> call.resolve(buildUpdateStateJson()));
+                return;
+            }
+            try {
+                File apk = AppUpdater.downloadAndVerifyApk(
+                        getContext(),
+                        target,
+                        (received, total, percent) -> {
+                            if (gen == updateGeneration.get() && !taskCancelled.get()) {
+                                emitUpdateState("downloading", received, total, percent, "");
+                            }
+                        },
+                        taskCancelled,
+                        activeUpdateCall
+                );
+                if (gen != updateGeneration.get() || taskCancelled.get()) {
+                    AppUpdater.cleanupStaleUpdates(getContext());
+                    handler.post(() -> call.resolve(buildUpdateStateJson()));
+                    return;
+                }
+                pendingInstallApk = apk;
+                handler.post(() -> launchApkInstallerOrRequestPerm(call, apk, gen, taskCancelled));
+            } catch (Exception err) {
+                if (gen != updateGeneration.get()) {
+                    handler.post(() -> call.resolve(buildUpdateStateJson()));
+                    return;
+                }
+                if (taskCancelled.get()) {
+                    emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
+                } else {
+                    String msg = err.getMessage() != null && !err.getMessage().isEmpty()
+                            ? err.getMessage()
+                            : "更新下载失败";
+                    emitUpdateState("error", 0L, 0L, null, msg);
+                }
+                handler.post(() -> call.resolve(buildUpdateStateJson()));
+            }
+        });
+    }
+
+    @PluginMethod public void cancelUpdate(PluginCall call) {
+        if ("installing".equals(updatePhase)) {
+            call.resolve(buildUpdateStateJson());
+            return;
+        }
+        updateGeneration.incrementAndGet();
+        AtomicBoolean prevCancelled = activeUpdateCancelled;
+        if (prevCancelled != null) prevCancelled.set(true);
+        Call activeCall = activeUpdateCall.getAndSet(null);
+        if (activeCall != null) activeCall.cancel();
+        pendingInstallApk = null;
+        updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(getContext()));
+        emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
+        call.resolve(buildUpdateStateJson());
+    }
+
+    private void launchApkInstallerOrRequestPerm(PluginCall call, File apk, long gen, AtomicBoolean taskCancelled) {
+        if (gen != updateGeneration.get() || taskCancelled.get() || apk == null || !apk.exists()) {
+            call.resolve(buildUpdateStateJson());
+            return;
+        }
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            emitUpdateState("installing", 0L, 0L, 100, "");
+            try {
+                Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + ctx.getPackageName())
+                );
+                startActivityForResult(call, permIntent, "onInstallPermissionResult");
+            } catch (Exception err) {
+                pendingInstallApk = null;
+                updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
+                emitUpdateState("error", 0L, 0L, null, "无法打开安装权限设置：" + err.getMessage());
+                call.resolve(buildUpdateStateJson());
+            }
+            return;
+        }
+        try {
+            Intent installIntent = AppUpdater.buildInstallIntent(ctx, apk);
+            Activity activity = getActivity();
+            if (activity != null) activity.startActivity(installIntent);
+            else ctx.startActivity(installIntent);
+            emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
+            call.resolve(buildUpdateStateJson());
+        } catch (Exception err) {
+            pendingInstallApk = null;
+            updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
+            emitUpdateState("error", 0L, 0L, null, "无法启动系统安装程序：" + err.getMessage());
+            call.resolve(buildUpdateStateJson());
+        }
+    }
+
+    @ActivityCallback private void onInstallPermissionResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Context ctx = getContext();
+        File apk = pendingInstallApk;
+        boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.getPackageManager().canRequestPackageInstalls();
+        if (granted && apk != null && apk.exists()) {
+            try {
+                Intent installIntent = AppUpdater.buildInstallIntent(ctx, apk);
+                Activity activity = getActivity();
+                if (activity != null) activity.startActivity(installIntent);
+                else ctx.startActivity(installIntent);
+                emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
+                call.resolve(buildUpdateStateJson());
+                return;
+            } catch (Exception err) {
+                pendingInstallApk = null;
+                updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
+                emitUpdateState("error", 0L, 0L, null, "无法启动系统安装程序：" + err.getMessage());
+                call.resolve(buildUpdateStateJson());
+                return;
+            }
+        }
+        pendingInstallApk = null;
+        updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
+        emitUpdateState("error", 0L, 0L, null, "未授予安装未知应用权限，无法启动安装器");
+        call.resolve(buildUpdateStateJson());
+    }
+
+    private String currentAppVersion() {
+        try {
+            Context ctx = getContext();
+            PackageInfo info = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            if (info != null && info.versionName != null && !info.versionName.trim().isEmpty()) {
+                return info.versionName.trim();
+            }
+        } catch (Exception ignored) { }
+        return "0.16.0";
+    }
+
+    private JSObject buildUpdateStateJson() {
+        JSObject obj = new JSObject();
+        obj.put("phase", updatePhase);
+        obj.put("currentVersion", currentAppVersion());
+        obj.put("receivedBytes", updateReceivedBytes);
+        obj.put("totalBytes", updateTotalBytes);
+        obj.put("percent", updatePercent == null ? JSONObject.NULL : updatePercent);
+        obj.put("error", updateError == null ? "" : updateError);
+        AppUpdater.UpdateInfo info = activeUpdateInfo;
+        if (info == null) {
+            obj.put("update", JSONObject.NULL);
+        } else {
+            JSObject u = new JSObject();
+            u.put("currentVersion", info.currentVersion);
+            u.put("latestVersion", info.latestVersion);
+            u.put("tagName", info.tagName);
+            u.put("releaseUrl", info.releaseUrl);
+            u.put("notes", info.notes);
+            u.put("publishedAt", info.publishedAt);
+            u.put("assetName", info.assetName);
+            u.put("assetSize", info.assetSize);
+            obj.put("update", u);
+        }
+        return obj;
+    }
+
+    private void emitUpdateState(String phase, long receivedBytes, long totalBytes, Integer percent, String error) {
+        updatePhase = phase;
+        updateReceivedBytes = receivedBytes;
+        updateTotalBytes = totalBytes;
+        updatePercent = percent;
+        updateError = error == null ? "" : error;
+        JSObject snapshot = buildUpdateStateJson();
+        handler.post(() -> notifyListeners("updateState", snapshot));
     }
 
     private void ensureNotificationPermissionIfNeeded() {

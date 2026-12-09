@@ -6,6 +6,8 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl, createElectronFetch } = require('./library.cjs');
 const { prepareStorage } = require('./storage.cjs');
+const { createUpdater, cleanupStaleUpdates, trustedReleasePageUrl } = require('./updater.cjs');
+const { version: APP_VERSION } = require('../package.json');
 const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
 const { guiPipePath, acquireGuiLock } = require('./single-instance.cjs');
@@ -13,7 +15,7 @@ const { guiPipePath, acquireGuiLock } = require('./single-instance.cjs');
 const testMode = process.argv.includes('--test-mode') || process.env.ONKYOU_TEST === '1';
 const startHidden = !testMode && process.argv.includes('--background');
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
-const { dataDir } = prepareStorage({
+const { dataDir, installed } = prepareStorage({
   packaged: app.isPackaged,
   executable: process.execPath,
   projectRoot: path.join(__dirname, '..'),
@@ -89,6 +91,8 @@ function startMainProcess() {
   let lastOsCursor = { x: Number.NaN, y: Number.NaN };
   let lyricsDragSession = null;
   let library = null;
+  let updater = null;
+  let autoUpdateTimer = null;
   let guiLock = null;
   let readyToQuit = false;
   let markGuiReady;
@@ -799,6 +803,15 @@ function startMainProcess() {
     handle('showInFolder', async (id, relative) => { const target = await library.pathToShow(id, relative); shell.showItemInFolder(target); });
     handle('openDLsite', async id => { await shell.openExternal(dlsiteUrl(id)); });
     handle('openCreatorProfile', async () => { await shell.openExternal(CREATOR_URL); });
+    handle('getUpdateState', () => updater.getState());
+    handle('checkForUpdates', options => updater.checkForUpdates(options));
+    handle('startUpdate', () => updater.startUpdate());
+    handle('cancelUpdate', () => updater.cancelUpdate());
+    handle('openUpdateRelease', async () => {
+      const releaseUrl = updater.getState().update?.releaseUrl;
+      if (!releaseUrl) throw new Error('暂无可用的发布页地址。');
+      await shell.openExternal(trustedReleasePageUrl(releaseUrl));
+    });
     ipcMain.on('onkyou:windowControl', (event, action) => {
       try { trustedSender(event); } catch { return; }
       if (action === 'minimize') mainWindow.minimize();
@@ -826,9 +839,28 @@ function startMainProcess() {
       app.exit(0);
       return;
     }
+    void cleanupStaleUpdates(dataDir);
+
+    const electronFetch = createElectronFetch(net);
+    updater = createUpdater({
+      dataDir,
+      currentVersion: APP_VERSION,
+      packaged: app.isPackaged,
+      installed,
+      execPath: process.execPath,
+      fetch: electronFetch,
+      stopBackgroundSync: () => syncClient.stop().catch(() => {}),
+      quitApp: () => app.quit(),
+      onStateChange: state => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('onkyou:updateState', state);
+        }
+      },
+      logError: message => console.error(message),
+    });
 
     library = new LibraryStore(dataDir, {
-      fetch: createElectronFetch(net),
+      fetch: electronFetch,
       logError: message => console.error(message),
       createThumbnail: async file => {
         // Windows Shell 在后台生成限宽缩略图，避免主进程同步解码大尺寸封面。
@@ -894,6 +926,12 @@ function startMainProcess() {
       applyLoginItem(true);
       void syncClient.ensureRunning({ host: syncDesiredHost() }).catch(console.error);
     }
+    if (!testMode && !startHidden && initialSettings.autoCheckUpdates !== false) {
+      autoUpdateTimer = setTimeout(() => {
+        autoUpdateTimer = null;
+        void updater.checkForUpdates({ silent: true });
+      }, 2500);
+    }
   }).catch(error => {
     readyToQuit = true;
     markGuiReady();
@@ -903,6 +941,11 @@ function startMainProcess() {
   });
 
   app.on('before-quit', event => {
+    if (autoUpdateTimer) {
+      clearTimeout(autoUpdateTimer);
+      autoUpdateTimer = null;
+    }
+    updater?.dispose();
     closeLyricsWindow(true);
     if (readyToQuit) return;
     if (!library && !guiLock) return;

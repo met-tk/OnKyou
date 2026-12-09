@@ -50,6 +50,8 @@ export const defaultSettings: Settings = {
   libraryZoom: 1,
   backgroundSync: false,
   lanHost: 'auto',
+  autoCheckUpdates: true,
+  ignoredUpdateVersion: '',
   organizer: defaultOrganizer,
   desktopLyrics: defaultDesktopLyrics,
 };

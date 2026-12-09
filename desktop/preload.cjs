@@ -52,6 +52,17 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   showInFolder: invoke('showInFolder'),
   openDLsite: invoke('openDLsite'),
   openCreatorProfile: invoke('openCreatorProfile'),
+  getUpdateState: invoke('getUpdateState'),
+  checkForUpdates: invoke('checkForUpdates'),
+  startUpdate: invoke('startUpdate'),
+  cancelUpdate: invoke('cancelUpdate'),
+  openUpdateRelease: invoke('openUpdateRelease'),
+  onUpdateState: callback => {
+    if (typeof callback !== 'function') throw new TypeError('更新状态回调无效。');
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('onkyou:updateState', listener);
+    return () => ipcRenderer.removeListener('onkyou:updateState', listener);
+  },
   onNavigate: callback => {
     if (typeof callback !== 'function') throw new TypeError('导航回调无效。');
     const listener = (_event, direction) => { if (direction === 'back' || direction === 'forward') callback(direction); };

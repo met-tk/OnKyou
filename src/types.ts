@@ -107,8 +107,34 @@ export interface Settings {
   libraryZoom: number;
   backgroundSync?: boolean;
   lanHost?: string;
+  autoCheckUpdates?: boolean;
+  ignoredUpdateVersion?: string;
   organizer?: OrganizerSettings;
   desktopLyrics?: DesktopLyricsSettings;
+}
+export type UpdateMode = 'installed' | 'portable' | 'dev';
+export type UpdatePhase = 'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'error';
+export interface UpdateReleaseInfo {
+  currentVersion: string;
+  latestVersion: string;
+  tagName: string;
+  releaseUrl: string;
+  notes: string;
+  publishedAt: string;
+  mode: UpdateMode;
+  canAutoUpdate: boolean;
+  assetName: string | null;
+  assetSize: number;
+}
+export interface UpdateState {
+  phase: UpdatePhase;
+  mode: UpdateMode;
+  currentVersion: string;
+  update: UpdateReleaseInfo | null;
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number | null;
+  error: string;
 }
 export interface SubtitleCue {
   startMs: number;
@@ -225,5 +251,11 @@ export interface LibraryAPI {
   onDesktopLyricsSettings?(callback: (settings: DesktopLyricsSettings) => void): () => void;
   onDesktopLyricsCommand?(callback: (command: DesktopLyricsCommand) => void): () => void;
   onDesktopLyricsCursor?(callback: (cursor: DesktopLyricsCursorEvent) => void): () => void;
+  getUpdateState?(): Promise<UpdateState>;
+  checkForUpdates?(options?: { silent?: boolean }): Promise<UpdateState>;
+  startUpdate?(): Promise<UpdateState>;
+  cancelUpdate?(): Promise<UpdateState>;
+  openUpdateRelease?(): Promise<void>;
+  onUpdateState?(callback: (state: UpdateState) => void): () => void;
 }
 declare global { interface Window { onkyou?: LibraryAPI } }

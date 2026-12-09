@@ -54,9 +54,10 @@ async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
   }
 }
 
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', autoCheckUpdates: true, ignoredUpdateVersion: '', organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
+const savedIgnoredVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value.trim()) ? value.trim() : '';
 function sanitizeDesktopLyricsBounds(raw, fallback = null) {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -277,6 +278,8 @@ class LibraryStore {
         libraryZoom: savedZoom(saved.settings?.libraryZoom),
         backgroundSync: Boolean(saved.settings?.backgroundSync),
         lanHost: savedLanHost(saved.settings?.lanHost),
+        autoCheckUpdates: saved.settings?.autoCheckUpdates !== false,
+        ignoredUpdateVersion: savedIgnoredVersion(saved.settings?.ignoredUpdateVersion),
         organizer,
         desktopLyrics: sanitizeDesktopLyrics(saved.settings?.desktopLyrics, DEFAULT_DESKTOP_LYRICS),
       },
@@ -612,6 +615,16 @@ class LibraryStore {
     if ('lanHost' in patch) {
       if (!validLanHost(patch.lanHost)) throw new Error('局域网监听地址无效。');
       updated.lanHost = patch.lanHost;
+    }
+    if ('autoCheckUpdates' in patch) {
+      if (typeof patch.autoCheckUpdates !== 'boolean') throw new Error('自动检查更新设置无效。');
+      updated.autoCheckUpdates = patch.autoCheckUpdates;
+    }
+    if ('ignoredUpdateVersion' in patch) {
+      if (typeof patch.ignoredUpdateVersion !== 'string' || (patch.ignoredUpdateVersion !== '' && !/^\d+\.\d+\.\d+$/.test(patch.ignoredUpdateVersion))) {
+        throw new Error('忽略更新版本号无效。');
+      }
+      updated.ignoredUpdateVersion = patch.ignoredUpdateVersion;
     }
     if ('organizer' in patch) {
       updated.organizer = sanitizeOrganizerConfig(patch.organizer, updated.organizer);

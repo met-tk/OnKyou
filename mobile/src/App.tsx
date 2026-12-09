@@ -11,7 +11,7 @@ import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
   fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getImage, native,
   type BatchSyncProgress, type FloatingLyricsState, type LibraryResponse, type LibrarySource, type LocalSettings,
-  type MobileEntry, type MobileSubtitleOption, type MobileWork, type Pairing,
+  type MobileEntry, type MobileSubtitleOption, type MobileUpdateState, type MobileWork, type Pairing,
   type PlaybackState, type QueueTrack, type SubtitleContentResponse,
 } from './api';
 import ImageLightbox from './ImageLightbox';
@@ -21,6 +21,7 @@ import QueueSheet from './QueueSheet';
 import SleepSheet, { formatSleepClock } from './SleepSheet';
 import SubtitleView from './SubtitleView';
 import TextPreviewModal from './TextPreviewModal';
+import UpdateSheet from './UpdateSheet';
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'recent' | 'favorites' | string;
@@ -86,6 +87,14 @@ function readViewMode(): ViewMode {
 function readSource(): LibrarySource | null {
   const s = readStorage('onkyou.mobile.source');
   return s === 'local' || s === 'lan' ? s : null;
+}
+
+function readAutoCheckUpdates(): boolean {
+  return readStorage('onkyou.mobile.autoCheckUpdates') !== 'false';
+}
+
+function readIgnoredUpdateVersion(): string {
+  return readStorage('onkyou.mobile.ignoredUpdateVersion') || '';
 }
 
 function setBoundedCache<K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) {
@@ -211,6 +220,15 @@ function App() {
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [playlistSheetTarget, setPlaylistSheetTarget] = useState<string[] | null>(null);
   const [textPreviewEntry, setTextPreviewEntry] = useState<MobileEntry | null>(null);
+  const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(readAutoCheckUpdates);
+  const [ignoredUpdateVersion, setIgnoredUpdateVersion] = useState<string>(readIgnoredUpdateVersion);
+  const [updateState, setUpdateState] = useState<MobileUpdateState | null>(null);
+  const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
+  const [updateNotice, setUpdateNotice] = useState('');
+  const [updateSheetError, setUpdateSheetError] = useState('');
+  const autoUpdatePromptedRef = useRef('');
+  const ignoredUpdateRef = useRef(ignoredUpdateVersion);
+  ignoredUpdateRef.current = ignoredUpdateVersion;
 
   // Local multi-select & batch sync
   const [selectMode, setSelectMode] = useState(false);
@@ -278,6 +296,68 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('onkyou.mobile.source', librarySource); } catch {}
   }, [librarySource]);
+
+  useEffect(() => {
+    try { localStorage.setItem('onkyou.mobile.autoCheckUpdates', String(autoCheckUpdates)); } catch {}
+  }, [autoCheckUpdates]);
+
+  useEffect(() => {
+    try { localStorage.setItem('onkyou.mobile.ignoredUpdateVersion', ignoredUpdateVersion); } catch {}
+  }, [ignoredUpdateVersion]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true;
+    const handleUpdate = (next: MobileUpdateState) => {
+      if (!active) return;
+      setUpdateState(next);
+      if (
+        next.phase === 'available'
+        && next.update
+        && next.update.latestVersion !== ignoredUpdateRef.current
+        && autoUpdatePromptedRef.current !== next.update.latestVersion
+      ) {
+        autoUpdatePromptedRef.current = next.update.latestVersion;
+        setUpdateSheetOpen(true);
+      }
+    };
+    void native.getUpdateState().then(handleUpdate).catch(() => {});
+    const subPromise = native.addListener('updateState', handleUpdate);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (readAutoCheckUpdates()) {
+      timer = setTimeout(() => {
+        void native.checkForUpdates({ silent: true }).then(handleUpdate).catch(() => {});
+      }, 2500);
+    }
+    return () => {
+      active = false;
+      if (timer) clearTimeout(timer);
+      void subPromise.then(sub => sub.remove()).catch(() => {});
+    };
+  }, []);
+
+  const manualCheckUpdate = useCallback(async () => {
+    if (!Capacitor.isNativePlatform()) return;
+    setUpdateNotice('');
+    if (updateState?.update && ['available', 'downloading', 'verifying', 'installing'].includes(updateState.phase)) {
+      setUpdateSheetOpen(true);
+      return;
+    }
+    try {
+      const next = await native.checkForUpdates({ silent: false });
+      setUpdateState(next);
+      if (next.phase === 'available' && next.update) {
+        autoUpdatePromptedRef.current = next.update.latestVersion;
+        setUpdateSheetOpen(true);
+      } else if (next.phase === 'up-to-date') {
+        setUpdateNotice('当前已是最新版本');
+      } else if (next.phase === 'error' && next.error) {
+        setUpdateNotice(next.error);
+      }
+    } catch (failure) {
+      setUpdateNotice(errorMessage(failure));
+    }
+  }, [updateState]);
 
   useEffect(() => {
     subtitleListCache.current.clear();
@@ -1623,12 +1703,40 @@ function App() {
                 <button className="connect-action" onClick={() => setScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>
               )}
               {error && <p className="error-box" role="alert">{error}</p>}
+              {Capacitor.isNativePlatform() && (
+                <div className="setting-row">
+                  <span>启动时自动检查更新</span>
+                  <button
+                    type="button"
+                    className={`icon-chip-btn ${autoCheckUpdates ? 'active' : ''}`}
+                    aria-label={autoCheckUpdates ? '关闭自动检查更新' : '开启自动检查更新'}
+                    aria-pressed={autoCheckUpdates}
+                    onClick={() => setAutoCheckUpdates(prev => !prev)}
+                  >
+                    <RefreshCw size={17} />
+                  </button>
+                </div>
+              )}
+              {updateNotice && <p className="sleep-status-banner" role="status">{updateNotice}</p>}
             </section>
 
             <footer className="settings-version">
               <span>音境 · おんきょう / OnKyou</span>
               <span className="settings-version-sep" aria-hidden="true">·</span>
               <span>版本 {appVersion}</span>
+              {Capacitor.isNativePlatform() && (
+                <button
+                  type="button"
+                  className="icon-chip-btn mobile-update-check-btn"
+                  aria-label="检查更新"
+                  title="检查更新"
+                  disabled={updateState?.phase === 'checking'}
+                  onClick={() => void manualCheckUpdate()}
+                >
+                  <RefreshCw size={14} className={updateState?.phase === 'checking' ? 'spin' : ''} />
+                  {updateState?.phase === 'available' && <span className="mobile-update-dot" aria-hidden="true" />}
+                </button>
+              )}
               <span className="settings-version-sep" aria-hidden="true">·</span>
               <a className="creator-link" href={CREATOR_URL} onClick={event => {
                 event.preventDefault();
@@ -2046,6 +2154,45 @@ function App() {
         workId={work?.id ?? null}
         entry={textPreviewEntry}
         onClose={() => setTextPreviewEntry(null)}
+      />
+
+      <UpdateSheet
+        open={updateSheetOpen}
+        state={updateState}
+        actionError={updateSheetError}
+        onStart={() => {
+          setUpdateSheetError('');
+          void native.startUpdate().then(setUpdateState).catch(failure => {
+            const msg = errorMessage(failure);
+            setUpdateSheetError(msg);
+            setUpdateNotice(msg);
+          });
+        }}
+        onCancel={() => {
+          setUpdateSheetError('');
+          void native.cancelUpdate().then(setUpdateState).catch(() => {});
+        }}
+        onOpenRelease={url => {
+          setUpdateSheetError('');
+          if (Capacitor.isNativePlatform()) {
+            void native.openExternalUrl({ url }).catch(failure => {
+              const msg = errorMessage(failure);
+              setUpdateSheetError(msg);
+              setUpdateNotice(msg);
+            });
+          } else {
+            window.open(url, '_blank', 'noopener,noreferrer');
+          }
+        }}
+        onIgnore={ver => {
+          setUpdateSheetError('');
+          setIgnoredUpdateVersion(ver);
+          setUpdateSheetOpen(false);
+        }}
+        onClose={() => {
+          setUpdateSheetError('');
+          setUpdateSheetOpen(false);
+        }}
       />
 
       {lightboxIndex !== null && imageEntries.length > 0 && (
