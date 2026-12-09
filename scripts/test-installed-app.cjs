@@ -38,7 +38,7 @@ if (process.env.USERNAME !== 'WDAGUtilityAccount') throw new Error('Run this tes
         await window.onkyou.updateWork(id, { favorite: true });
         await window.onkyou.saveSettings({ volume: 0.24, playbackRate: 1.25 });
       }, library.works[0].id);
-      const occupied = spawnSync(path.join(installDir, 'unins000.exe'), ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', `/LOG=${output}\\occupied-uninstall.log`], { timeout: 30000, windowsHide: true });
+      const occupied = spawnSync(path.join(installDir, 'unins000.exe'), ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS', `/LOG=${output}\\occupied-uninstall.log`], { timeout: 30000, windowsHide: true });
       assert.equal(occupied.error, undefined);
       assert.notEqual(occupied.status, 0, 'uninstall must reject a running application');
       assert(fs.existsSync(path.join(installDir, 'OnKyou.exe')));

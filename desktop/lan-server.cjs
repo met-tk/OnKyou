@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Readable } = require('node:stream');
 const forge = require('node-forge');
-const { mediaUrl } = require('./library.cjs');
+const { mediaUrl, atomicReplaceFile } = require('./library.cjs');
 const { isSubtitleExtension } = require('./subtitles.cjs');
 
 const WORK_ID = /^[0-9a-f]{24}$/;
@@ -72,7 +72,7 @@ async function writeJson(file, value) {
   const temporary = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     await fs.writeFile(temporary, JSON.stringify(value), { mode: 0o600 });
-    await fs.rename(temporary, file);
+    await atomicReplaceFile(temporary, file, fs);
   } finally { await fs.rm(temporary, { force: true }).catch(() => {}); }
 }
 

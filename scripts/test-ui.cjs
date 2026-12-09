@@ -75,7 +75,7 @@ const audioState = () => page.evaluate(() => {
   return audio ? { src: audio.src, time: audio.currentTime, duration: audio.duration, paused: audio.paused, volume: audio.volume, rate: audio.playbackRate, error: audio.error?.message } : null;
 });
 async function launch() {
-  const env = { ...process.env, ONKYOU_TEST: '1', ONKYOU_DATA_DIR: appDataDir };
+  const env = { ...process.env, ONKYOU_TEST: '1', ONKYOU_DATA_DIR: appDataDir, ONKYOU_TEST_PORT: '0' };
   delete env.ELECTRON_RUN_AS_NODE; delete env.ONKYOU_DEV_URL;
   app = await electron.launch({ args: [root], env });
   await app.evaluate(({ session }) => session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true })));
@@ -301,7 +301,7 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    assert.match(await page.locator('.about-version-line').innerText(), /v0\.11\.0/);
+    assert.match(await page.locator('.about-version-line').innerText(), /v0\.14\.0/);
     const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
     assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {
@@ -346,11 +346,100 @@ async function noOverflow(selector = '.app') {
     assert.equal(remaining.works.length, 1);
     assert.equal(await page.locator('.work-card').count(), 1);
   });
+  await check('desktop lyrics floating window: transparent, fallback bar, dual modes, resize, lock passthrough and 0.8s hover unlock', async () => {
+    const toggleBtn = page.locator('.player-bar').getByRole('button', { name: '桌面歌词 (Ctrl+Shift+D)', exact: true });
+    await toggleBtn.waitFor({ state: 'visible' });
+    await toggleBtn.click();
+
+    await poll(() => app.windows().find(w => w.url().includes('#desktop-lyrics')) ? true : false, ok => ok === true, 'desktop lyrics page exists');
+    const lyricsPage = app.windows().find(w => w.url().includes('#desktop-lyrics'));
+    assert.ok(lyricsPage, 'desktop lyrics page exists');
+    await lyricsPage.waitForLoadState('networkidle');
+    await lyricsPage.locator('.dl-root').waitFor({ state: 'visible' });
+
+    const windowProps = await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('#desktop-lyrics'));
+      return win ? { alwaysOnTop: win.isAlwaysOnTop(), bounds: win.getBounds() } : null;
+    });
+    assert.equal(windowProps.alwaysOnTop, true);
+    assert.ok(windowProps.bounds.width >= 360 && windowProps.bounds.height >= 96);
+
+    const bgColors = await lyricsPage.evaluate(() => ({
+      html: getComputedStyle(document.documentElement).backgroundColor,
+      body: getComputedStyle(document.body).backgroundColor,
+    }));
+    assert.equal(bgColors.html, 'rgba(0, 0, 0, 0)');
+    assert.equal(bgColors.body, 'rgba(0, 0, 0, 0)');
+
+    // Currently at track 03 (03. 无SE测试) at 7.3s -> 第二句桌面字幕
+    await poll(async () => lyricsPage.locator('.dl-scroll-cue.is-active').innerText().catch(() => ''), text => text.includes('第二句桌面字幕'), 'scroll active cue matches current time');
+
+    // Cycle subtitle file to Japanese track
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: '切换字幕文件', exact: true }).click();
+    await poll(async () => lyricsPage.locator('.dl-scroll-cue').first().innerText().catch(() => ''), text => text.includes('一枚目の日本語字幕'), 'cycle subtitle switches to Japanese track');
+
+    // Switch back to Chinese subtitle and switch to compact dual-line mode
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: '切换字幕文件', exact: true }).click();
+    await poll(async () => lyricsPage.locator('.dl-scroll-cue').count(), count => count === 3, 'restored Chinese subtitle');
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: '切换精简双行模式', exact: true }).click();
+    await lyricsPage.locator('.dl-compact-stage').waitFor({ state: 'visible' });
+    assert.equal(await lyricsPage.locator('.dl-compact-cue').count(), 2);
+    assert.match(await lyricsPage.locator('.dl-compact-cue.is-current').innerText(), /第二句桌面字幕/);
+    assert.match(await lyricsPage.locator('.dl-compact-cue.is-next').innerText(), /第三句定点跳转字幕/);
+
+    // Switch to track 01 without subtitles -> verify transparent fallback title bar
+    await page.locator('.player-bar').getByRole('button', { name: '上一首', exact: true }).click();
+    await page.locator('.player-bar').getByRole('button', { name: '上一首', exact: true }).click();
+    await page.locator('.player-bar').getByRole('button', { name: '上一首', exact: true }).click();
+    await lyricsPage.locator('.dl-fallback-stage').waitFor({ state: 'visible' });
+    assert.match(await lyricsPage.locator('.dl-fallback-title').innerText(), /01\. 测试雨声/);
+
+    // Switch back to track 03 and test font resize + drag bounds persistence
+    await page.locator('.player-bar').getByRole('button', { name: '下一首', exact: true }).click();
+    await page.locator('.player-bar').getByRole('button', { name: '下一首', exact: true }).click();
+    await lyricsPage.locator('.dl-compact-stage').waitFor({ state: 'visible' });
+
+    const beforeBounds = await app.evaluate(({ BrowserWindow }) => {
+      const win = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('#desktop-lyrics'));
+      return win.getBounds();
+    });
+    const seHandle = lyricsPage.locator('.dl-resize-se');
+    const seBox = await seHandle.boundingBox();
+    await lyricsPage.mouse.move(seBox.x + seBox.width / 2, seBox.y + seBox.height / 2);
+    await lyricsPage.mouse.down();
+    await lyricsPage.mouse.move(seBox.x + seBox.width / 2 + 44, seBox.y + seBox.height / 2 + 24);
+    await lyricsPage.mouse.up();
+    await poll(
+      () => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('#desktop-lyrics')).getBounds()),
+      next => next.width >= beforeBounds.width + 20 && next.height >= beforeBounds.height + 10,
+      'resize handle updates window bounds',
+    );
+
+    // Lock floating window -> controls disappear -> hover 0.8s on text reveals unlock button -> click unlock
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: '锁定桌面歌词', exact: true }).click();
+    await lyricsPage.locator('.dl-root.is-locked').waitFor({ state: 'visible' });
+    assert.equal(await lyricsPage.locator('.dl-controls').count(), 0);
+
+    const hitBox = await lyricsPage.locator('.dl-text-hit').first().boundingBox();
+    assert.ok(hitBox, 'locked lyric text box exists');
+    const hoverX = hitBox.x + hitBox.width / 2;
+    const hoverY = hitBox.y + hitBox.height / 2;
+    await lyricsPage.mouse.move(hoverX, hoverY);
+    await lyricsPage.mouse.move(hoverX + 2, hoverY + 1);
+    await lyricsPage.locator('.dl-unlock-btn').waitFor({ state: 'visible', timeout: 4000 });
+    await snapshot('desktop-lyrics-locked-unlock.png');
+    await lyricsPage.locator('.dl-unlock-btn').click();
+    await lyricsPage.locator('.dl-root.is-unlocked').waitFor({ state: 'visible' });
+
+    // Close desktop lyrics window before single-instance check
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: '关闭桌面歌词', exact: true }).click();
+    await poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), count => count === 1, 'desktop lyrics window closes cleanly');
+  });
   let pairedToken = '';
   let syncPort = 0;
   await check('single instance guard keeps exactly one main window across duplicate launches', async () => {
     const electronExe = require('electron');
-    const env = { ...process.env, ONKYOU_TEST: '1', ONKYOU_DATA_DIR: appDataDir };
+    const env = { ...process.env, ONKYOU_TEST: '1', ONKYOU_DATA_DIR: appDataDir, ONKYOU_TEST_PORT: '0' };
     delete env.ELECTRON_RUN_AS_NODE; delete env.ONKYOU_DEV_URL;
     assert.equal(await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), 1);
     const extras = [0, 1].map(() => spawn(electronExe, [root], { env, stdio: 'ignore' }));

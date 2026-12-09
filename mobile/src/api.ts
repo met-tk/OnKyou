@@ -147,6 +147,13 @@ export interface WorkPatch {
   favorite?: boolean;
 }
 
+export interface FloatingLyricsState {
+  enabled: boolean;
+  locked: boolean;
+  overlayGranted: boolean;
+  ignoringBatteryOptimizations: boolean;
+}
+
 export interface BatchSyncProgress {
   completed: number;
   total: number;
@@ -180,6 +187,10 @@ interface NativeApi {
   control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump'; value?: number }): Promise<void>;
   setSleep(options: { mode: 'off' | 'timer' | 'track'; minutes?: number }): Promise<void>;
   getPlayback(): Promise<PlaybackState>;
+  getFloatingLyricsState(): Promise<FloatingLyricsState>;
+  setFloatingLyrics(options: { enabled?: boolean; locked?: boolean }): Promise<FloatingLyricsState>;
+  setFloatingLyricsSubtitle(options: { workId: string; trackId: string; subtitleId: string | null }): Promise<void>;
+  requestBatteryOptimizationExemption(): Promise<FloatingLyricsState>;
   localGetLibrary(): Promise<LibraryResponse>;
   localPickRoot(): Promise<LibraryResponse>;
   localRemoveRoot(options: { rootId: string }): Promise<LibraryResponse>;
@@ -203,6 +214,7 @@ interface NativeApi {
   localImage(options: { path: string; thumb?: boolean }): Promise<{ fileUri: string }>;
   addListener(event: 'playback', callback: (state: PlaybackState) => void): Promise<{ remove(): Promise<void> }>;
   addListener(event: 'batchSyncProgress', callback: (progress: BatchSyncProgress) => void): Promise<{ remove(): Promise<void> }>;
+  addListener(event: 'floatingLyrics', callback: (state: FloatingLyricsState) => void): Promise<{ remove(): Promise<void> }>;
 }
 
 export const native = registerPlugin<NativeApi>('OnKyouMobile');

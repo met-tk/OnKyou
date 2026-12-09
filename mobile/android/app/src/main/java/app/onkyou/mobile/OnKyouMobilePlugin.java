@@ -1,18 +1,24 @@
 package app.onkyou.mobile;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.provider.Settings;
 
 import androidx.activity.result.ActivityResult;
 import androidx.annotation.OptIn;
+import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
@@ -60,6 +66,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     private static final long MAX_IMAGE_BYTES = 16_000_000L;
     private static final long MAX_IMAGE_CACHE_BYTES = 128_000_000L;
     private static final long REDISCOVER_COOLDOWN_MS = 5_000L;
+    private static final int REQ_POST_NOTIFICATIONS = 4103;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final ExecutorService syncIo = Executors.newSingleThreadExecutor();
     private final Object coverCacheLock = new Object();
@@ -85,13 +92,22 @@ public final class OnKyouMobilePlugin extends Plugin {
     };
 
     @Override public void load() {
-        localStore = new LocalLibraryStore(getContext());
+        localStore = LocalLibraryStore.getInstance(getContext());
         PlaybackService.setSleepListener(this::emitPlayback);
+        FloatingLyricsService.setStateListener(this::emitFloatingLyrics);
+        if (FloatingLyricsService.isEnabled(getContext())) {
+            if (FloatingLyricsService.canDrawOverlays(getContext())) {
+                FloatingLyricsService.start(getContext(), null);
+            } else {
+                FloatingLyricsService.stop(getContext());
+            }
+        }
         handler.postDelayed(playbackTick, 1000);
     }
 
     @Override protected void handleOnDestroy() {
         PlaybackService.setSleepListener(null);
+        FloatingLyricsService.setStateListener(null);
         handler.removeCallbacks(playbackTick);
         releaseController();
         io.shutdown();
@@ -477,6 +493,131 @@ public final class OnKyouMobilePlugin extends Plugin {
             notifyListeners("playback", controller != null ? playbackState(controller) : emptyPlayback());
             call.resolve();
         });
+    }
+
+    // ---- Floating Lyrics & Keep-Alive Methods ----
+
+    @PluginMethod public void getFloatingLyricsState(PluginCall call) {
+        call.resolve(floatingLyricsStateJson());
+    }
+
+    @PluginMethod public void setFloatingLyrics(PluginCall call) {
+        boolean hasEnabled = call.getData().has("enabled");
+        Boolean enabledObj = hasEnabled ? call.getBoolean("enabled") : null;
+        boolean hasLocked = call.getData().has("locked");
+        Boolean lockedObj = hasLocked ? call.getBoolean("locked") : null;
+        Context ctx = getContext();
+
+        if (enabledObj == null) {
+            if (lockedObj != null && FloatingLyricsService.isEnabled(ctx) && FloatingLyricsService.canDrawOverlays(ctx)) {
+                FloatingLyricsService.setLocked(ctx, lockedObj);
+            }
+            call.resolve(floatingLyricsStateJson());
+            return;
+        }
+
+        if (!enabledObj) {
+            FloatingLyricsService.stop(ctx);
+            call.resolve(floatingLyricsStateJson());
+            return;
+        }
+
+        if (!FloatingLyricsService.canDrawOverlays(ctx)) {
+            try {
+                Intent intent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + ctx.getPackageName())
+                );
+                startActivityForResult(call, intent, "onOverlayPermissionResult");
+            } catch (Exception err) {
+                call.reject("请在系统设置中授予显示在其他应用上层权限：" + err.getMessage());
+            }
+            return;
+        }
+
+        Boolean targetLocked = lockedObj != null ? lockedObj : Boolean.FALSE;
+        FloatingLyricsService.start(ctx, targetLocked);
+        ensureNotificationPermissionIfNeeded();
+        call.resolve(floatingLyricsStateJson());
+    }
+
+    @ActivityCallback private void onOverlayPermissionResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Context ctx = getContext();
+        if (FloatingLyricsService.canDrawOverlays(ctx)) {
+            Boolean lockedObj = call.getData().has("locked") ? call.getBoolean("locked") : Boolean.FALSE;
+            FloatingLyricsService.start(ctx, lockedObj);
+            ensureNotificationPermissionIfNeeded();
+        } else {
+            FloatingLyricsService.stop(ctx);
+        }
+        call.resolve(floatingLyricsStateJson());
+    }
+
+    @PluginMethod public void setFloatingLyricsSubtitle(PluginCall call) {
+        String workId = call.getString("workId", "");
+        String trackId = call.getString("trackId", "");
+        String subtitleId = call.getString("subtitleId", null);
+        FloatingLyricsService.setSubtitleOverride(getContext(), workId, trackId, subtitleId);
+        call.resolve();
+    }
+
+    @PluginMethod public void requestBatteryOptimizationExemption(PluginCall call) {
+        Context ctx = getContext();
+        if (FloatingLyricsService.isIgnoringBatteryOptimizations(ctx) || Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            call.resolve(floatingLyricsStateJson());
+            return;
+        }
+        try {
+            Intent intent = new Intent(
+                    Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + ctx.getPackageName())
+            );
+            startActivityForResult(call, intent, "onBatteryOptimizationResult");
+        } catch (ActivityNotFoundException unused) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS);
+                startActivityForResult(call, fallback, "onBatteryOptimizationResult");
+            } catch (Exception err) {
+                call.reject("无法打开电池优化设置：" + err.getMessage());
+            }
+        } catch (Exception err) {
+            call.reject("无法请求后台保活权限：" + err.getMessage());
+        }
+    }
+
+    @ActivityCallback private void onBatteryOptimizationResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        call.resolve(floatingLyricsStateJson());
+    }
+
+    private void ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return;
+        Context ctx = getContext();
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        Activity activity = getActivity();
+        if (activity != null) {
+            ActivityCompat.requestPermissions(activity, new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
+        }
+    }
+
+    private void emitFloatingLyrics() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(this::emitFloatingLyrics);
+            return;
+        }
+        notifyListeners("floatingLyrics", floatingLyricsStateJson());
+    }
+
+    private JSObject floatingLyricsStateJson() {
+        Context ctx = getContext();
+        return new JSObject()
+                .put("enabled", FloatingLyricsService.isEnabled(ctx))
+                .put("locked", FloatingLyricsService.isLocked(ctx))
+                .put("overlayGranted", FloatingLyricsService.canDrawOverlays(ctx))
+                .put("ignoringBatteryOptimizations", FloatingLyricsService.isIgnoringBatteryOptimizations(ctx));
     }
 
     // ---- Local Library Plugin Methods ----

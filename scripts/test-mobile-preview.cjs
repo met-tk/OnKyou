@@ -101,8 +101,10 @@ async function ready() {
         window.androidBridge = {};
         window.__controls = [];
         window.__sleepCalls = [];
+        window.__floatingCalls = [];
         window.__minimized = false;
         window.__creatorOpened = false;
+        const floatingState = { enabled: false, locked: false, overlayGranted: true, ignoringBatteryOptimizations: true };
         const localLib = {
           revision: 1,
           roots: data.__withLocalRoots ? [{ id: 'root-1', treeUri: 'content://test/tree', name: '手机本地测试', workCount: 2, error: '' }] : [],
@@ -122,6 +124,7 @@ async function ready() {
           'localCreatePlaylist', 'localRenamePlaylist', 'localDeletePlaylist',
           'localAddWorkToPlaylist', 'localRemoveWorkFromPlaylist', 'localSyncMetadata',
           'localBatchSyncMetadata', 'localImage',
+          'getFloatingLyricsState', 'setFloatingLyrics', 'setFloatingLyricsSubtitle', 'requestBatteryOptimizationExemption',
         ];
         window.Capacitor = {
           PluginHeaders: [{ name: 'OnKyouMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
@@ -159,6 +162,13 @@ async function ready() {
             if (method === 'openExternalUrl') { window.__externalOpened = options.url; return {}; }
             if (method === 'control') { window.__controls.push(options); return {}; }
             if (method === 'setSleep') { window.__sleepCalls.push(options); return {}; }
+            if (method === 'getFloatingLyricsState' || method === 'requestBatteryOptimizationExemption') return { ...floatingState };
+            if (method === 'setFloatingLyrics') {
+              window.__floatingCalls.push(options);
+              if (typeof options?.enabled === 'boolean') floatingState.enabled = options.enabled;
+              if (typeof options?.locked === 'boolean') floatingState.locked = options.locked;
+              return { ...floatingState };
+            }
             if (method === 'minimize') { window.__minimized = true; return {}; }
             return {};
           },
@@ -206,7 +216,7 @@ async function ready() {
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('heading', { name: '外观主题' }).waitFor();
       assert.equal(await page.locator('.theme-choice').count(), 6);
-      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.12\.0/);
+      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.14\.0/);
       const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
       assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
       await creatorLink.click();
@@ -287,7 +297,10 @@ async function ready() {
       await page.locator('.subtitle-panel').waitFor({ state: 'visible' });
       assert.equal(await page.locator('.player-art .art-seek').count(), 0, 'Plan A hides 15s seek buttons while subtitle panel is open');
       const artBoxAfter = await page.locator('.player-art').boundingBox();
-      assert(artBoxBefore && artBoxAfter && Math.abs(artBoxAfter.height - artBoxBefore.height) <= 2, 'subtitle view must preserve player-art height');
+      assert(
+        artBoxBefore && artBoxAfter && (width === 320 ? artBoxAfter.height >= 170 : artBoxAfter.height > artBoxBefore.height + 60),
+        'subtitle view must expand upward to use upper player space',
+      );
       await page.getByRole('button', { name: '第三句点击跳转台词' }).click();
       assert(await page.evaluate(() => window.__controls.some(item => item.action === 'seek' && item.value === 25000)), 'clicking subtitle cue must seek audio');
       await page.getByRole('combobox', { name: '切换字幕' }).selectOption(subJaId);
@@ -362,6 +375,8 @@ async function ready() {
       await page.addInitScript(data => {
         window.androidBridge = {};
         window.__controls = [];
+        window.__floatingCalls = [];
+        const floatingState = { enabled: false, locked: false, overlayGranted: true, ignoringBatteryOptimizations: true };
         const localLib = {
           revision: 1,
           roots: [{ id: 'root-1', treeUri: 'content://test/tree', name: '手机本地测试', workCount: 2, error: '' }],
@@ -381,6 +396,7 @@ async function ready() {
           'localCreatePlaylist', 'localRenamePlaylist', 'localDeletePlaylist',
           'localAddWorkToPlaylist', 'localRemoveWorkFromPlaylist', 'localSyncMetadata',
           'localBatchSyncMetadata', 'localImage',
+          'getFloatingLyricsState', 'setFloatingLyrics', 'setFloatingLyricsSubtitle', 'requestBatteryOptimizationExemption',
         ];
         window.Capacitor = {
           PluginHeaders: [{ name: 'OnKyouMobile', methods: names.map(name => ({ name, rtype: name === 'addListener' ? 'callback' : 'promise' })) }],
@@ -405,6 +421,13 @@ async function ready() {
             if (method === 'localBatchSyncMetadata') return { total: 2, synced: 1, failed: 0, skipped: 1, failures: [], library: localLib };
             if (method === 'localImage' || method === 'image') return { fileUri: data.tinyPng };
             if (method === 'getPlayback') return { ...data.playback, source: 'local' };
+            if (method === 'getFloatingLyricsState' || method === 'requestBatteryOptimizationExemption') return { ...floatingState };
+            if (method === 'setFloatingLyrics') {
+              window.__floatingCalls.push(options);
+              if (typeof options?.enabled === 'boolean') floatingState.enabled = options.enabled;
+              if (typeof options?.locked === 'boolean') floatingState.locked = options.locked;
+              return { ...floatingState };
+            }
             if (method === 'control') { window.__controls.push(options); return {}; }
             return {};
           },
@@ -427,8 +450,13 @@ async function ready() {
       await page.getByRole('button', { name: '从 DLsite 匹配' }).click();
       await page.locator('.work-meta').getByText('测试系列').waitFor({ state: 'visible' });
       await page.locator('.mini-player').click();
-      await page.getByRole('button', { name: '开启随机播放' }).click();
+      await page.locator('.player-controls .mode-control').click();
+      await page.locator('.player-controls .mode-control').click();
+      await page.locator('.player-controls .mode-control').click();
       assert(await page.evaluate(() => window.__controls.some(c => c.action === 'shuffle' && c.value === 1)), 'shuffle action missing');
+      await page.getByRole('button', { name: '开启桌面歌词' }).click();
+      await page.getByRole('button', { name: '关闭桌面歌词' }).waitFor({ state: 'visible' });
+      assert(await page.evaluate(() => window.__floatingCalls.some(c => c.enabled === true && c.locked === false)), 'floating lyrics toggle missing');
       await page.getByRole('button', { name: '播放队列' }).click();
       await page.getByRole('dialog', { name: '播放队列' }).waitFor({ state: 'visible' });
       await page.locator('.queue-row').first().click();

@@ -17,9 +17,84 @@ const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
 const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', organizer: structuredClone(DEFAULT_ORGANIZER) };
+const DESKTOP_LYRICS_MODES = new Set(['scroll', 'compact']);
+const DESKTOP_LYRICS_ALIGNS = new Set(['center', 'stagger']);
+const DESKTOP_LYRICS_PALETTES = new Set(['theme', 'sakura', 'amber', 'cyan', 'emerald', 'pure']);
+const DEFAULT_DESKTOP_LYRICS = {
+  enabled: false,
+  locked: false,
+  mode: 'scroll',
+  align: 'center',
+  fontSize: 28,
+  palette: 'theme',
+  offsetMs: 0,
+  bounds: null,
+};
+const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 100, 160, 240, 360];
+const RENAME_LOCK_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      await fsApi.rename(temporary, destination);
+      return;
+    } catch (error) {
+      if (!error || !RENAME_LOCK_CODES.has(error.code)) throw error;
+      lastError = error;
+      if (attempt < RENAME_RETRY_DELAYS_MS.length) {
+        await new Promise(resolve => setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]));
+      }
+    }
+  }
+  try {
+    await fsApi.copyFile(temporary, destination);
+  } catch {
+    throw lastError;
+  }
+}
+
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
+function sanitizeDesktopLyricsBounds(raw, fallback = null) {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return fallback ? { ...fallback } : null;
+  }
+  const { x, y, width, height } = raw;
+  if (![x, y, width, height].every(Number.isFinite)) {
+    return fallback ? { ...fallback } : null;
+  }
+  return {
+    x: Math.max(-32768, Math.min(32768, Math.round(x))),
+    y: Math.max(-32768, Math.min(32768, Math.round(y))),
+    width: Math.max(360, Math.min(3840, Math.round(width))),
+    height: Math.max(96, Math.min(1600, Math.round(height))),
+  };
+}
+function sanitizeDesktopLyrics(raw, fallback = DEFAULT_DESKTOP_LYRICS) {
+  const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_DESKTOP_LYRICS;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return structuredClone(base);
+  }
+  const fontSize = Number.isFinite(raw.fontSize)
+    ? Math.max(16, Math.min(56, Math.round(raw.fontSize)))
+    : base.fontSize;
+  const offsetMs = Number.isFinite(raw.offsetMs)
+    ? Math.max(-30000, Math.min(30000, Math.round(raw.offsetMs)))
+    : base.offsetMs;
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled,
+    locked: typeof raw.locked === 'boolean' ? raw.locked : base.locked,
+    mode: DESKTOP_LYRICS_MODES.has(raw.mode) ? raw.mode : base.mode,
+    align: DESKTOP_LYRICS_ALIGNS.has(raw.align) ? raw.align : base.align,
+    fontSize,
+    palette: DESKTOP_LYRICS_PALETTES.has(raw.palette) ? raw.palette : base.palette,
+    offsetMs,
+    bounds: 'bounds' in raw ? sanitizeDesktopLyricsBounds(raw.bounds, base.bounds) : (base.bounds ? { ...base.bounds } : null),
+  };
+}
 const isPrivateIPv4 = value => {
   if (typeof value !== 'string') return false;
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(value);
@@ -188,6 +263,7 @@ class LibraryStore {
         backgroundSync: Boolean(saved.settings?.backgroundSync),
         lanHost: savedLanHost(saved.settings?.lanHost),
         organizer,
+        desktopLyrics: sanitizeDesktopLyrics(saved.settings?.desktopLyrics, DEFAULT_DESKTOP_LYRICS),
       },
       warnings: [],
     };
@@ -218,7 +294,7 @@ class LibraryStore {
       const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       try {
         await fsp.writeFile(temporary, content, 'utf8');
-        await fsp.rename(temporary, this.stateFile);
+        await atomicReplaceFile(temporary, this.stateFile);
       } finally {
         await fsp.rm(temporary, { force: true }).catch(() => {});
       }
@@ -272,23 +348,39 @@ class LibraryStore {
     return this.getLibrary();
   }
 
-  async addWorkToPlaylist(id, workId) {
+  async addWorkToPlaylist(id, workIdOrIds) {
     const playlist = this.playlist(id);
-    this.work(workId);
-    if (!playlist.workIds.includes(workId)) {
-      if (playlist.workIds.length >= MAX_PLAYLIST_WORKS) throw new Error(`单个播放列表最多收录 ${MAX_PLAYLIST_WORKS} 部作品。`);
-      playlist.workIds.push(workId);
+    const ids = Array.isArray(workIdOrIds) ? workIdOrIds : [workIdOrIds];
+    const additions = [];
+    const seen = new Set(playlist.workIds);
+    for (const workId of ids) {
+      this.work(workId);
+      if (!seen.has(workId)) {
+        seen.add(workId);
+        additions.push(workId);
+      }
+    }
+    if (additions.length) {
+      if (playlist.workIds.length + additions.length > MAX_PLAYLIST_WORKS) {
+        throw new Error(`单个播放列表最多收录 ${MAX_PLAYLIST_WORKS} 部作品。`);
+      }
+      playlist.workIds.push(...additions);
       playlist.updatedAt = new Date().toISOString();
       await this.persist();
     }
     return this.getLibrary();
   }
 
-  async removeWorkFromPlaylist(id, workId) {
+  async removeWorkFromPlaylist(id, workIdOrIds) {
     const playlist = this.playlist(id);
-    if (typeof workId !== 'string' || !/^[0-9a-f]{24}$/i.test(workId)) throw new Error('作品索引无效。');
-    if (playlist.workIds.includes(workId)) {
-      playlist.workIds = playlist.workIds.filter(item => item !== workId);
+    const ids = Array.isArray(workIdOrIds) ? workIdOrIds : [workIdOrIds];
+    const toRemove = new Set();
+    for (const workId of ids) {
+      if (typeof workId !== 'string' || !/^[0-9a-f]{24}$/i.test(workId)) throw new Error('作品索引无效。');
+      toRemove.add(workId);
+    }
+    if (toRemove.size && playlist.workIds.some(item => toRemove.has(item))) {
+      playlist.workIds = playlist.workIds.filter(item => !toRemove.has(item));
       playlist.updatedAt = new Date().toISOString();
       await this.persist();
     }
@@ -509,6 +601,16 @@ class LibraryStore {
     if ('organizer' in patch) {
       updated.organizer = sanitizeOrganizerConfig(patch.organizer, updated.organizer);
     }
+    if ('desktopLyrics' in patch) {
+      if (!patch.desktopLyrics || typeof patch.desktopLyrics !== 'object' || Array.isArray(patch.desktopLyrics)) {
+        throw new Error('桌面歌词设置无效。');
+      }
+      const currentDesktopLyrics = sanitizeDesktopLyrics(updated.desktopLyrics, DEFAULT_DESKTOP_LYRICS);
+      updated.desktopLyrics = sanitizeDesktopLyrics(
+        { ...currentDesktopLyrics, ...patch.desktopLyrics },
+        currentDesktopLyrics,
+      );
+    }
     if ('playback' in patch) {
       const item = patch.playback;
       if (item === null) updated.playback = null;
@@ -579,7 +681,7 @@ class LibraryStore {
         const temporary = `${destination}.${process.pid}.tmp`;
         try {
           await fsp.writeFile(temporary, bytes);
-          await fsp.rename(temporary, destination);
+          await atomicReplaceFile(temporary, destination);
         } finally { await fsp.rm(temporary, { force: true }).catch(() => {}); }
         return { file: destination, key };
       });
@@ -660,7 +762,7 @@ class LibraryStore {
       const temporary = `${this.metadataCacheFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       try {
         await fsp.writeFile(temporary, content, 'utf8');
-        await fsp.rename(temporary, this.metadataCacheFile);
+        await atomicReplaceFile(temporary, this.metadataCacheFile);
       } finally {
         await fsp.rm(temporary, { force: true }).catch(() => {});
       }
@@ -1167,4 +1269,4 @@ function imageExtension(bytes) {
   return null;
 }
 
-module.exports = { LibraryStore, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName };
+module.exports = { LibraryStore, atomicReplaceFile, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName };

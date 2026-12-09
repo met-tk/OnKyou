@@ -82,8 +82,10 @@ export default function PlaylistDialog({ api, library, work, workIds, mode, play
       if (!created) throw new Error('播放列表已建立，请重新打开后查看。');
       onChange(next);
       onCreated?.(created.id);
-      try { for (const target of targets) await api.addWorkToPlaylist(created.id, target.id); }
-      finally { onChange(await api.getLibrary()); }
+      if (targets.length) {
+        const updated = await api.addWorkToPlaylist(created.id, targets.map(target => target.id));
+        onChange(updated);
+      }
       notify(targets.length ? `已将 ${targets.length} 部作品加入「${created.name}」` : `已创建「${created.name}」`);
       if (mode === 'pick') { setCreating(false); setName(''); }
       else onClose();
@@ -116,8 +118,10 @@ export default function PlaylistDialog({ api, library, work, workIds, mode, play
     void run(async () => {
       if (bulk) {
         const missing = targets.filter(item => !target.workIds.includes(item.id));
-        try { for (const item of missing) await api.addWorkToPlaylist(target.id, item.id); }
-        finally { onChange(await api.getLibrary()); }
+        if (missing.length) {
+          const updated = await api.addWorkToPlaylist(target.id, missing.map(item => item.id));
+          onChange(updated);
+        }
         notify(`已将 ${missing.length} 部作品加入「${target.name}」`);
       } else {
         const included = target.workIds.includes(targets[0].id);

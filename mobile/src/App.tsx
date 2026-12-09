@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownUp, ArrowLeft, ArrowRight, Check, CheckCheck, ChevronDown, ChevronRight,
+  ArrowDownUp, ArrowLeft, ArrowRight, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
   Clock3, Disc3, ExternalLink, FileText, FolderOpen, FolderPlus, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
-  ListPlus, LoaderCircle, Moon, Music2, Palette, Pause, Pencil, Play, Plus,
+  ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus,
   RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
-  Shuffle, SkipBack, SkipForward, Smartphone, Sparkles, Trash2, Unplug, Video, Wifi, X,
+  Shield, Shuffle, SkipBack, SkipForward, Smartphone, Sparkles, Trash2, Unplug, Video, Wifi, X,
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
   fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getImage, native,
-  type BatchSyncProgress, type LibraryResponse, type LibrarySource, type LocalSettings,
+  type BatchSyncProgress, type FloatingLyricsState, type LibraryResponse, type LibrarySource, type LocalSettings,
   type MobileEntry, type MobileSubtitleOption, type MobileWork, type Pairing,
   type PlaybackState, type QueueTrack, type SubtitleContentResponse,
 } from './api';
@@ -104,6 +104,13 @@ const initialPlayback: PlaybackState = {
   shuffle: false, speed: 1, queue: [], sleepMode: 'off', sleepRemainingMs: 0,
 };
 
+const initialFloatingLyrics: FloatingLyricsState = {
+  enabled: false,
+  locked: false,
+  overlayGranted: false,
+  ignoringBatteryOptimizations: true,
+};
+
 function formatTime(ms: number) {
   if (!Number.isFinite(ms) || ms < 0) return '0:00';
   const seconds = Math.floor(ms / 1000);
@@ -194,6 +201,8 @@ function App() {
   const [subtitleContentLoading, setSubtitleContentLoading] = useState(false);
   const [subtitleError, setSubtitleError] = useState('');
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
+  const [floatingLyrics, setFloatingLyrics] = useState<FloatingLyricsState>(initialFloatingLyrics);
+  const batteryPromptedRef = useRef(false);
 
   const [workTab, setWorkTab] = useState<'files' | 'images'>('files');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -232,6 +241,7 @@ function App() {
   const filterReturn = useRef<{ screen: 'work' | 'player'; work: MobileWork | null; entries: MobileEntry[]; expanded: Set<string>; playerReturnScreen: 'library' | 'work' } | null>(null);
   const subtitleListCache = useRef<Map<string, MobileSubtitleOption[]>>(new Map());
   const subtitleContentCache = useRef<Map<string, SubtitleContentResponse>>(new Map());
+  const subtitleOwnerRef = useRef<string | null>(null);
 
   const library = librarySource === 'local' ? localLibrary : lanLibrary;
   const setActiveLibrary = useCallback((next: LibraryResponse | null, src: LibrarySource = librarySource) => {
@@ -338,11 +348,14 @@ function App() {
     }).catch(failure => setError(errorMessage(failure)));
 
     native.getPlayback().then(setPlayback).catch(() => {});
+    native.getFloatingLyricsState().then(setFloatingLyrics).catch(() => {});
     const playListener = native.addListener('playback', setPlayback);
     const syncListener = native.addListener('batchSyncProgress', setBatchProgress);
+    const lyricsListener = native.addListener('floatingLyrics', setFloatingLyrics);
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         native.getPlayback().then(setPlayback).catch(() => {});
+        native.getFloatingLyricsState().then(setFloatingLyrics).catch(() => {});
       }
     };
     document.addEventListener('visibilitychange', onVisible);
@@ -350,6 +363,7 @@ function App() {
       active = false;
       playListener.then(item => item.remove());
       syncListener.then(item => item.remove());
+      lyricsListener.then(item => item.remove());
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [refreshSource]);
@@ -439,6 +453,7 @@ function App() {
   useEffect(() => {
     if (screen !== 'player' || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
       if (!playback.workId || !playback.entryId) {
+        subtitleOwnerRef.current = null;
         setTrackSubtitles([]);
         setSelectedSubtitleId(null);
         setSubtitleContent(null);
@@ -450,11 +465,13 @@ function App() {
     }
     const workId = playback.workId;
     const entryId = playback.entryId;
+    const ownerKey = `${workId}:${entryId}`;
     const cacheKey = `${activePlaybackSource}:${workId}:${entryId}`;
     const cached = subtitleListCache.current.get(cacheKey);
     if (cached) {
       const nextSub = cached.find(item => item.matched)?.id ?? null;
       const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
+      subtitleOwnerRef.current = ownerKey;
       setTrackSubtitles(cached);
       setSelectedSubtitleId(nextSub);
       setSubtitleContent(cachedBody);
@@ -463,6 +480,7 @@ function App() {
       return;
     }
     let active = true;
+    subtitleOwnerRef.current = null;
     setTrackSubtitles([]);
     setSelectedSubtitleId(null);
     setSubtitleContent(null);
@@ -475,6 +493,7 @@ function App() {
         setBoundedCache(subtitleListCache.current, cacheKey, list);
         const nextSub = list.find(item => item.matched)?.id ?? null;
         const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
+        subtitleOwnerRef.current = ownerKey;
         setTrackSubtitles(list);
         setSelectedSubtitleId(nextSub);
         setSubtitleContent(cachedBody);
@@ -520,6 +539,16 @@ function App() {
       });
     return () => { active = false; };
   }, [screen, subtitleOpen, activePlaybackSource, pairing, playback.workId, selectedSubtitleId, subtitleReloadKey]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || !playback.workId || !playback.entryId) return;
+    if (subtitleOwnerRef.current !== `${playback.workId}:${playback.entryId}`) return;
+    void native.setFloatingLyricsSubtitle({
+      workId: playback.workId,
+      trackId: playback.entryId,
+      subtitleId: selectedSubtitleId,
+    }).catch(() => {});
+  }, [playback.workId, playback.entryId, selectedSubtitleId]);
 
   const switchSource = (next: LibrarySource) => {
     if (next === librarySource) return;
@@ -815,6 +844,67 @@ function App() {
     } catch (failure) { setError(errorMessage(failure)); }
   };
 
+  const cyclePlaybackMode = async () => {
+    if (shuffleEnabled) {
+      await control('shuffle', 0);
+      await control('repeat', 0);
+      return;
+    }
+    if (repeatMode === 0) {
+      await control('repeat', 1);
+      return;
+    }
+    if (repeatMode === 1) {
+      await control('repeat', 2);
+      return;
+    }
+    await control('shuffle', 1);
+  };
+
+  const toggleFloatingLyrics = async () => {
+    if (!Capacitor.isNativePlatform()) {
+      setError('桌面悬浮歌词仅支持在 Android 客户端中使用。');
+      return;
+    }
+    const nextEnabled = !floatingLyrics.enabled;
+    try {
+      const state = await native.setFloatingLyrics({ enabled: nextEnabled, locked: false });
+      setFloatingLyrics(state);
+      if (nextEnabled && !state.overlayGranted) {
+        setError('请允许音境显示在其他应用上层以开启桌面歌词。');
+        return;
+      }
+      setError('');
+      if (nextEnabled && state.enabled && !state.ignoringBatteryOptimizations && !batteryPromptedRef.current) {
+        batteryPromptedRef.current = true;
+        const updated = await native.requestBatteryOptimizationExemption().catch(() => state);
+        setFloatingLyrics(updated);
+      }
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  };
+
+  const unlockFloatingLyrics = async () => {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      const state = await native.setFloatingLyrics({ locked: false });
+      setFloatingLyrics(state);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  };
+
+  const requestKeepAliveExemption = async () => {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      const state = await native.requestBatteryOptimizationExemption();
+      setFloatingLyrics(state);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  };
+
   // ---- Local Editing, Playlists & Sync Handlers ----
 
   const toggleWorkFavorite = async (target: MobileWork) => {
@@ -1107,8 +1197,8 @@ function App() {
   const filterPrefix = libraryFilter?.kind === 'circle' ? '社团' : libraryFilter?.kind === 'cv' ? '声优' : '标签';
   const title = shelf === 'all' ? '音声库' : shelf === 'recent' ? '最近收听' : shelf === 'favorites' ? '收藏' : currentPlaylist?.name ?? '播放列表';
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
-  const repeatLabel = ['顺序播放', '单曲循环', '列表循环'][repeatMode];
   const shuffleEnabled = Boolean(playback.shuffle);
+  const modeLabel = shuffleEnabled ? '随机播放' : ['顺序播放', '单曲循环', '列表循环'][repeatMode];
   const sleepMode = playback.sleepMode === 'timer' || playback.sleepMode === 'track' ? playback.sleepMode : 'off';
   const sleepRemainingMs = typeof playback.sleepRemainingMs === 'number' ? playback.sleepRemainingMs : 0;
   const sleepLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)}` : sleepMode === 'track' ? '播完本曲' : '定时';
@@ -1451,6 +1541,29 @@ function App() {
                   <Shuffle size={17} />
                 </button>
               </div>
+              {Capacitor.isNativePlatform() && (
+                <>
+                  <div className="setting-row">
+                    <span>桌面悬浮歌词</span>
+                    <div className="library-icon-actions">
+                      {floatingLyrics.enabled && floatingLyrics.locked && (
+                        <button type="button" className="icon-chip-btn" aria-label="解锁桌面悬浮歌词" title="解锁桌面悬浮歌词" onClick={() => void unlockFloatingLyrics()}>
+                          <LockOpen size={17} />
+                        </button>
+                      )}
+                      <button type="button" className={`icon-chip-btn ${floatingLyrics.enabled ? 'active' : ''}`} aria-label={floatingLyrics.enabled ? '关闭桌面悬浮歌词' : '开启桌面悬浮歌词'} aria-pressed={floatingLyrics.enabled} onClick={() => void toggleFloatingLyrics()}>
+                        <Captions size={17} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="setting-row">
+                    <span>后台持续运行保护</span>
+                    <button type="button" className={`icon-chip-btn ${floatingLyrics.ignoringBatteryOptimizations ? 'active' : ''}`} aria-label={floatingLyrics.ignoringBatteryOptimizations ? '已启用后台持续运行保护' : '允许后台无限制运行'} title={floatingLyrics.ignoringBatteryOptimizations ? '已开启后台无限制运行' : '点击开启后台无限制运行'} onClick={() => void requestKeepAliveExemption()}>
+                      {floatingLyrics.ignoringBatteryOptimizations ? <Check size={17} /> : <Shield size={17} />}
+                    </button>
+                  </div>
+                </>
+              )}
               <div className="setting-row stacked">
                 <span>播放速度</span>
                 <div className="setting-options speed-wrap" role="group" aria-label="播放速度">
@@ -1655,7 +1768,7 @@ function App() {
       )}
 
       {screen === 'player' && (
-        <main className="player-screen">
+        <main className={`player-screen ${subtitleOpen ? 'has-subtitle' : ''}`}>
           <header className="subbar">
             <button className="icon-button" aria-label="收起播放器" onClick={() => { setSubtitleOpen(false); setScreen(playerReturnScreen); }}><ChevronDown size={26} /></button>
             <span>正在播放</span>
@@ -1727,8 +1840,8 @@ function App() {
           </div>
 
           <div className="player-controls">
-            <button className={`mode-control ${repeatMode ? 'selected' : ''}`} aria-label={`播放模式：${repeatLabel}，点击切换`} title={repeatLabel} onClick={() => control('repeat', (repeatMode + 1) % 3)}>
-              {repeatMode === 0 ? <ListMusic size={23} /> : repeatMode === 1 ? <Repeat1 size={23} /> : <Repeat2 size={23} />}
+            <button className={`mode-control ${repeatMode || shuffleEnabled ? 'selected' : ''}`} aria-label={`播放模式：${modeLabel}，点击切换`} title={modeLabel} onClick={() => void cyclePlaybackMode()}>
+              {shuffleEnabled ? <Shuffle size={22} /> : repeatMode === 0 ? <ListMusic size={23} /> : repeatMode === 1 ? <Repeat1 size={23} /> : <Repeat2 size={23} />}
             </button>
             <button aria-label="上一首" onClick={() => control('previous')}><SkipBack size={25} fill="currentColor" /></button>
             <button className="play-large" aria-label={playback.playing ? '暂停' : '播放'} onClick={() => control(playback.playing ? 'pause' : 'play')}>
@@ -1755,12 +1868,12 @@ function App() {
             </button>
             <button
               type="button"
-              className={`player-icon-extra ${shuffleEnabled ? 'active' : ''}`}
-              aria-label={shuffleEnabled ? '关闭随机播放' : '开启随机播放'}
-              title="随机播放"
-              onClick={() => control('shuffle', shuffleEnabled ? 0 : 1)}
+              className={`player-icon-extra ${floatingLyrics.enabled ? 'active' : ''}`}
+              aria-label={floatingLyrics.enabled ? '关闭桌面歌词' : '开启桌面歌词'}
+              aria-pressed={floatingLyrics.enabled}
+              onClick={() => void toggleFloatingLyrics()}
             >
-              <Shuffle size={16} />
+              <Captions size={18} />
             </button>
             <button
               type="button"
@@ -1779,7 +1892,6 @@ function App() {
             >
               <Moon size={14} /><span>{sleepLabel}</span>
             </button>
-            <span>{playback.count ? `${playback.index + 1} / ${playback.count}` : ''}</span>
           </div>
         </main>
       )}

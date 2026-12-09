@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { LibraryStore, mediaUrl, dlsiteUrl, trustedUrl, within, parseFolderName } = require('../desktop/library.cjs');
+const { LibraryStore, DEFAULT_SETTINGS, DEFAULT_DESKTOP_LYRICS, mediaUrl, dlsiteUrl, trustedUrl, within, parseFolderName } = require('../desktop/library.cjs');
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
 
 async function fixture(t, options = {}) {
@@ -514,4 +514,47 @@ test('DLsite 匹配支持 BJ/VJ、多语言、翻译版原版回溯与本地元�
   assert.equal(dlsiteUrl('vj778899'), 'https://www.dlsite.com/maniax/work/=/product_id/VJ778899.html');
 
   await store.clearMetadataCache();
+});
+
+test('桌面歌词设置默认值、合并更新、越界钳制与异常参数校验', async t => {
+  const { store, directory } = await fixture(t);
+  assert.deepEqual(store.getLibrary().settings.desktopLyrics, DEFAULT_DESKTOP_LYRICS);
+  assert.deepEqual(DEFAULT_SETTINGS.desktopLyrics, DEFAULT_DESKTOP_LYRICS);
+
+  await assert.rejects(store.saveSettings({ desktopLyrics: null }), /桌面歌词/);
+  await assert.rejects(store.saveSettings({ desktopLyrics: [] }), /桌面歌词/);
+
+  await store.saveSettings({
+    desktopLyrics: {
+      enabled: true,
+      locked: true,
+      mode: 'compact',
+      align: 'stagger',
+      fontSize: 99,
+      palette: 'cyan',
+      offsetMs: -45000,
+      bounds: { x: 120.4, y: 88.6, width: 200, height: 60 },
+    },
+  });
+
+  const saved = store.getLibrary().settings.desktopLyrics;
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.locked, true);
+  assert.equal(saved.mode, 'compact');
+  assert.equal(saved.align, 'stagger');
+  assert.equal(saved.fontSize, 56);
+  assert.equal(saved.palette, 'cyan');
+  assert.equal(saved.offsetMs, -30000);
+  assert.deepEqual(saved.bounds, { x: 120, y: 89, width: 360, height: 96 });
+
+  await store.saveSettings({ desktopLyrics: { fontSize: 10, offsetMs: 500, mode: 'unknown' } });
+  const merged = store.getLibrary().settings.desktopLyrics;
+  assert.equal(merged.enabled, true);
+  assert.equal(merged.mode, 'compact');
+  assert.equal(merged.fontSize, 16);
+  assert.equal(merged.offsetMs, 500);
+
+  const reloaded = new LibraryStore(path.join(directory, 'data'));
+  const restored = await reloaded.init();
+  assert.deepEqual(restored.settings.desktopLyrics, merged);
 });

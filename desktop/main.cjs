@@ -1,10 +1,10 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, nativeImage, protocol, shell } = require('electron');
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, protocol, screen, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { LibraryStore, dlsiteUrl, mediaUrl } = require('./library.cjs');
+const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl } = require('./library.cjs');
 const { prepareStorage } = require('./storage.cjs');
 const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
@@ -40,10 +40,12 @@ if (process.env.ONKYOU_DEV_URL) {
   developmentUrl = parsed.href;
 }
 
+const testLanPort = testMode && process.env.ONKYOU_TEST_PORT !== undefined ? Number(process.env.ONKYOU_TEST_PORT) : undefined;
 const syncClient = new SyncDaemonClient({
   dataDir,
   execPath: process.execPath,
   daemonScript: path.join(__dirname, 'sync-daemon.cjs'),
+  port: Number.isInteger(testLanPort) && testLanPort >= 0 && testLanPort <= 65535 ? testLanPort : undefined,
 });
 
 function resolveDesiredHost(preferredHost = 'auto') {
@@ -74,15 +76,241 @@ function getOpenAtLogin() {
   return Boolean(app.getLoginItemSettings({ path: process.execPath, args: ['--background'] }).openAtLogin);
 }
 
+const DRAG_MODES = new Set(['move', 'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']);
+const ALLOWED_LYRICS_COMMANDS = new Set(['toggle-play', 'prev-track', 'next-track', 'seek', 'select-subtitle']);
+
 function startMainProcess() {
   let mainWindow = null;
   let creatingWindow = null;
+  let lyricsWindow = null;
+  let creatingLyricsWindow = null;
+  let closingLyricsWithMain = false;
+  let lyricsCursorTimer = null;
+  let lastOsCursor = { x: Number.NaN, y: Number.NaN };
+  let lyricsDragSession = null;
   let library = null;
   let guiLock = null;
   let readyToQuit = false;
   let markGuiReady;
   const guiReady = new Promise(resolve => { markGuiReady = resolve; });
   const videoWindows = new Set();
+  const latestLyricsPayload = {
+    workId: null,
+    workTitle: '',
+    circle: '',
+    trackPath: null,
+    trackTitle: '',
+    playing: false,
+    positionMs: 0,
+    durationMs: 0,
+    playbackRate: 1,
+    syncTimestamp: Date.now(),
+    theme: 'dark-pink',
+    subtitles: [],
+    selectedSubtitlePath: null,
+    content: null,
+    loading: false,
+    settings: structuredClone(DEFAULT_DESKTOP_LYRICS),
+  };
+
+  function resolveLyricsBounds(savedBounds) {
+    const primary = screen.getPrimaryDisplay().workArea;
+    if (!savedBounds || ![savedBounds.x, savedBounds.y, savedBounds.width, savedBounds.height].every(Number.isFinite)) {
+      const width = Math.max(360, Math.min(860, primary.width - 80));
+      const height = 184;
+      return {
+        width,
+        height,
+        x: Math.round(primary.x + (primary.width - width) / 2),
+        y: Math.round(primary.y + primary.height - height - 96),
+      };
+    }
+    const candidate = {
+      x: Math.round(savedBounds.x),
+      y: Math.round(savedBounds.y),
+      width: Math.max(360, Math.min(3840, Math.round(savedBounds.width))),
+      height: Math.max(96, Math.min(1600, Math.round(savedBounds.height))),
+    };
+    const area = screen.getDisplayMatching(candidate).workArea;
+    const width = Math.min(candidate.width, Math.max(360, area.width));
+    const height = Math.min(candidate.height, Math.max(96, area.height));
+    const minX = area.x - width + 140;
+    const maxX = area.x + area.width - 140;
+    const minY = area.y - 24;
+    const maxY = area.y + area.height - 56;
+    return {
+      x: Math.max(minX, Math.min(maxX, candidate.x)),
+      y: Math.max(minY, Math.min(maxY, candidate.y)),
+      width,
+      height,
+    };
+  }
+
+  function stopLyricsCursorPolling() {
+    if (lyricsCursorTimer) {
+      clearInterval(lyricsCursorTimer);
+      lyricsCursorTimer = null;
+    }
+    lastOsCursor = { x: Number.NaN, y: Number.NaN };
+  }
+
+  function syncLyricsCursorPolling() {
+    if (!lyricsWindow || lyricsWindow.isDestroyed() || !latestLyricsPayload.settings.locked) {
+      stopLyricsCursorPolling();
+      return;
+    }
+    if (lyricsCursorTimer) return;
+    lyricsCursorTimer = setInterval(() => {
+      if (!lyricsWindow || lyricsWindow.isDestroyed() || !latestLyricsPayload.settings.locked) {
+        stopLyricsCursorPolling();
+        return;
+      }
+      const pt = screen.getCursorScreenPoint();
+      if (pt.x === lastOsCursor.x && pt.y === lastOsCursor.y) return;
+      if (Number.isNaN(lastOsCursor.x)) {
+        lastOsCursor = pt;
+        return;
+      }
+      lastOsCursor = pt;
+      const b = lyricsWindow.getBounds();
+      lyricsWindow.webContents.send('onkyou:desktopLyricsCursor', {
+        relX: pt.x - b.x,
+        relY: pt.y - b.y,
+        inside: pt.x >= b.x && pt.x < b.x + b.width && pt.y >= b.y && pt.y < b.y + b.height,
+      });
+    }, 80);
+  }
+
+  function applyLyricsLockState() {
+    if (!lyricsWindow || lyricsWindow.isDestroyed()) {
+      stopLyricsCursorPolling();
+      return;
+    }
+    if (latestLyricsPayload.settings.locked) {
+      lyricsDragSession = null;
+      lyricsWindow.setIgnoreMouseEvents(true, { forward: true });
+      syncLyricsCursorPolling();
+    } else {
+      lyricsWindow.setIgnoreMouseEvents(false);
+      stopLyricsCursorPolling();
+    }
+  }
+
+  function closeLyricsWindow(preserveEnabled = false) {
+    stopLyricsCursorPolling();
+    lyricsDragSession = null;
+    if (!lyricsWindow || lyricsWindow.isDestroyed()) {
+      lyricsWindow = null;
+      return;
+    }
+    if (preserveEnabled) closingLyricsWithMain = true;
+    try {
+      lyricsWindow.close();
+    } finally {
+      if (preserveEnabled && (!lyricsWindow || lyricsWindow.isDestroyed())) {
+        closingLyricsWithMain = false;
+      }
+    }
+  }
+
+  async function ensureLyricsWindow() {
+    await app.whenReady();
+    await guiReady;
+    if (readyToQuit || !guiLock?.acquired) return null;
+    if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+      if (!lyricsWindow.isVisible()) lyricsWindow.showInactive();
+      return lyricsWindow;
+    }
+    if (creatingLyricsWindow) return creatingLyricsWindow;
+    creatingLyricsWindow = (async () => {
+      let win = null;
+      try {
+        const bounds = resolveLyricsBounds(latestLyricsPayload.settings.bounds);
+        win = new BrowserWindow({
+          x: bounds.x,
+          y: bounds.y,
+          width: bounds.width,
+          height: bounds.height,
+          minWidth: 360,
+          minHeight: 96,
+          frame: false,
+          transparent: true,
+          backgroundColor: '#00000000',
+          hasShadow: false,
+          resizable: false,
+          maximizable: false,
+          minimizable: false,
+          fullscreenable: false,
+          skipTaskbar: true,
+          alwaysOnTop: true,
+          show: false,
+          autoHideMenuBar: true,
+          icon: path.join(__dirname, '..', 'dist', 'icon.ico'),
+          webPreferences: {
+            preload: path.join(__dirname, 'preload.cjs'),
+            contextIsolation: true,
+            sandbox: true,
+            nodeIntegration: false,
+            webSecurity: true,
+            spellcheck: false,
+            backgroundThrottling: false,
+          },
+        });
+        lyricsWindow = win;
+        win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+        void win.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
+        win.webContents.on('will-navigate', (event, target) => {
+          let allowed = false;
+          try {
+            allowed = developmentUrl
+              ? new URL(target).origin === new URL(developmentUrl).origin
+              : target.split('#')[0] === pageUrl;
+          } catch { allowed = false; }
+          if (!allowed) event.preventDefault();
+        });
+        win.webContents.on('will-attach-webview', event => event.preventDefault());
+        win.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+        win.webContents.session.setPermissionCheckHandler(() => false);
+        win.once('ready-to-show', () => {
+          if (win.isDestroyed()) return;
+          win.setAlwaysOnTop(true, 'screen-saver');
+          applyLyricsLockState();
+          win.showInactive();
+          win.webContents.send('onkyou:desktopLyricsState', {
+            ...latestLyricsPayload,
+            settings: structuredClone(latestLyricsPayload.settings),
+          });
+          win.webContents.send('onkyou:desktopLyricsSettings', structuredClone(latestLyricsPayload.settings));
+        });
+        win.on('closed', () => {
+          const wasPreserved = closingLyricsWithMain;
+          closingLyricsWithMain = false;
+          stopLyricsCursorPolling();
+          lyricsDragSession = null;
+          if (lyricsWindow === win) lyricsWindow = null;
+          if (!wasPreserved && !readyToQuit && library && latestLyricsPayload.settings.enabled) {
+            void library.saveSettings({ desktopLyrics: { enabled: false } }).then(updated => {
+              latestLyricsPayload.settings = updated.desktopLyrics;
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('onkyou:desktopLyricsSettings', structuredClone(updated.desktopLyrics));
+              }
+            }).catch(() => {});
+          }
+        });
+        const baseTarget = developmentUrl || pageUrl;
+        const targetUrl = `${baseTarget.split('#')[0]}#desktop-lyrics`;
+        await win.loadURL(targetUrl);
+        return win;
+      } catch (error) {
+        if (win && lyricsWindow === win) lyricsWindow = null;
+        if (win && !win.isDestroyed()) win.destroy();
+        throw error;
+      } finally {
+        creatingLyricsWindow = null;
+      }
+    })();
+    return creatingLyricsWindow;
+  }
 
   function syncDesiredHost() {
     const preferred = library?.getLibrary().settings.lanHost || 'auto';
@@ -189,6 +417,7 @@ function startMainProcess() {
         });
         win.on('closed', () => {
           if (mainWindow === win) mainWindow = null;
+          closeLyricsWindow(true);
         });
         await win.loadURL(developmentUrl || pageUrl);
         return win;
@@ -207,14 +436,65 @@ function startMainProcess() {
     win.focus();
   }
 
+  function isAllowedWindowUrl(frameUrl) {
+    const senderUrl = new URL(frameUrl);
+    if (developmentUrl ? senderUrl.origin !== new URL(developmentUrl).origin : senderUrl.href.split('#')[0] !== pageUrl) {
+      throw new Error('不允许此页面访问本地文件。');
+    }
+  }
+
   function trustedSender(event) {
     if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents || event.senderFrame !== mainWindow.webContents.mainFrame) {
       throw new Error('不允许此窗口访问音声库。');
     }
-    const senderUrl = new URL(event.senderFrame.url);
-    if (developmentUrl ? senderUrl.origin !== new URL(developmentUrl).origin : senderUrl.href.split('#')[0] !== pageUrl) {
-      throw new Error('不允许此页面访问本地文件。');
+    isAllowedWindowUrl(event.senderFrame.url);
+  }
+
+  function trustedLyricsWindowSender(event) {
+    if (!lyricsWindow || lyricsWindow.isDestroyed() || event.sender !== lyricsWindow.webContents || event.senderFrame !== lyricsWindow.webContents.mainFrame) {
+      throw new Error('不允许此窗口控制桌面歌词。');
     }
+    isAllowedWindowUrl(event.senderFrame.url);
+  }
+
+  function trustedAppSender(event) {
+    const fromMain = mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents && event.senderFrame === mainWindow.webContents.mainFrame;
+    const fromLyrics = lyricsWindow && !lyricsWindow.isDestroyed() && event.sender === lyricsWindow.webContents && event.senderFrame === lyricsWindow.webContents.mainFrame;
+    if (!fromMain && !fromLyrics) {
+      throw new Error('不允许此窗口访问桌面歌词。');
+    }
+    isAllowedWindowUrl(event.senderFrame.url);
+  }
+
+  let lyricsPatchQueue = Promise.resolve();
+  function applyDesktopLyricsPatch(patch) {
+    const run = lyricsPatchQueue.catch(() => {}).then(async () => {
+      const updated = await library.saveSettings({ desktopLyrics: patch });
+      latestLyricsPayload.settings = sanitizeDesktopLyrics(updated.desktopLyrics, DEFAULT_DESKTOP_LYRICS);
+      const snapshot = structuredClone(latestLyricsPayload.settings);
+      if (snapshot.enabled) {
+        await ensureLyricsWindow();
+        if (!latestLyricsPayload.settings.enabled) {
+          closeLyricsWindow(false);
+        } else {
+          if (patch && 'bounds' in patch && snapshot.bounds && lyricsWindow && !lyricsWindow.isDestroyed() && !lyricsDragSession) {
+            lyricsWindow.setBounds(resolveLyricsBounds(snapshot.bounds));
+          }
+          applyLyricsLockState();
+        }
+      } else {
+        closeLyricsWindow(false);
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('onkyou:desktopLyricsSettings', snapshot);
+      }
+      if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+        lyricsWindow.webContents.send('onkyou:desktopLyricsSettings', snapshot);
+      }
+      return snapshot;
+    });
+    lyricsPatchQueue = run;
+    return run;
   }
 
   function registerIpc(initialized) {
@@ -224,11 +504,37 @@ function startMainProcess() {
       trustedSender(event);
       return method(...args);
     });
+    const handleApp = (name, method) => ipcMain.handle(`onkyou:${name}`, async (event, ...args) => {
+      trustedAppSender(event);
+      await initialized;
+      trustedAppSender(event);
+      return method(...args);
+    });
+    const handleLyrics = (name, method) => ipcMain.handle(`onkyou:${name}`, async (event, ...args) => {
+      trustedLyricsWindowSender(event);
+      await initialized;
+      trustedLyricsWindowSender(event);
+      return method(...args);
+    });
+    let daemonNotifyTimer = null;
+    const scheduleDaemonNotify = () => {
+      if (daemonNotifyTimer) clearTimeout(daemonNotifyTimer);
+      daemonNotifyTimer = setTimeout(() => {
+        daemonNotifyTimer = null;
+        void syncClient.notifyLibraryChanged();
+      }, 200);
+    };
     const notifyDaemonAfter = fn => async (...args) => {
       const result = await fn(...args);
-      if (result !== null && result !== undefined) void syncClient.notifyLibraryChanged();
+      if (result !== null && result !== undefined) scheduleDaemonNotify();
       return result;
     };
+    app.once('before-quit', () => {
+      if (daemonNotifyTimer) {
+        clearTimeout(daemonNotifyTimer);
+        daemonNotifyTimer = null;
+      }
+    });
 
     handle('getLibrary', () => library.getLibrary());
     handle('getLanHosts', () => getHosts());
@@ -362,7 +668,133 @@ function startMainProcess() {
     handle('saveSettings', async patch => {
       const updated = await library.saveSettings(patch);
       if (patch && 'lanHost' in patch) void syncClient.notifyLibraryChanged();
+      if (patch && 'theme' in patch) {
+        latestLyricsPayload.theme = updated.theme;
+        if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+          lyricsWindow.webContents.send('onkyou:desktopLyricsState', {
+            ...latestLyricsPayload,
+            settings: structuredClone(latestLyricsPayload.settings),
+          });
+        }
+      }
       return updated;
+    });
+    handleApp('getDesktopLyricsState', () => ({
+      ...latestLyricsPayload,
+      settings: structuredClone(latestLyricsPayload.settings),
+    }));
+    handleApp('updateDesktopLyricsSettings', patch => applyDesktopLyricsPatch(patch));
+    handleLyrics('desktopLyricsDragEnd', async () => {
+      lyricsDragSession = null;
+      if (!lyricsWindow || lyricsWindow.isDestroyed()) return structuredClone(latestLyricsPayload.settings);
+      const bounds = lyricsWindow.getBounds();
+      return applyDesktopLyricsPatch({ bounds });
+    });
+    ipcMain.on('onkyou:desktopLyricsSync', (event, snapshot) => {
+      try { trustedSender(event); } catch { return; }
+      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return;
+      if ('workId' in snapshot) latestLyricsPayload.workId = typeof snapshot.workId === 'string' ? snapshot.workId : null;
+      if (typeof snapshot.workTitle === 'string') latestLyricsPayload.workTitle = snapshot.workTitle;
+      if (typeof snapshot.circle === 'string') latestLyricsPayload.circle = snapshot.circle;
+      if ('trackPath' in snapshot) latestLyricsPayload.trackPath = typeof snapshot.trackPath === 'string' ? snapshot.trackPath : null;
+      if (typeof snapshot.trackTitle === 'string') latestLyricsPayload.trackTitle = snapshot.trackTitle;
+      if (typeof snapshot.playing === 'boolean') latestLyricsPayload.playing = snapshot.playing;
+      if (Number.isFinite(snapshot.positionMs)) latestLyricsPayload.positionMs = Math.max(0, snapshot.positionMs);
+      if (Number.isFinite(snapshot.durationMs)) latestLyricsPayload.durationMs = Math.max(0, snapshot.durationMs);
+      if (Number.isFinite(snapshot.playbackRate)) latestLyricsPayload.playbackRate = snapshot.playbackRate;
+      if (Number.isFinite(snapshot.syncTimestamp)) latestLyricsPayload.syncTimestamp = snapshot.syncTimestamp;
+      if (typeof snapshot.theme === 'string') latestLyricsPayload.theme = snapshot.theme;
+      if (Array.isArray(snapshot.subtitles)) latestLyricsPayload.subtitles = snapshot.subtitles;
+      if ('selectedSubtitlePath' in snapshot) {
+        latestLyricsPayload.selectedSubtitlePath = typeof snapshot.selectedSubtitlePath === 'string' ? snapshot.selectedSubtitlePath : null;
+      }
+      if ('content' in snapshot) latestLyricsPayload.content = snapshot.content && typeof snapshot.content === 'object' ? snapshot.content : null;
+      if (typeof snapshot.loading === 'boolean') latestLyricsPayload.loading = snapshot.loading;
+      if (lyricsWindow && !lyricsWindow.isDestroyed()) {
+        lyricsWindow.webContents.send('onkyou:desktopLyricsState', {
+          ...latestLyricsPayload,
+          settings: structuredClone(latestLyricsPayload.settings),
+        });
+      }
+    });
+    ipcMain.on('onkyou:desktopLyricsCommand', (event, command) => {
+      try { trustedAppSender(event); } catch { return; }
+      if (!command || typeof command !== 'object' || !ALLOWED_LYRICS_COMMANDS.has(command.type)) return;
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      if (command.type === 'seek') {
+        if (!Number.isFinite(command.seconds) || command.seconds < 0) return;
+        mainWindow.webContents.send('onkyou:desktopLyricsCommand', { type: 'seek', seconds: command.seconds });
+        return;
+      }
+      if (command.type === 'select-subtitle') {
+        if (typeof command.path !== 'string' || !command.path) return;
+        mainWindow.webContents.send('onkyou:desktopLyricsCommand', { type: 'select-subtitle', path: command.path });
+        return;
+      }
+      mainWindow.webContents.send('onkyou:desktopLyricsCommand', { type: command.type });
+    });
+    ipcMain.on('onkyou:setDesktopLyricsPassthrough', (event, passthrough) => {
+      try { trustedLyricsWindowSender(event); } catch { return; }
+      if (typeof passthrough !== 'boolean' || !lyricsWindow || lyricsWindow.isDestroyed()) return;
+      if (!latestLyricsPayload.settings.locked) {
+        lyricsWindow.setIgnoreMouseEvents(false);
+        return;
+      }
+      lyricsWindow.setIgnoreMouseEvents(passthrough, passthrough ? { forward: true } : undefined);
+    });
+    ipcMain.on('onkyou:desktopLyricsDragStart', (event, mode) => {
+      try { trustedLyricsWindowSender(event); } catch { return; }
+      if (!lyricsWindow || lyricsWindow.isDestroyed() || latestLyricsPayload.settings.locked || !DRAG_MODES.has(mode)) return;
+      lyricsDragSession = {
+        mode,
+        startCursor: screen.getCursorScreenPoint(),
+        startBounds: lyricsWindow.getBounds(),
+      };
+    });
+    ipcMain.on('onkyou:desktopLyricsDragMove', (event, fallbackDelta) => {
+      try { trustedLyricsWindowSender(event); } catch { return; }
+      if (!lyricsWindow || lyricsWindow.isDestroyed() || !lyricsDragSession || latestLyricsPayload.settings.locked) return;
+      const cur = screen.getCursorScreenPoint();
+      let dx = cur.x - lyricsDragSession.startCursor.x;
+      let dy = cur.y - lyricsDragSession.startCursor.y;
+      if (dx === 0 && dy === 0 && fallbackDelta && typeof fallbackDelta === 'object' && Number.isFinite(fallbackDelta.dx) && Number.isFinite(fallbackDelta.dy)) {
+        dx = Math.max(-32768, Math.min(32768, Math.round(fallbackDelta.dx)));
+        dy = Math.max(-32768, Math.min(32768, Math.round(fallbackDelta.dy)));
+      }
+      const { mode, startBounds } = lyricsDragSession;
+      let x = startBounds.x;
+      let y = startBounds.y;
+      let width = startBounds.width;
+      let height = startBounds.height;
+      const minW = 360;
+      const maxW = 3840;
+      const minH = 96;
+      const maxH = 1600;
+      const right = startBounds.x + startBounds.width;
+      const bottom = startBounds.y + startBounds.height;
+      if (mode === 'move') {
+        x = startBounds.x + dx;
+        y = startBounds.y + dy;
+      } else {
+        if (mode.includes('e')) {
+          width = Math.max(minW, Math.min(maxW, startBounds.width + dx));
+        }
+        if (mode.includes('s')) {
+          height = Math.max(minH, Math.min(maxH, startBounds.height + dy));
+        }
+        if (mode.includes('w')) {
+          width = Math.max(minW, Math.min(maxW, startBounds.width - dx));
+          x = right - width;
+        }
+        if (mode.includes('n')) {
+          height = Math.max(minH, Math.min(maxH, startBounds.height - dy));
+          y = bottom - height;
+        }
+      }
+      const area = screen.getDisplayMatching({ x, y, width, height }).workArea;
+      const clampedX = Math.max(area.x - width + 120, Math.min(area.x + area.width - 120, Math.round(x)));
+      const clampedY = Math.max(area.y - 24, Math.min(area.y + area.height - 56, Math.round(y)));
+      lyricsWindow.setBounds({ x: clampedX, y: clampedY, width: Math.round(width), height: Math.round(height) });
     });
     handle('showInFolder', async (id, relative) => { const target = await library.pathToShow(id, relative); shell.showItemInFolder(target); });
     handle('openDLsite', async id => { await shell.openExternal(dlsiteUrl(id)); });
@@ -438,6 +870,23 @@ function startMainProcess() {
     registerIpc(initialized);
     markGuiReady();
     await Promise.all([ensureMainWindow(), initialized]);
+    const initialSettings = library.getLibrary().settings;
+    latestLyricsPayload.theme = initialSettings.theme;
+    latestLyricsPayload.settings = sanitizeDesktopLyrics(initialSettings.desktopLyrics, DEFAULT_DESKTOP_LYRICS);
+    if (!startHidden && latestLyricsPayload.settings.enabled) {
+      void ensureLyricsWindow().catch(console.error);
+    }
+    if (!testMode) {
+      try {
+        globalShortcut.register('CommandOrControl+Shift+D', () => {
+          void applyDesktopLyricsPatch({ enabled: !latestLyricsPayload.settings.enabled }).catch(console.error);
+        });
+        globalShortcut.register('CommandOrControl+Shift+L', () => {
+          if (!latestLyricsPayload.settings.enabled) return;
+          void applyDesktopLyricsPatch({ locked: !latestLyricsPayload.settings.locked }).catch(console.error);
+        });
+      } catch { /* 忽略热键冲突 */ }
+    }
 
     if (library.getLibrary().settings.backgroundSync) {
       applyLoginItem(true);
@@ -452,12 +901,16 @@ function startMainProcess() {
   });
 
   app.on('before-quit', event => {
+    closeLyricsWindow(true);
     if (readyToQuit) return;
     if (!library && !guiLock) return;
     event.preventDefault();
     readyToQuit = true;
     // 退出桌面端绝不关闭后台同步守护进程；仅在偏好设置关闭后才停止同步服务。
     Promise.allSettled([library?.writeQueue, guiLock?.close()]).finally(() => app.quit());
+  });
+  app.on('will-quit', () => {
+    globalShortcut.unregisterAll();
   });
 
   app.on('window-all-closed', () => app.quit());

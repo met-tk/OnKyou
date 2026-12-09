@@ -46,6 +46,60 @@ export interface FileEntry {
   path: string; name: string; parent: string; type: 'folder' | 'audio' | 'video' | 'image' | 'text' | 'file';
   size: number; extension: string; url: string | null;
 }
+export type DesktopLyricsMode = 'scroll' | 'compact';
+export type DesktopLyricsAlign = 'center' | 'stagger';
+export type DesktopLyricsPalette = 'theme' | 'sakura' | 'amber' | 'cyan' | 'emerald' | 'pure';
+
+export interface DesktopLyricsBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopLyricsSettings {
+  enabled: boolean;
+  locked: boolean;
+  mode: DesktopLyricsMode;
+  align: DesktopLyricsAlign;
+  fontSize: number;
+  palette: DesktopLyricsPalette;
+  offsetMs: number;
+  bounds: DesktopLyricsBounds | null;
+}
+
+export interface DesktopLyricsPayload {
+  workId: string | null;
+  workTitle: string;
+  circle: string;
+  trackPath: string | null;
+  trackTitle: string;
+  playing: boolean;
+  positionMs: number;
+  durationMs: number;
+  playbackRate: number;
+  syncTimestamp: number;
+  theme: Settings['theme'];
+  subtitles: TrackSubtitleOption[];
+  selectedSubtitlePath: string | null;
+  content: SubtitleContent | null;
+  loading: boolean;
+  settings: DesktopLyricsSettings;
+}
+
+export type DesktopLyricsCommand =
+  | { type: 'toggle-play' }
+  | { type: 'prev-track' }
+  | { type: 'next-track' }
+  | { type: 'seek'; seconds: number }
+  | { type: 'select-subtitle'; path: string };
+
+export interface DesktopLyricsCursorEvent {
+  relX: number;
+  relY: number;
+  inside: boolean;
+}
+
 export interface Settings {
   volume: number; playbackRate: number; repeat: 'off' | 'all' | 'one'; shuffle: boolean;
   playback: { workId: string; trackPath: string; currentTime: number } | null;
@@ -54,6 +108,7 @@ export interface Settings {
   backgroundSync?: boolean;
   lanHost?: string;
   organizer?: OrganizerSettings;
+  desktopLyrics?: DesktopLyricsSettings;
 }
 export interface SubtitleCue {
   startMs: number;
@@ -134,8 +189,8 @@ export interface LibraryAPI {
   createPlaylist(name: string): Promise<Library>;
   renamePlaylist(id: string, name: string): Promise<Library>;
   deletePlaylist(id: string): Promise<Library>;
-  addWorkToPlaylist(id: string, workId: string): Promise<Library>;
-  removeWorkFromPlaylist(id: string, workId: string): Promise<Library>;
+  addWorkToPlaylist(id: string, workId: string | string[]): Promise<Library>;
+  removeWorkFromPlaylist(id: string, workId: string | string[]): Promise<Library>;
   getEntries(workId: string): Promise<FileEntry[]>;
   getText(workId: string, relativePath: string): Promise<string>;
   getTrackSubtitles(workId: string, trackPath: string): Promise<TrackSubtitleOption[]>;
@@ -158,5 +213,17 @@ export interface LibraryAPI {
   openCreatorProfile(): Promise<void>;
   onNavigate(callback: (direction: 'back' | 'forward') => void): () => void;
   windowControl(action: 'minimize' | 'maximize' | 'close'): void;
+  getDesktopLyricsState?(): Promise<DesktopLyricsPayload>;
+  updateDesktopLyricsSettings?(patch: Partial<DesktopLyricsSettings>): Promise<DesktopLyricsSettings>;
+  syncDesktopLyricsPlayback?(snapshot: Omit<DesktopLyricsPayload, 'settings'>): void;
+  sendDesktopLyricsCommand?(command: DesktopLyricsCommand): void;
+  setDesktopLyricsPassthrough?(passthrough: boolean): void;
+  startDesktopLyricsDrag?(mode: 'move' | 'n' | 's' | 'e' | 'w' | 'ne' | 'nw' | 'se' | 'sw'): void;
+  moveDesktopLyricsDrag?(delta?: { dx: number; dy: number }): void;
+  endDesktopLyricsDrag?(): Promise<DesktopLyricsSettings>;
+  onDesktopLyricsState?(callback: (payload: DesktopLyricsPayload) => void): () => void;
+  onDesktopLyricsSettings?(callback: (settings: DesktopLyricsSettings) => void): () => void;
+  onDesktopLyricsCommand?(callback: (command: DesktopLyricsCommand) => void): () => void;
+  onDesktopLyricsCursor?(callback: (cursor: DesktopLyricsCursorEvent) => void): () => void;
 }
 declare global { interface Window { onkyou?: LibraryAPI } }

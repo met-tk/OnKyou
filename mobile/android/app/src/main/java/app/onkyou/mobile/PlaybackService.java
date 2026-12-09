@@ -1,6 +1,7 @@
 package app.onkyou.mobile;
 
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Handler;
@@ -152,6 +153,7 @@ public final class PlaybackService extends MediaSessionService {
             player = new ExoPlayer.Builder(this)
                     .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(sourceFactory))
                     .build();
+            player.setWakeMode(C.WAKE_MODE_NETWORK);
             player.setAudioAttributes(AudioAttributes.DEFAULT, true);
 
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -214,6 +216,22 @@ public final class PlaybackService extends MediaSessionService {
             persistPosition();
         }
         notifySleepChanged();
+    }
+
+    @Override public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
+        super.onStartCommand(intent, flags, startId);
+        return START_STICKY;
+    }
+
+    @Override public void onTaskRemoved(@Nullable Intent rootIntent) {
+        boolean activelyPlaying = player != null
+                && player.getPlayWhenReady()
+                && player.getMediaItemCount() > 0
+                && player.getPlaybackState() != Player.STATE_ENDED;
+        if (activelyPlaying || FloatingLyricsService.isRunning()) {
+            return;
+        }
+        stopSelf();
     }
 
     @Override public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) { return mediaSession; }

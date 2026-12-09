@@ -1,4 +1,15 @@
-import type { Library, OrganizerSettings, Settings } from './types';
+import type { DesktopLyricsSettings, Library, OrganizerSettings, Settings } from './types';
+
+export const defaultDesktopLyrics: DesktopLyricsSettings = {
+  enabled: false,
+  locked: false,
+  mode: 'scroll',
+  align: 'center',
+  fontSize: 28,
+  palette: 'theme',
+  offsetMs: 0,
+  bounds: null,
+};
 
 export const defaultOrganizer: OrganizerSettings = {
   scraperLocale: 'ja_jp',
@@ -40,6 +51,7 @@ export const defaultSettings: Settings = {
   backgroundSync: false,
   lanHost: 'auto',
   organizer: defaultOrganizer,
+  desktopLyrics: defaultDesktopLyrics,
 };
 
 export const emptyLibrary: Library = { roots: [], works: [], playlists: [], warnings: [], settings: defaultSettings };

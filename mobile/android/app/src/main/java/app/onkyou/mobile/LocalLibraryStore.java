@@ -84,6 +84,7 @@ final class LocalLibraryStore {
     private static final long MAX_THUMB_CACHE_BYTES = 128 * 1024 * 1024L;
     private static final int THUMB_MAX_DIM = 768;
 
+    private static LocalLibraryStore instance;
     private final Context context;
     private final DlsiteMetadataClient dlsite;
     private final File stateFile;
@@ -93,7 +94,14 @@ final class LocalLibraryStore {
     private final Object thumbLock = new Object();
     private JSONObject state;
 
-    LocalLibraryStore(Context context) {
+    static synchronized LocalLibraryStore getInstance(Context context) {
+        if (instance == null) {
+            instance = new LocalLibraryStore(context.getApplicationContext());
+        }
+        return instance;
+    }
+
+    private LocalLibraryStore(Context context) {
         this.context = context.getApplicationContext();
         this.dlsite = new DlsiteMetadataClient(this.context);
         this.stateFile = new File(this.context.getFilesDir(), "onkyou_local_library.json");

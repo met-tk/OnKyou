@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronRight, Clock3, Disc3, Expand, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Repeat1, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
-import type { BackgroundSyncStatus, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, Work } from './types';
-import { emptyLibrary } from './defaults';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronDown, ChevronRight, Clock3, Disc3, Expand, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Repeat1, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
+import type { BackgroundSyncStatus, DesktopLyricsCommand, DesktopLyricsSettings, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, Work } from './types';
+import { defaultDesktopLyrics, emptyLibrary } from './defaults';
 import FolderTree from './FolderTree';
 import FocusSubtitle from './FocusSubtitle';
 import PlaylistDialog from './PlaylistDialog';
@@ -76,6 +76,7 @@ export default function App() {
   const [trackSubtitles, setTrackSubtitles] = useState<TrackSubtitleOption[]>([]), [selectedSubtitlePath, setSelectedSubtitlePath] = useState<string | null>(null);
   const [subtitleContent, setSubtitleContent] = useState<SubtitleContent | null>(null), [subtitleListLoading, setSubtitleListLoading] = useState(false), [subtitleContentLoading, setSubtitleContentLoading] = useState(false), [subtitleError, setSubtitleError] = useState('');
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
+  const [desktopLyrics, setDesktopLyrics] = useState<DesktopLyricsSettings>(defaultDesktopLyrics);
   const searchRef = useRef<HTMLInputElement>(null), toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const zoomSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), zoomHudTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const libraryZoomRef = useRef(1);
@@ -136,6 +137,10 @@ export default function App() {
     void api.getLibrary().then(data => { if (valid) setLibrary(data); }).catch(error => notify(error.message)).finally(() => { if (valid) setLoading(false); });
     return () => { valid = false; };
   }, [api, notify]);
+  useEffect(() => {
+    if (player.settings.desktopLyrics) setDesktopLyrics(player.settings.desktopLyrics);
+  }, [player.settings.desktopLyrics]);
+  useEffect(() => api?.onDesktopLyricsSettings?.(next => setDesktopLyrics(next)), [api]);
   useEffect(() => { document.documentElement.dataset.theme = player.settings.theme; }, [player.settings.theme]);
   useEffect(() => {
     if (zoomSaveTimer.current) return;
@@ -265,6 +270,9 @@ export default function App() {
   useEffect(() => { setSelectedIds(new Set()); }, [view, playlistId, tagFilter, query, format]);
   const currentWork = library.works.find(work => work.id === player.work?.id) || player.work;
   const currentTrack = player.queue[player.index] || null;
+  const desktopLyricsEnabled = desktopLyrics.enabled;
+  const shouldLoadSubtitleList = focus || desktopLyricsEnabled;
+  const shouldLoadSubtitleContent = (focus && focusSubtitle) || desktopLyricsEnabled;
   useEffect(() => {
     subtitleListCache.current.clear();
     subtitleContentCache.current.clear();
@@ -273,7 +281,7 @@ export default function App() {
     if (!focus) setFocusSubtitle(false);
   }, [focus]);
   useEffect(() => {
-    if (!focus || !api || !currentWork || !currentTrack) {
+    if (!shouldLoadSubtitleList || !api || !currentWork || !currentTrack) {
       if (!currentWork || !currentTrack) {
         setTrackSubtitles([]);
         setSelectedSubtitlePath(null);
@@ -321,9 +329,9 @@ export default function App() {
         setSubtitleListLoading(false);
       });
     return () => { active = false; };
-  }, [focus, api, currentWork?.id, currentTrack?.path, subtitleReloadKey]);
+  }, [shouldLoadSubtitleList, api, currentWork?.id, currentTrack?.path, subtitleReloadKey]);
   useEffect(() => {
-    if (!focus || !focusSubtitle || !api || !currentWork || !selectedSubtitlePath) {
+    if (!shouldLoadSubtitleContent || !api || !currentWork || !selectedSubtitlePath) {
       if (!selectedSubtitlePath) { setSubtitleContent(null); setSubtitleContentLoading(false); }
       return;
     }
@@ -353,7 +361,112 @@ export default function App() {
         setSubtitleContentLoading(false);
       });
     return () => { active = false; };
-  }, [focus, focusSubtitle, api, currentWork?.id, selectedSubtitlePath, subtitleReloadKey]);
+  }, [shouldLoadSubtitleContent, api, currentWork?.id, selectedSubtitlePath, subtitleReloadKey]);
+
+  const lyricsSyncTimerRef = useRef<number>(0);
+  const lyricsMetaKeyRef = useRef('');
+  useEffect(() => {
+    if (!api?.syncDesktopLyricsPlayback || !desktopLyricsEnabled) return;
+    const metaKey = [
+      currentWork?.id ?? '',
+      currentTrack?.path ?? '',
+      player.playing ? '1' : '0',
+      player.settings.playbackRate,
+      player.settings.theme,
+      selectedSubtitlePath ?? '',
+      subtitleContent?.path ?? '',
+      subtitleContent?.cues.length ?? 0,
+      subtitleListLoading || subtitleContentLoading ? '1' : '0',
+      trackSubtitles.length,
+    ].join('|');
+    const now = performance.now();
+    const metaChanged = metaKey !== lyricsMetaKeyRef.current;
+    if (!metaChanged && now - lyricsSyncTimerRef.current < 220) return;
+    lyricsMetaKeyRef.current = metaKey;
+    lyricsSyncTimerRef.current = now;
+    api.syncDesktopLyricsPlayback({
+      workId: currentWork?.id ?? null,
+      workTitle: currentWork?.title ?? '',
+      circle: currentWork?.circle ?? '',
+      trackPath: currentTrack?.path ?? null,
+      trackTitle: currentTrack ? stripExtension(currentTrack.name) : '',
+      playing: player.playing,
+      positionMs: Math.round(player.position * 1000),
+      durationMs: Math.round(player.duration * 1000),
+      playbackRate: player.settings.playbackRate,
+      syncTimestamp: Date.now(),
+      theme: player.settings.theme,
+      subtitles: trackSubtitles,
+      selectedSubtitlePath,
+      content: subtitleContent,
+      loading: subtitleListLoading || subtitleContentLoading,
+    });
+  }, [
+    api,
+    desktopLyricsEnabled,
+    currentWork?.id,
+    currentWork?.title,
+    currentWork?.circle,
+    currentTrack?.path,
+    currentTrack?.name,
+    player.playing,
+    player.position,
+    player.duration,
+    player.settings.playbackRate,
+    player.settings.theme,
+    trackSubtitles,
+    selectedSubtitlePath,
+    subtitleContent,
+    subtitleListLoading,
+    subtitleContentLoading,
+  ]);
+
+  const lyricsCmdRef = useRef({
+    toggle: player.toggle,
+    next: player.next,
+    seek: player.seek,
+    subtitles: trackSubtitles,
+  });
+  lyricsCmdRef.current = {
+    toggle: player.toggle,
+    next: player.next,
+    seek: player.seek,
+    subtitles: trackSubtitles,
+  };
+  useEffect(() => api?.onDesktopLyricsCommand?.((command: DesktopLyricsCommand) => {
+    const cur = lyricsCmdRef.current;
+    if (command.type === 'toggle-play') cur.toggle();
+    else if (command.type === 'prev-track') cur.next(-1);
+    else if (command.type === 'next-track') cur.next(1);
+    else if (command.type === 'seek' && Number.isFinite(command.seconds)) {
+      lyricsSyncTimerRef.current = 0;
+      cur.seek(command.seconds);
+    } else if (command.type === 'select-subtitle' && command.path) {
+      if (cur.subtitles.some(item => item.path === command.path)) {
+        setSelectedSubtitlePath(command.path);
+      }
+    }
+  }), [api]);
+
+  const toggleDesktopLyrics = useCallback(() => {
+    if (!api?.updateDesktopLyricsSettings) return;
+    const nextEnabled = !desktopLyrics.enabled;
+    setDesktopLyrics(prev => ({ ...prev, enabled: nextEnabled }));
+    void api.updateDesktopLyricsSettings({ enabled: nextEnabled }).then(setDesktopLyrics).catch(error => {
+      setDesktopLyrics(prev => ({ ...prev, enabled: !nextEnabled }));
+      notify(error instanceof Error ? error.message : String(error));
+    });
+  }, [api, desktopLyrics.enabled, notify]);
+
+  const toggleDesktopLyricsLock = useCallback(() => {
+    if (!api?.updateDesktopLyricsSettings) return;
+    const nextLocked = !desktopLyrics.locked;
+    setDesktopLyrics(prev => ({ ...prev, locked: nextLocked }));
+    void api.updateDesktopLyricsSettings({ locked: nextLocked }).then(setDesktopLyrics).catch(error => {
+      setDesktopLyrics(prev => ({ ...prev, locked: !nextLocked }));
+      notify(error instanceof Error ? error.message : String(error));
+    });
+  }, [api, desktopLyrics.locked, notify]);
 
   return <div className={`app ${focus ? 'is-focused' : ''}`}>
     <div className="titlebar"><span>音境 <span className="titlebar-sub">おんきょう · OnKyou</span></span><div className="window-controls"><button aria-label="最小化" onClick={() => window.onkyou?.windowControl('minimize')}><Minus size={15} /></button><button aria-label="最大化" onClick={() => window.onkyou?.windowControl('maximize')}><Maximize2 size={12} /></button><button className="window-close" aria-label="关闭窗口" onClick={() => window.onkyou?.windowControl('close')}><X size={17} /></button></div></div>
@@ -382,7 +495,7 @@ export default function App() {
       <div className="scroll-content">
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
-        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}，到时前 3 秒渐弱音量。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div><OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div><h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err.message)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p>快捷键：<kbd>Space</kbd> 播放 / 暂停　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Alt ←</kbd> 后退　<kbd>Alt →</kbd> 前进　<kbd>Esc</kbd> 退出字幕或专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
+        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}，到时前 3 秒渐弱音量。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div><OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div><h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err.message)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p>快捷键：<kbd>Space</kbd> 播放 / 暂停　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> 后退　<kbd>Alt →</kbd> 前进　<kbd>Esc</kbd> 退出字幕或专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
           <div className="section-heading">
             <div>
               <h1>{view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '我的音声库', recent: '最近收听', favorites: '我的收藏', sources: '', mobile: '', settings: '' }[view]}</h1>
@@ -419,7 +532,12 @@ export default function App() {
             <button className="text-button" onClick={() => setSelectedIds(new Set())} disabled={!!busy || !selectedIds.size}>清空</button>
             <span className="bulk-spacer" />
             <button className="button" onClick={() => setPlaylistDialog({ mode: 'pick', workIds: [...selectedIds] })} disabled={!!busy || !selectedIds.size}><ListMusic size={15} />加入播放列表</button>
-            {view === 'playlist' && activePlaylist && <button className="button" onClick={() => bulkChange('正在移出播放列表…', [...selectedIds], id => api!.removeWorkFromPlaylist(activePlaylist.id, id), '已移出播放列表')} disabled={!!busy || !selectedIds.size}><X size={15} />移出列表</button>}
+            {view === 'playlist' && activePlaylist && <button className="button" onClick={() => void run('正在移出播放列表…', async () => {
+              const ids = [...selectedIds];
+              setLibrary(await api!.removeWorkFromPlaylist(activePlaylist.id, ids));
+              notify(`${ids.length} 部作品已移出播放列表`);
+              stopMultiSelect();
+            })} disabled={!!busy || !selectedIds.size}><X size={15} />移出列表</button>}
             <button className="button" onClick={() => bulkChange('正在收藏作品…', selectedWorks.filter(work => !work.favorite).map(work => work.id), id => api!.updateWork(id, { favorite: true }), '已收藏')} disabled={!!busy || !selectedWorks.some(work => !work.favorite)}><Heart size={15} />收藏</button>
             <button className="button" onClick={() => bulkChange('正在取消收藏…', selectedWorks.filter(work => work.favorite).map(work => work.id), id => api!.updateWork(id, { favorite: false }), '已取消收藏')} disabled={!!busy || !selectedWorks.some(work => work.favorite)}><Heart size={15} />取消收藏</button>
             {api?.previewOrganize && <IconButton label="整理选中作品文件夹与封面" disabled={!!busy || !selectedIds.size} onClick={() => setOrganizeWorkIds([...selectedIds])}><FolderSync size={16} /></IconButton>}
@@ -446,9 +564,9 @@ export default function App() {
         </section>}
       </div>
     </main>
-    {focus && currentWork && <section className="focus-player"><div className="focus-top"><button className="text-button" onClick={() => { setFocusSubtitle(false); setFocus(false); }}><ChevronDown size={19} />回到音声库</button><span><Headphones size={16} />专注聆听</span><IconButton label="收藏当前作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={21} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></div><div className="focus-body">{focusSubtitle ? <FocusSubtitle subtitles={trackSubtitles} selectedPath={selectedSubtitlePath} content={subtitleContent} loading={subtitleListLoading || subtitleContentLoading} error={subtitleError} positionMs={player.position * 1000} onSelectSubtitle={path => setSelectedSubtitlePath(path)} onRetry={() => { if (currentWork && currentTrack) subtitleListCache.current.delete(`${currentWork.id}:${currentTrack.path}`); if (currentWork && selectedSubtitlePath) subtitleContentCache.current.delete(`${currentWork.id}:${selectedSubtitlePath}`); setSubtitleReloadKey(key => key + 1); }} onSeek={seconds => player.seek(seconds)} onExit={() => setFocusSubtitle(false)} /> : <button type="button" className="focus-cover-button" aria-label="查看滚动字幕" onClick={() => setFocusSubtitle(true)}><Cover work={currentWork} className="focus-cover" />{trackSubtitles.some(item => item.matched) && <span className="focus-cover-badge">字幕</span>}</button>}<div className="focus-info"><span className="listening-label">{currentWork.circle || '本地作品'}</span><h1>{currentWork.title}</h1><p className="focus-track">{stripExtension(player.queue[player.index]?.name || '')}</p><SeekBar player={player} /><Transport player={player} large /><div className="focus-options"><button className="text-button" onClick={() => setFocusSubtitle(open => !open)}><FileText size={17} />{focusSubtitle ? '显示封面' : '显示字幕'}</button><button className="text-button" onClick={() => { setQueueOpen(!queueOpen); setFocusSubtitle(false); setFocus(false); }}><ListMusic size={17} />播放队列 · {player.queue.length}</button><button className="text-button" onClick={() => player.sleepMode === 'off' ? player.setSleep(30) : player.setSleep(0)}><Moon size={17} />{player.sleepMode === 'timer' ? `${timeLabel(Math.ceil(player.sleepRemainingMs / 1000))} 后暂停` : player.sleepMode === 'track' ? '播完本曲后暂停' : '30 分钟后暂停'}</button></div></div></div></section>}
+    {focus && currentWork && <section className="focus-player"><div className="focus-top"><button className="text-button" onClick={() => { setFocusSubtitle(false); setFocus(false); }}><ChevronDown size={19} />回到音声库</button><span><Headphones size={16} />专注聆听</span><IconButton label="收藏当前作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={21} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></div><div className="focus-body">{focusSubtitle ? <FocusSubtitle subtitles={trackSubtitles} selectedPath={selectedSubtitlePath} content={subtitleContent} loading={subtitleListLoading || subtitleContentLoading} error={subtitleError} positionMs={player.position * 1000} onSelectSubtitle={path => setSelectedSubtitlePath(path)} onRetry={() => { if (currentWork && currentTrack) subtitleListCache.current.delete(`${currentWork.id}:${currentTrack.path}`); if (currentWork && selectedSubtitlePath) subtitleContentCache.current.delete(`${currentWork.id}:${selectedSubtitlePath}`); setSubtitleReloadKey(key => key + 1); }} onSeek={seconds => player.seek(seconds)} onExit={() => setFocusSubtitle(false)} /> : <button type="button" className="focus-cover-button" aria-label="查看滚动字幕" onClick={() => setFocusSubtitle(true)}><Cover work={currentWork} className="focus-cover" />{trackSubtitles.some(item => item.matched) && <span className="focus-cover-badge">字幕</span>}</button>}<div className="focus-info"><span className="listening-label">{currentWork.circle || '本地作品'}</span><h1>{currentWork.title}</h1><p className="focus-track">{stripExtension(player.queue[player.index]?.name || '')}</p><SeekBar player={player} /><Transport player={player} large /><div className="focus-options"><button className="text-button" onClick={() => setFocusSubtitle(open => !open)}><FileText size={17} />{focusSubtitle ? '显示封面' : '显示字幕'}</button>{api?.updateDesktopLyricsSettings && <IconButton label={desktopLyricsEnabled ? '关闭桌面歌词' : '打开桌面歌词'} active={desktopLyricsEnabled} onClick={toggleDesktopLyrics}><Captions size={17} /></IconButton>}{api?.updateDesktopLyricsSettings && desktopLyricsEnabled && <IconButton label={desktopLyrics.locked ? '解锁桌面歌词' : '锁定桌面歌词'} active={desktopLyrics.locked} onClick={toggleDesktopLyricsLock}>{desktopLyrics.locked ? <Lock size={16} /> : <LockOpen size={16} />}</IconButton>}<button className="text-button" onClick={() => { setQueueOpen(!queueOpen); setFocusSubtitle(false); setFocus(false); }}><ListMusic size={17} />播放队列 · {player.queue.length}</button><button className="text-button" onClick={() => player.sleepMode === 'off' ? player.setSleep(30) : player.setSleep(0)}><Moon size={17} />{player.sleepMode === 'timer' ? `${timeLabel(Math.ceil(player.sleepRemainingMs / 1000))} 后暂停` : player.sleepMode === 'track' ? '播完本曲后暂停' : '30 分钟后暂停'}</button></div></div></div></section>}
     {queueOpen && <aside className="queue-panel" aria-label="播放队列"><div className="queue-heading"><h2>播放队列 <small>{player.queue.length}</small></h2><IconButton label="关闭队列" onClick={() => setQueueOpen(false)}><X size={19} /></IconButton></div>{player.queue.length ? <><p className="queue-album">{currentWork?.title}</p><div className="queue-tracks">{player.queue.map((track, i) => <button key={track.path} className={i === player.index ? 'queue-track selected' : 'queue-track'} onClick={() => player.jump(i)}><span>{i === player.index && player.playing ? <span className="equalizer"><i /><i /><i /></span> : String(i + 1).padStart(2, '0')}</span><div><strong>{stripExtension(track.name)}</strong><small>{track.parent || '根目录'}</small></div>{i === player.index && <Volume2 size={15} />}</button>)}</div></> : <div className="inline-empty"><ListMusic size={34} /><p>开始播放后，音轨会出现在这里。</p></div>}</aside>}
-    <footer className="player-bar"><div className="now-playing">{currentWork ? <><button className="now-cover" onClick={() => setFocus(!focus)} aria-label="打开专注播放"><Cover work={currentWork} /><Expand size={17} /></button><div className="now-text"><button onClick={() => openWork(currentWork.id)}>{stripExtension(player.queue[player.index]?.name || currentWork.title)}</button><span>{currentWork.circle || currentWork.title}</span></div><IconButton label="收藏正在播放的作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={17} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></> : <><div className="idle-cover"><Music2 size={23} /></div><div className="now-text"><strong>未在播放</strong></div></>}</div><div className="player-center"><Transport player={player} /><SeekBar player={player} /></div><div className="player-options"><SelectMenu className="speed-select-menu" label="播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /><div className="sleep-control"><IconButton label={player.sleepMode === 'timer' ? `睡眠定时：剩余 ${player.sleepRemaining} 分钟` : player.sleepMode === 'track' ? '睡眠定时：播完当前音轨后暂停' : '睡眠定时'} active={player.sleepMode !== 'off'} onClick={() => setSleepOpen(!sleepOpen)}><Moon size={17} /></IconButton>{sleepOpen && <SleepPopover player={player} onClose={() => setSleepOpen(false)} />}</div><IconButton label={player.settings.volume ? '静音' : '取消静音'} onClick={() => player.patchSettings({ volume: player.settings.volume ? 0 : .7 })}>{player.settings.volume ? <Volume2 size={18} /> : <VolumeX size={18} />}</IconButton><input className="volume-slider" type="range" aria-label="音量" min="0" max="1" step=".01" value={player.settings.volume} onChange={e => player.patchSettings({ volume: Number(e.target.value) })} style={{ '--progress': `${player.settings.volume * 100}%` } as CSSProperties} /><span className="control-divider" /><IconButton label="播放队列" active={queueOpen} onClick={() => setQueueOpen(!queueOpen)}><ListMusic size={19} /></IconButton><IconButton label="专注播放" disabled={!currentWork} active={focus} onClick={() => setFocus(!focus)}><Expand size={18} /></IconButton></div></footer>
+    <footer className="player-bar"><div className="now-playing">{currentWork ? <><button className="now-cover" onClick={() => setFocus(!focus)} aria-label="打开专注播放"><Cover work={currentWork} /><Expand size={17} /></button><div className="now-text"><button onClick={() => openWork(currentWork.id)}>{stripExtension(player.queue[player.index]?.name || currentWork.title)}</button><span>{currentWork.circle || currentWork.title}</span></div><IconButton label="收藏正在播放的作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={17} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></> : <><div className="idle-cover"><Music2 size={23} /></div><div className="now-text"><strong>未在播放</strong></div></>}</div><div className="player-center"><Transport player={player} /><SeekBar player={player} /></div><div className="player-options"><SelectMenu className="speed-select-menu" label="播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /><div className="sleep-control"><IconButton label={player.sleepMode === 'timer' ? `睡眠定时：剩余 ${player.sleepRemaining} 分钟` : player.sleepMode === 'track' ? '睡眠定时：播完当前音轨后暂停' : '睡眠定时'} active={player.sleepMode !== 'off'} onClick={() => setSleepOpen(!sleepOpen)}><Moon size={17} /></IconButton>{sleepOpen && <SleepPopover player={player} onClose={() => setSleepOpen(false)} />}</div><IconButton label={player.settings.volume ? '静音' : '取消静音'} onClick={() => player.patchSettings({ volume: player.settings.volume ? 0 : .7 })}>{player.settings.volume ? <Volume2 size={18} /> : <VolumeX size={18} />}</IconButton><input className="volume-slider" type="range" aria-label="音量" min="0" max="1" step=".01" value={player.settings.volume} onChange={e => player.patchSettings({ volume: Number(e.target.value) })} style={{ '--progress': `${player.settings.volume * 100}%` } as CSSProperties} /><span className="control-divider" />{api?.updateDesktopLyricsSettings && <IconButton label={desktopLyricsEnabled ? '关闭桌面歌词 (Ctrl+Shift+D)' : '桌面歌词 (Ctrl+Shift+D)'} active={desktopLyricsEnabled} onClick={toggleDesktopLyrics}><Captions size={18} /></IconButton>}{api?.updateDesktopLyricsSettings && desktopLyricsEnabled && <IconButton label={desktopLyrics.locked ? '解锁桌面歌词 (Ctrl+Shift+L)' : '锁定桌面歌词 (Ctrl+Shift+L)'} active={desktopLyrics.locked} onClick={toggleDesktopLyricsLock}>{desktopLyrics.locked ? <Lock size={16} /> : <LockOpen size={16} />}</IconButton>}<IconButton label="播放队列" active={queueOpen} onClick={() => setQueueOpen(!queueOpen)}><ListMusic size={19} /></IconButton><IconButton label="专注播放" disabled={!currentWork} active={focus} onClick={() => setFocus(!focus)}><Expand size={18} /></IconButton></div></footer>
     {playlistDialog && api && <PlaylistDialog
       key={`${playlistDialog.mode}-${playlistDialog.workId || playlistDialog.playlistId || playlistDialog.workIds?.join(',') || ''}`}
       api={api} library={library}

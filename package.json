@@ -1,6 +1,6 @@
 {
   "name": "onkyou",
-  "version": "0.12.0",
+  "version": "0.14.0",
   "private": true,
   "description": "音境（おんきょう / OnKyou）· 本地音声收藏与播放器",
   "type": "module",

@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
-const { LibraryStore } = require('./library.cjs');
+const { LibraryStore, atomicReplaceFile } = require('./library.cjs');
 const { LanServer } = require('./lan-server.cjs');
 const { plainPath, APP_ID } = require('./storage.cjs');
 const { pipePathForDataDir, daemonMetaPath } = require('./sync-client.cjs');
@@ -41,7 +41,7 @@ async function writeDaemonMeta(file, value) {
   const temp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
     await fsp.writeFile(temp, JSON.stringify(value), { mode: 0o600 });
-    await fsp.rename(temp, file);
+    await atomicReplaceFile(temp, file);
   } finally {
     await fsp.rm(temp, { force: true }).catch(() => {});
   }

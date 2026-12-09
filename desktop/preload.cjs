@@ -59,4 +59,36 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
     return () => ipcRenderer.removeListener('onkyou:navigate', listener);
   },
   windowControl: action => ipcRenderer.send('onkyou:windowControl', action),
+  getDesktopLyricsState: invoke('getDesktopLyricsState'),
+  updateDesktopLyricsSettings: invoke('updateDesktopLyricsSettings'),
+  syncDesktopLyricsPlayback: snapshot => ipcRenderer.send('onkyou:desktopLyricsSync', snapshot),
+  sendDesktopLyricsCommand: command => ipcRenderer.send('onkyou:desktopLyricsCommand', command),
+  setDesktopLyricsPassthrough: passthrough => ipcRenderer.send('onkyou:setDesktopLyricsPassthrough', passthrough),
+  startDesktopLyricsDrag: mode => ipcRenderer.send('onkyou:desktopLyricsDragStart', mode),
+  moveDesktopLyricsDrag: delta => ipcRenderer.send('onkyou:desktopLyricsDragMove', delta),
+  endDesktopLyricsDrag: invoke('desktopLyricsDragEnd'),
+  onDesktopLyricsState: callback => {
+    if (typeof callback !== 'function') throw new TypeError('桌面歌词状态回调无效。');
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('onkyou:desktopLyricsState', listener);
+    return () => ipcRenderer.removeListener('onkyou:desktopLyricsState', listener);
+  },
+  onDesktopLyricsSettings: callback => {
+    if (typeof callback !== 'function') throw new TypeError('桌面歌词设置回调无效。');
+    const listener = (_event, settings) => callback(settings);
+    ipcRenderer.on('onkyou:desktopLyricsSettings', listener);
+    return () => ipcRenderer.removeListener('onkyou:desktopLyricsSettings', listener);
+  },
+  onDesktopLyricsCommand: callback => {
+    if (typeof callback !== 'function') throw new TypeError('桌面歌词控制回调无效。');
+    const listener = (_event, command) => callback(command);
+    ipcRenderer.on('onkyou:desktopLyricsCommand', listener);
+    return () => ipcRenderer.removeListener('onkyou:desktopLyricsCommand', listener);
+  },
+  onDesktopLyricsCursor: callback => {
+    if (typeof callback !== 'function') throw new TypeError('桌面歌词光标回调无效。');
+    const listener = (_event, cursor) => callback(cursor);
+    ipcRenderer.on('onkyou:desktopLyricsCursor', listener);
+    return () => ipcRenderer.removeListener('onkyou:desktopLyricsCursor', listener);
+  },
 }));
