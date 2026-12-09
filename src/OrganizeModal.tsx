@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Check, FolderSync, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
 import type { BatchOrganizeResult, LibraryAPI, OrganizePreviewItem, OrganizeResult } from './types';
+import { formatIpcError } from './defaults';
 
 interface Props {
   api: LibraryAPI;
@@ -29,7 +30,7 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
     }
     void api.previewOrganize(workIds)
       .then(list => { if (active) { setItems(list); setLoading(false); } })
-      .catch(err => { if (active) { setError(err instanceof Error ? err.message : String(err)); setLoading(false); } });
+      .catch(err => { if (active) { setError(formatIpcError(err)); setLoading(false); } });
     return () => { active = false; };
   }, [api, workIds]);
 
@@ -60,7 +61,7 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
       onClose();
     } catch (err) {
       await onRefresh?.().catch(() => {});
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatIpcError(err));
     } finally {
       setExecuting(false);
     }

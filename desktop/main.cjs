@@ -1,10 +1,10 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, protocol, screen, shell } = require('electron');
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, net, protocol, screen, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl } = require('./library.cjs');
+const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl, createElectronFetch } = require('./library.cjs');
 const { prepareStorage } = require('./storage.cjs');
 const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
@@ -828,6 +828,8 @@ function startMainProcess() {
     }
 
     library = new LibraryStore(dataDir, {
+      fetch: createElectronFetch(net),
+      logError: message => console.error(message),
       createThumbnail: async file => {
         // Windows Shell 在后台生成限宽缩略图，避免主进程同步解码大尺寸封面。
         const image = await nativeImage.createThumbnailFromPath(file, { width: 768, height: 768 });
@@ -907,7 +909,7 @@ function startMainProcess() {
     event.preventDefault();
     readyToQuit = true;
     // 退出桌面端绝不关闭后台同步守护进程；仅在偏好设置关闭后才停止同步服务。
-    Promise.allSettled([library?.writeQueue, guiLock?.close()]).finally(() => app.quit());
+    Promise.allSettled([library?.writeQueue, library?.logWriteQueue, guiLock?.close()]).finally(() => app.quit());
   });
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();

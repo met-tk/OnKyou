@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { LibraryStore, DEFAULT_SETTINGS, DEFAULT_DESKTOP_LYRICS, mediaUrl, dlsiteUrl, trustedUrl, within, parseFolderName } = require('../desktop/library.cjs');
+const { LibraryStore, DEFAULT_SETTINGS, DEFAULT_DESKTOP_LYRICS, mediaUrl, dlsiteUrl, trustedUrl, within, parseFolderName, createElectronFetch, describeMetadataError } = require('../desktop/library.cjs');
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
 
 async function fixture(t, options = {}) {
@@ -557,4 +557,158 @@ test('桌面歌词设置默认值、合并更新、越界钳制与异常参数�
   const reloaded = new LibraryStore(path.join(directory, 'data'));
   const restored = await reloaded.init();
   assert.deepEqual(restored.settings.desktopLyrics, merged);
+});
+
+test('DLsite 同步失败保留真实超时与接口错误详情并写入诊断日志', async t => {
+  const { directory, root, write, store } = await fixture(t, {
+    fetch: async () => {
+      const cause = Object.assign(new Error('connect timeout'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+      throw new TypeError('fetch failed', { cause });
+    },
+  });
+  await write('RJ298293/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+
+  await assert.rejects(
+    store.syncMetadata(work.id),
+    error => {
+      assert.match(error.message, /暂时无法获取/);
+      assert.match(error.message, /请求已超时/);
+      assert.match(error.message, /UND_ERR_CONNECT_TIMEOUT/);
+      assert.match(error.message, /logs\/metadata-sync\.log/);
+      return true;
+    },
+  );
+
+  const logPath = path.join(directory, 'data', 'logs', 'metadata-sync.log');
+  const logLines = (await fs.readFile(logPath, 'utf8')).trim().split('\n');
+  assert.equal(logLines.length, 1);
+  const parsedLog = JSON.parse(logLines[0]);
+  assert.equal(parsedLog.rjId, 'RJ298293');
+  assert.equal(parsedLog.error.code, 'UND_ERR_CONNECT_TIMEOUT');
+  assert.ok(parsedLog.attempts.some(item => item.url.includes('product.json')));
+
+  const multiFixture = await fixture(t, {
+    fetch: async url => {
+      if (url.includes('product.json')) return new Response('unavailable', { status: 503 });
+      return Response.json([]);
+    },
+  });
+  await multiFixture.write('RJ654321/01.mp3');
+  const secondWork = (await multiFixture.store.addRoot(multiFixture.root)).works[0];
+  await assert.rejects(
+    multiFixture.store.syncMetadata(secondWork.id),
+    error => {
+      assert.match(error.message, /product\.json:.*503/);
+      assert.match(error.message, /info\/ajax:.*未返回该作品资料/);
+      return true;
+    },
+  );
+});
+
+test('createElectronFetch 兼容空体状态码、伪头清洗、重定向与流中断', async () => {
+  const { EventEmitter } = require('node:events');
+  const makeMockNet = handler => ({
+    request(opts) {
+      const req = new EventEmitter();
+      req.headers = {};
+      req.aborted = false;
+      req.setHeader = (k, v) => { req.headers[k] = v; };
+      req.abort = () => { req.aborted = true; };
+      req.followRedirect = () => { req.followed = true; };
+      req.end = () => handler(req, opts);
+      return req;
+    },
+  });
+
+  const electronFetch = createElectronFetch(makeMockNet((req, opts) => {
+    if (opts.url.includes('/empty')) {
+      const res = new EventEmitter();
+      res.statusCode = 204;
+      res.headers = { ':status': '204', 'x-bad\r\n': 'ignored', 'x-ok': 'yes' };
+      queueMicrotask(() => req.emit('response', res));
+      return;
+    }
+    if (opts.url.includes('/redirect')) {
+      queueMicrotask(() => req.emit('redirect', 302, 'GET', 'https://www.dlsite.com/next', { ':status': '302', location: 'https://www.dlsite.com/next' }));
+      return;
+    }
+    if (opts.url.includes('/drop')) {
+      const res = new EventEmitter();
+      res.statusCode = 200;
+      res.headers = {};
+      queueMicrotask(() => {
+        req.emit('response', res);
+        res.emit('aborted');
+      });
+      return;
+    }
+    if (opts.url.includes('/end-throws')) {
+      throw new Error('sync end error');
+    }
+    const res = new EventEmitter();
+    res.statusCode = 200;
+    res.headers = { 'content-type': 'application/json' };
+    queueMicrotask(() => {
+      req.emit('response', res);
+      res.emit('data', Buffer.from('{"ok":true}'));
+      res.emit('end');
+    });
+  }));
+
+  await assert.rejects(electronFetch('file:///C:/secret.txt'), /HTTP\/HTTPS/);
+
+  const okRes = await electronFetch('https://www.dlsite.com/ok');
+  assert.equal(okRes.status, 200);
+  assert.equal(await okRes.text(), '{"ok":true}');
+
+  const emptyRes = await electronFetch('https://www.dlsite.com/empty');
+  assert.equal(emptyRes.status, 204);
+  assert.equal(emptyRes.body, null);
+  assert.equal(emptyRes.headers.get('x-ok'), 'yes');
+
+  const redirRes = await electronFetch('https://www.dlsite.com/redirect', { redirect: 'manual' });
+  assert.equal(redirRes.status, 302);
+  assert.equal(redirRes.headers.get('location'), 'https://www.dlsite.com/next');
+
+  await assert.rejects(electronFetch('https://www.dlsite.com/redirect', { redirect: 'error' }), /不允许|重定向/);
+
+  const dropRes = await electronFetch('https://www.dlsite.com/drop');
+  await assert.rejects(dropRes.text(), err => {
+    assert.equal(err.code, 'ECONNRESET');
+    assert.match(describeMetadataError(err), /网络连接失败.*ECONNRESET/);
+    return true;
+  });
+
+  await assert.rejects(electronFetch('https://www.dlsite.com/end-throws'), /sync end error/);
+});
+
+test('诊断日志支持 1MB 轮转、只读跳过落盘与不可写目录兜底', async t => {
+  const { directory, root, write, store } = await fixture(t, {
+    fetch: async () => new Response('fail', { status: 500 }),
+  });
+  await write('RJ111222/01.mp3');
+  const work = (await store.addRoot(root)).works[0];
+  const logDir = path.join(directory, 'data', 'logs');
+  const logFile = path.join(logDir, 'metadata-sync.log');
+  await fs.mkdir(logDir, { recursive: true });
+  await fs.writeFile(logFile, 'x'.repeat(1024 * 1024 + 10));
+
+  await assert.rejects(store.syncMetadata(work.id), /HTTP 500/);
+  const rotated = await fs.stat(`${logFile}.1`);
+  assert.ok(rotated.size > 1024 * 1024);
+  const freshLog = JSON.parse((await fs.readFile(logFile, 'utf8')).trim());
+  assert.equal(freshLog.rjId, 'RJ111222');
+
+  const roStore = new LibraryStore(path.join(directory, 'ro-data'), { readOnly: true });
+  await roStore.init();
+  await roStore._logMetadataError({ action: 'test', rjId: 'RJ111222', error: new Error('ignored') });
+  await assert.rejects(fs.access(path.join(directory, 'ro-data', 'logs', 'metadata-sync.log')));
+
+  // 将 logs 占用为普通文件模拟日志目录不可写，不能掩盖主业务错误
+  const blocked = await fixture(t, { fetch: async () => new Response('denied', { status: 403 }) });
+  await blocked.write('RJ333444/01.mp3');
+  const blockedWork = (await blocked.store.addRoot(blocked.root)).works[0];
+  await fs.writeFile(path.join(blocked.directory, 'data', 'logs'), 'not-a-dir');
+  await assert.rejects(blocked.store.syncMetadata(blockedWork.id), /HTTP 403/);
 });

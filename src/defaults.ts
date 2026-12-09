@@ -55,3 +55,8 @@ export const defaultSettings: Settings = {
 };
 
 export const emptyLibrary: Library = { roots: [], works: [], playlists: [], warnings: [], settings: defaultSettings };
+
+export function formatIpcError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  return raw.replace(/^Error invoking remote method '[^']+':\s*(?:[A-Za-z0-9_]+Error:\s*|Error:\s*)?/, '').trim() || raw;
+}

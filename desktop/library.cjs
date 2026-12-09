@@ -225,12 +225,26 @@ function chooseCover(entries, rjId) {
   return images[0]?.path || null;
 }
 
+function sanitizeDiagnosticText(value, maxLen = 200) {
+  const cleaned = String(value ?? '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/(https?:\/\/)[^:\s/@]+:[^@\s]+@/gi, '$1***@')
+    .replace(/[A-Za-z]:\\(?:[^\\\s"'<>|:*?]+\\)*[^\\\s"'<>|:*?]*/g, '<path>')
+    .replace(/\/(?:Users|home|var|tmp|opt|etc)\/[^\s"'<>]*/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
 class LibraryStore {
   constructor(dataDir, options = {}) {
     this.dataDir = path.resolve(dataDir);
     this.stateFile = path.join(this.dataDir, 'library.json');
     this.metadataCacheFile = path.join(this.dataDir, 'metadata-cache.json');
+    this.metadataLogFile = path.join(this.dataDir, 'logs', 'metadata-sync.log');
     this.fetch = options.fetch || globalThis.fetch;
+    this.logError = typeof options.logError === 'function' ? options.logError : null;
     this.createThumbnail = options.createThumbnail;
     this.createSquareIconPng = options.createSquareIconPng;
     this.setWinAttributes = options.setWinAttributes;
@@ -239,6 +253,7 @@ class LibraryStore {
     this.thumbnailQueue = Promise.resolve();
     this.metadataCache = null;
     this.cacheWriteQueue = Promise.resolve();
+    this.logWriteQueue = Promise.resolve();
     this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
     this.entries = new Map();
     this.writeQueue = Promise.resolve();
@@ -778,9 +793,59 @@ class LibraryStore {
     return { cleared: true };
   }
 
+  async _logMetadataError({ action = 'syncMetadata', workId = '', rjId = '', locale = '', url = '', error = null, attempts = null } = {}) {
+    const reason = Array.isArray(attempts) && attempts.length
+      ? formatMetadataAttempts(attempts)
+      : describeMetadataError(error);
+    const { code: rootCode, causeMessage } = extractErrorChain(error);
+    const entry = {
+      time: new Date().toISOString(),
+      action,
+      workId,
+      rjId,
+      locale,
+      url: url ? sanitizeDiagnosticText(url, 500) : undefined,
+      reason: sanitizeDiagnosticText(reason, 1000),
+      error: error ? {
+        name: sanitizeDiagnosticText(error.name || 'Error', 100),
+        code: rootCode ? sanitizeDiagnosticText(rootCode, 100) : undefined,
+        message: sanitizeDiagnosticText(error.message || String(error), 2000),
+        cause: causeMessage ? sanitizeDiagnosticText(causeMessage, 2000) : undefined,
+        stack: typeof error.stack === 'string' ? sanitizeDiagnosticText(error.stack.split('\n').slice(0, 6).join(' | '), 2000) : undefined,
+      } : undefined,
+      attempts: Array.isArray(attempts) ? attempts.map(item => {
+        const itemChain = extractErrorChain(item.error);
+        return {
+          url: item.url ? sanitizeDiagnosticText(item.url, 500) : undefined,
+          detail: item.detail ? sanitizeDiagnosticText(item.detail, 1000) : undefined,
+          code: itemChain.code ? sanitizeDiagnosticText(itemChain.code, 100) : undefined,
+          message: item.error?.message ? sanitizeDiagnosticText(item.error.message, 2000) : undefined,
+          cause: itemChain.causeMessage ? sanitizeDiagnosticText(itemChain.causeMessage, 2000) : undefined,
+        };
+      }) : undefined,
+    };
+    if (this.logError) {
+      try { this.logError(`[metadata-sync] ${action} (${rjId || workId}): ${entry.reason}`); } catch { /* ignore */ }
+    }
+    if (this.readOnly) return;
+    const write = async () => {
+      const logDir = path.dirname(this.metadataLogFile);
+      await fsp.mkdir(logDir, { recursive: true });
+      const stat = await fsp.stat(this.metadataLogFile).catch(() => null);
+      if (stat && stat.size >= 1024 * 1024) {
+        const rotated = `${this.metadataLogFile}.1`;
+        await fsp.rm(rotated, { force: true }).catch(() => {});
+        await fsp.rename(this.metadataLogFile, rotated).catch(() => {});
+      }
+      await fsp.appendFile(this.metadataLogFile, `${JSON.stringify(entry)}\n`, 'utf8');
+    };
+    this.logWriteQueue = this.logWriteQueue.catch(() => {}).then(write).catch(() => {});
+    return this.logWriteQueue;
+  }
+
   async _fetchDlsiteProduct(workno, locale) {
     let product = null;
-    let lastError = null;
+    const attempts = [];
     for (const url of [
       `https://www.dlsite.com/maniax/api/=/product.json?workno=${workno}&locale=${locale}`,
       `https://www.dlsite.com/maniax/product/info/ajax?product_id=${workno}`,
@@ -791,11 +856,19 @@ class LibraryStore {
         if (!product || !product.work_name) throw new Error('未找到作品资料');
         break;
       } catch (error) {
-        lastError = error;
+        attempts.push({ url, error, detail: describeMetadataError(error) });
         product = null;
       }
     }
-    if (!product) throw lastError || new Error('未找到作品资料');
+    if (!product) {
+      const lastError = attempts[attempts.length - 1]?.error;
+      const { code: rootCode } = extractErrorChain(lastError);
+      const err = new Error(formatMetadataAttempts(attempts) || '未找到作品资料');
+      err.attempts = attempts;
+      err.cause = lastError;
+      if (rootCode) err.code = rootCode;
+      throw err;
+    }
     return product;
   }
 
@@ -860,7 +933,11 @@ class LibraryStore {
           }
         } catch (error) {
           result.failed++;
-          result.failures.push(`${work?.title || id}：${error.message}`);
+          const detail = error?.attempts ? formatMetadataAttempts(error.attempts) : describeMetadataError(error);
+          if (!String(error?.message || '').includes('暂时无法获取')) {
+            await this._logMetadataError({ action: 'batchSyncMetadata', workId: id, rjId: work?.rjId || '', locale, error, attempts: error?.attempts });
+          }
+          result.failures.push(`${work?.title || id}：${String(error?.message || '').includes('暂时无法获取') ? error.message : detail}`);
         }
         try { onProgress({ processed: result.matched + result.skipped + result.failed, total: result.total, matched: result.matched, skipped: result.skipped, failed: result.failed }); }
         catch { /* 进度订阅者离开不应中断匹配。 */ }
@@ -923,18 +1000,23 @@ class LibraryStore {
       await this._persistMetadataCache().catch(() => {});
 
       let remoteCover = null;
-      let coverFailed = false;
+      let coverErrorReason = '';
       const imageUrl = parsedMeta.imageUrl;
       if (typeof imageUrl === 'string' && imageUrl) {
+        const resolvedImageUrl = imageUrl.startsWith('//') ? `https:${imageUrl}` : imageUrl;
         try {
-          const bytes = await fetchBytes(this.fetch, imageUrl.startsWith('//') ? `https:${imageUrl}` : imageUrl, 12 * 1024 * 1024);
+          const bytes = await fetchBytes(this.fetch, resolvedImageUrl, 12 * 1024 * 1024);
           const extension = imageExtension(bytes);
           if (!extension) throw new Error('封面格式无效');
           await fsp.mkdir(path.join(this.dataDir, 'covers'), { recursive: true });
           if (!unchanged()) throw new Error('作品关联在请求期间已更改');
           remoteCover = `${id}-${requestedId}-dlsite${extension}`;
           await fsp.writeFile(path.join(this.dataDir, 'covers', remoteCover), bytes);
-        } catch { coverFailed = true; remoteCover = null; }
+        } catch (coverError) {
+          coverErrorReason = describeMetadataError(coverError);
+          remoteCover = null;
+          await this._logMetadataError({ action: 'fetchCover', workId: id, rjId: requestedId, locale, url: resolvedImageUrl, error: coverError });
+        }
       }
       const stagedApply = async () => {
         if (!unchanged()) throw new Error('作品关联在请求期间已更改');
@@ -950,7 +1032,7 @@ class LibraryStore {
         work.tags = parsedMeta.tags;
         work.description = parsedMeta.description;
         if (remoteCover) { work._remoteCover = remoteCover; work._coverVersion = Date.now(); }
-        if (coverFailed) this.state.warnings = [...new Set([...this.state.warnings, `${work.rjId}：资料已更新，封面下载失败；仍可使用本地封面。`])];
+        if (coverErrorReason) this.state.warnings = [...new Set([...this.state.warnings, `${work.rjId}：资料已更新，封面下载失败（${coverErrorReason}）；仍可使用本地封面。`])];
         work.metadataStatus = 'synced';
         await this.persist();
 
@@ -973,7 +1055,11 @@ class LibraryStore {
     } catch (error) {
       if (!unchanged()) throw new Error('作品关联或音声库在请求期间已更改，请重新同步。');
       if (!candidate) { work.metadataStatus = 'error'; await this.persist(); }
-      throw new Error(`DLsite 资料暂时无法获取，请稍后重试。${error.name === 'TimeoutError' || error.name === 'AbortError' ? '请求已超时。' : ''}`);
+      await this._logMetadataError({ action: 'syncMetadata', workId: id, rjId: requestedId, locale, error, attempts: error?.attempts });
+      const reason = Array.isArray(error?.attempts) && error.attempts.length
+        ? formatMetadataAttempts(error.attempts)
+        : describeMetadataError(error);
+      throw new Error(`DLsite 资料暂时无法获取，请稍后重试。原因：${reason}（详细日志：logs/metadata-sync.log）`);
     }
   }
 
@@ -1232,6 +1318,7 @@ async function fetchBytes(fetcher, value, limit) {
     if ([301, 302, 303, 307, 308].includes(response.status)) { await response.body?.cancel(); url = trustedUrl(new URL(response.headers.get('location'), url).href); continue; }
     if (!response.ok) { await response.body?.cancel(); throw new Error(`HTTP ${response.status}`); }
     if (Number(response.headers.get('content-length')) > limit) { await response.body?.cancel(); throw new Error('资料超过大小限制'); }
+    if (!response.body) return Buffer.alloc(0);
     const reader = response.body.getReader();
     const chunks = [];
     let length = 0;
@@ -1249,6 +1336,295 @@ async function fetchBytes(fetcher, value, limit) {
   }
   throw new Error('资料重定向过多');
 }
+function extractErrorChain(error) {
+  let code = '';
+  let causeMessage = '';
+  const seen = new Set();
+  let cur = error;
+  for (let depth = 0; cur && typeof cur === 'object' && !seen.has(cur) && depth < 6; depth++, cur = cur.cause) {
+    seen.add(cur);
+    if (!code && typeof cur.code === 'string' && cur.code.trim()) code = cur.code.trim();
+    if (depth > 0 && typeof cur.message === 'string' && cur.message.trim()) causeMessage = cur.message.trim();
+  }
+  return { code, causeMessage };
+}
+
+function describeMetadataError(error) {
+  if (!error) return '未知错误';
+  const chain = extractErrorChain(error);
+  const rawCode = chain.code;
+  const rawMsg = String(chain.causeMessage || error?.message || error || '').replace(/[\x00-\x1f\x7f]/g, ' ').trim();
+  const codeTag = rawCode ? ` (${rawCode})` : '';
+
+  if (
+    error?.name === 'TimeoutError'
+    || error?.name === 'AbortError'
+    || rawCode === 'UND_ERR_CONNECT_TIMEOUT'
+    || rawCode === 'ETIMEDOUT'
+    || /ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT|timed out/i.test(rawMsg)
+  ) {
+    const netCode = rawCode || (/ERR_[A-Z0-9_]+/.exec(rawMsg)?.[0] || '');
+    return `请求已超时${netCode ? ` (${netCode})` : ''}，请检查网络或系统代理设置`;
+  }
+  if (/ERR_PROXY_CONNECTION_FAILED|ERR_TUNNEL_CONNECTION_FAILED|ERR_NO_SUPPORTED_PROXIES/i.test(rawMsg) || rawCode === 'ERR_PROXY_CONNECTION_FAILED') {
+    const netCode = rawCode || (/ERR_[A-Z0-9_]+/.exec(rawMsg)?.[0] || '');
+    return `代理服务器连接失败${netCode ? ` (${netCode})` : ''}，请检查系统代理或 VPN 是否正常运行`;
+  }
+  if (rawCode === 'ENOTFOUND' || rawCode === 'EAI_AGAIN' || /ERR_NAME_NOT_RESOLVED/i.test(rawMsg)) {
+    const netCode = rawCode || (/ERR_[A-Z0-9_]+/.exec(rawMsg)?.[0] || '');
+    return `域名解析失败${netCode ? ` (${netCode})` : ''}，请检查 DNS 或网络连接`;
+  }
+  if (rawCode === 'ECONNREFUSED' || rawCode === 'ECONNRESET' || /ERR_CONNECTION_REFUSED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_INTERNET_DISCONNECTED/i.test(rawMsg)) {
+    const netCode = rawCode || (/ERR_[A-Z0-9_]+/.exec(rawMsg)?.[0] || '');
+    return `网络连接失败${netCode ? ` (${netCode})` : ''}，请检查网络或本地代理状态`;
+  }
+  if (/^(?:CERT_|UNABLE_TO_VERIFY|DEPTH_ZERO_SELF_SIGNED)/i.test(rawCode) || /ERR_CERT_|ERR_SSL_/i.test(rawMsg)) {
+    const netCode = rawCode || (/ERR_[A-Z0-9_]+/.exec(rawMsg)?.[0] || '');
+    return `HTTPS 证书或 TLS 握手失败${netCode ? ` (${netCode})` : ''}`;
+  }
+  const httpMatch = /^HTTP (\d{3})$/.exec(error?.message || '');
+  if (httpMatch) {
+    const status = Number(httpMatch[1]);
+    if (status === 403) return 'DLsite 拒绝访问 (HTTP 403)';
+    if (status === 404) return '作品或接口不存在 (HTTP 404)';
+    if (status === 429) return '请求过于频繁被限流 (HTTP 429)';
+    if (status >= 500) return `DLsite 服务器异常 (HTTP ${status})`;
+    return `HTTP ${status}`;
+  }
+  if (rawMsg === '未找到作品资料') {
+    return 'DLsite 未返回该作品资料（可能已下架、地区受限或编号不存在）';
+  }
+  if (error instanceof SyntaxError || /JSON/i.test(rawMsg)) {
+    return 'DLsite 返回内容不是有效 JSON（可能被拦截页或验证页替代）';
+  }
+  const combined = rawCode && !rawMsg.includes(rawCode) ? `${rawMsg}${codeTag}` : rawMsg;
+  return sanitizeDiagnosticText(combined || '未知错误', 200) || '未知错误';
+}
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+function safeResponseHeaders(rawHeaders) {
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(rawHeaders || {})) {
+    if (!key || key.startsWith(':')) continue;
+    const values = Array.isArray(value) ? value : value === undefined ? [] : [value];
+    for (const item of values) {
+      try {
+        headers.append(key, String(item));
+      } catch { /* 忽略非法响应头 */ }
+    }
+  }
+  return headers;
+}
+
+function createElectronFetch(netApi) {
+  if (!netApi || typeof netApi.request !== 'function') {
+    throw new TypeError('Electron net.request 不可用。');
+  }
+  return (url, init = {}) => new Promise((resolve, reject) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(String(url));
+    } catch {
+      reject(new TypeError('请求 URL 无效。'));
+      return;
+    }
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      reject(new TypeError('仅支持 HTTP/HTTPS 网络请求。'));
+      return;
+    }
+    const signal = init?.signal;
+    if (signal?.aborted) {
+      reject(signal.reason || new DOMException('The operation was aborted.', 'AbortError'));
+      return;
+    }
+    const redirectMode = init?.redirect === 'manual' ? 'manual' : init?.redirect === 'error' ? 'error' : 'follow';
+    let req;
+    try {
+      req = netApi.request({
+        url: parsedUrl.href,
+        method: init?.method || 'GET',
+        redirect: redirectMode === 'follow' ? 'follow' : 'manual',
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+
+    let settled = false;
+    let streamDone = false;
+    let streamController = null;
+    const cleanup = () => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const abortError = () => signal?.reason || new DOMException('The operation was aborted.', 'AbortError');
+    const safeAbortRequest = () => {
+      try { req.abort(); } catch { /* ignore */ }
+    };
+    const failPending = err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      safeAbortRequest();
+      reject(err);
+    };
+    const failStream = err => {
+      if (streamDone) return;
+      streamDone = true;
+      cleanup();
+      if (streamController) {
+        try { streamController.error(err); } catch { /* ignore */ }
+      }
+    };
+    const onAbort = () => {
+      const reason = abortError();
+      safeAbortRequest();
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(reason);
+      } else {
+        failStream(reason);
+      }
+    };
+
+    try {
+      if (init?.headers) {
+        new Headers(init.headers).forEach((value, key) => {
+          req.setHeader(key, value);
+        });
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    } catch (error) {
+      failPending(error);
+      return;
+    }
+
+    req.on('redirect', (statusCode, _method, redirectUrl, responseHeaders) => {
+      if (redirectMode === 'error') {
+        failPending(new TypeError('请求发生意外重定向。'));
+        return;
+      }
+      if (redirectMode === 'manual') {
+        if (settled) {
+          safeAbortRequest();
+          return;
+        }
+        try {
+          const status = Number.isInteger(statusCode) && statusCode >= 300 && statusCode <= 399 ? statusCode : 302;
+          const headers = safeResponseHeaders(responseHeaders);
+          if (redirectUrl && !headers.has('location')) {
+            try { headers.set('location', String(redirectUrl)); } catch { /* ignore */ }
+          }
+          const response = new Response(null, { status, headers });
+          settled = true;
+          cleanup();
+          resolve(response);
+          safeAbortRequest();
+        } catch (error) {
+          failPending(error);
+        }
+      } else {
+        try { req.followRedirect(); } catch (error) { failPending(error); }
+      }
+    });
+
+    req.on('response', res => {
+      if (settled) {
+        safeAbortRequest();
+        return;
+      }
+      try {
+        const rawStatus = Number(res.statusCode);
+        if (!Number.isInteger(rawStatus) || rawStatus < 200 || rawStatus > 599) {
+          failPending(new Error(`HTTP ${Number.isFinite(rawStatus) ? rawStatus : 502}`));
+          return;
+        }
+        const headers = safeResponseHeaders(res.headers);
+        if (NULL_BODY_STATUSES.has(rawStatus)) {
+          res.on('data', () => {});
+          res.on('error', () => {});
+          const response = new Response(null, { status: rawStatus, headers });
+          settled = true;
+          cleanup();
+          resolve(response);
+          return;
+        }
+        const stream = new ReadableStream({
+          start(controller) {
+            streamController = controller;
+            res.on('data', chunk => {
+              if (streamDone) return;
+              try {
+                controller.enqueue(chunk);
+              } catch (err) {
+                safeAbortRequest();
+                failStream(err);
+              }
+            });
+            res.on('end', () => {
+              if (streamDone) return;
+              streamDone = true;
+              cleanup();
+              try { controller.close(); } catch { /* ignore */ }
+            });
+            res.on('aborted', () => {
+              const err = signal?.aborted
+                ? abortError()
+                : Object.assign(new Error('连接在传输过程中意外中断 (ECONNRESET)'), { code: 'ECONNRESET' });
+              failStream(err);
+            });
+            res.on('error', err => failStream(err));
+            res.on('close', () => {
+              if (!streamDone) {
+                failStream(Object.assign(new Error('连接意外关闭 (ECONNRESET)'), { code: 'ECONNRESET' }));
+              }
+            });
+          },
+          cancel() {
+            streamDone = true;
+            cleanup();
+            safeAbortRequest();
+          },
+        });
+        const response = new Response(stream, { status: rawStatus, headers });
+        settled = true;
+        resolve(response);
+      } catch (error) {
+        failPending(error);
+      }
+    });
+
+    req.on('error', err => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      } else {
+        failStream(err);
+      }
+    });
+
+    try {
+      req.end();
+    } catch (error) {
+      failPending(error);
+    }
+  });
+}
+
+function formatMetadataAttempts(attempts) {
+  if (!Array.isArray(attempts) || !attempts.length) return '';
+  const uniqueDetails = [...new Set(attempts.map(item => item?.detail).filter(Boolean))];
+  if (uniqueDetails.length <= 1) return uniqueDetails[0] || '';
+  return attempts
+    .map(item => {
+      const label = item?.url?.includes('product.json') ? 'product.json' : item?.url?.includes('info/ajax') ? 'info/ajax' : '接口';
+      return `${label}: ${item?.detail || '失败'}`;
+    })
+    .join('；');
+}
+
 function parseProduct(data, rjId) {
   if (!data || typeof data !== 'object') return null;
   if (Array.isArray(data)) return data.find(item => item && (item.product_id || item.workno) === rjId) || data.find(item => item && !item.product_id && !item.workno) || null;
@@ -1269,4 +1645,4 @@ function imageExtension(bytes) {
   return null;
 }
 
-module.exports = { LibraryStore, atomicReplaceFile, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName };
+module.exports = { LibraryStore, atomicReplaceFile, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName, createElectronFetch, describeMetadataError, formatMetadataAttempts };

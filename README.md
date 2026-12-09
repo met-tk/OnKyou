@@ -4,8 +4,8 @@
 
 ## 下载
 
-- Windows 安装程序：`OnKyou-0.14.0-setup-win-x64.exe`
-- Windows 便携版 ZIP：`OnKyou-0.14.0-portable-win-x64.zip`
+- Windows 安装程序：`OnKyou-0.15.0-setup-win-x64.exe`
+- Windows 便携版 ZIP：`OnKyou-0.15.0-portable-win-x64.zip`
 - Android APK：`OnKyou-0.14.0-android-debug.apk`
 
 源码仓库不收录构建产物；本地 `release/` 目录是打包输出。
@@ -22,11 +22,11 @@
 
 ## 使用便携版
 
-将 `release/OnKyou-0.14.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `OnKyou.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
+将 `release/OnKyou-0.15.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `OnKyou.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
 
 ## 安装版、升级与卸载
 
-运行 `release/OnKyou-0.14.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
+运行 `release/OnKyou-0.15.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
 
 - 程序目录固定为 `%LOCALAPPDATA%\Programs\OnKyou`；应用数据固定为 `%LOCALAPPDATA%\OnKyou`。
 - 升级时直接运行新版安装程序即可，安装程序会自动优雅关闭正在运行的音境主窗口与后台同步服务（并在升级后自动恢复原后台同步状态），收藏、进度、封面和设置完整保留。同版本可修复，旧版不能覆盖新版。当前没有联网自动更新。
@@ -35,7 +35,7 @@
 - 检测到程序占用、目录联接或数据归属异常时会明确阻止操作，避免误删；正常卸载不主动保留应用配置。Windows 自身维护的执行历史、图标缓存等系统记录不在清理范围内。
 - 从便携版迁移：退出两个版本，将便携 `data` 文件夹内的内容复制到 `%LOCALAPPDATA%\OnKyou`。先启动安装版一次并退出，再合并旧数据，保留安装版生成的 `.onkyou-owned` 归属标记。不同版本的便携目录保持独立。
 
-两个发行文件尚未数字签名；SHA-256 校验值见 `release/OnKyou-0.14.0-SHA256SUMS.txt`。
+两个发行文件尚未数字签名；SHA-256 校验值见 `release/OnKyou-0.15.0-SHA256SUMS.txt`。
 
 ## 开始收听
 
