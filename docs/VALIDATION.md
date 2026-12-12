@@ -3,9 +3,17 @@
 ## 1.0.0 Windows 播放器与双端更新
 
 - **按秒跳转**　底部播放器和专注播放页都支持 5 秒、15 秒前进和后退。已验证按钮和快捷键、音轨首尾边界、暂停状态、重启后的进度恢复，以及搜索框输入和音量滑块的方向键操作。
-- **字幕同步**　在 Windows 便携版中加载示例音轨和 LRC 字幕，[暂停在 10:21](screenshots/desktop-seek.png) 后按 `A`，进度回到 10:16，[对应台词同步高亮](screenshots/desktop-focus-subtitle.png)。截图使用独立测试目录中的虚构作品。
+- **字幕同步**　在 Windows 便携版中加载示例音轨和 LRC 字幕，[暂停在 10:21](screenshots/v1.0.0/desktop-seek.png) 后按 `A`，进度回到 10:16，[对应台词同步高亮](screenshots/v1.0.0/desktop-focus-subtitle.png)。截图使用独立测试目录中的虚构作品。
 - **界面与自动化测试**　Electron 界面测试 23 组全部通过，最小窗口内容区域为 980 × 702，未出现横向溢出。另有 73 项自动化测试通过，0 项失败，跳过了 1 项需要实际 Windows 音频会话的测试。
-- **升级检测**　Windows 0.18.3 安装版与便携版、Android 0.18.3 均能识别 [1.0.0 正式版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.0) 的对应安装包。已核对 GitHub 发布附件的 SHA-256、备用更新清单与 Android 新旧 APK 的签名一致性。[Windows 更新提示截图](screenshots/desktop-update.png)记录了检测到新版的状态。本次未在 Android 真机上执行覆盖安装。
+- **升级检测**　Windows 0.18.3 安装版与便携版、Android 0.18.3 均能识别 [1.0.0 正式版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.0) 的对应安装包。已核对 GitHub 发布附件的 SHA-256、备用更新清单与 Android 新旧 APK 的签名一致性。本次未在 Android 真机上执行覆盖安装。
+
+### 1.0.0 文档截图来源
+
+[双端截图目录](screenshots/v1.0.0/)收录 Windows 11 张、Android 9 张。两端使用同一组虚构作品、原创示例封面和台词。截图中的更新入口均显示当前版本 1.0.0，可分别查看 [Windows 偏好设置](screenshots/v1.0.0/desktop-update.png)和 [Android 设置](screenshots/v1.0.0/mobile-update.png)。
+
+- **Windows**　使用 1.0.0 便携版和独立测试目录。已将运行程序、界面和桌面逻辑等 29 个文件逐个与发布 ZIP 内的对应文件核对。
+- **Android**　直接读取 1.0.0 开发预览 APK 内的 `assets/public`，用手机尺寸的浏览器视口加载原始界面文件。通过模拟原生接口提供示例目录、封面、播放状态和字幕。截图可核对界面与操作入口，系统授权、相机扫码、原生音频和后台行为仍需在真机上验证。
+- **版本核对**　两份本地程序包的 SHA-256 均与 GitHub Release 附件一致，校验值见[发布清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.0/OnKyou-1.0.0-SHA256SUMS.txt)。
 
 ## 0.3.0 功能、性能与安装验证
 
