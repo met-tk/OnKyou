@@ -199,7 +199,18 @@ export interface BatchOrganizeResult extends Omit<BatchOrganizeProgress, 'proces
   failures: string[];
   idMap: Record<string, string>;
 }
+export interface AudioFocusState {
+  supported: boolean;
+  enabled: boolean;
+  busy: boolean;
+  restorePending?: boolean;
+  error?: string;
+}
+
 export interface LibraryAPI {
+  getAudioFocus?(): Promise<AudioFocusState>;
+  setAudioFocus?(enabled: boolean): Promise<AudioFocusState>;
+  onAudioFocusChanged?(callback: (state: AudioFocusState) => void): () => void;
   getLibrary(): Promise<Library>;
   getLanHosts(): Promise<LanHost[]>;
   getLanStatus(): Promise<LanStatus>;

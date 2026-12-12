@@ -25,6 +25,11 @@ const previous = target(`.OnKyou-previous-${stamp}`);
 const temporaryZip = target(`.OnKyou-${stamp}.zip`);
 const stagedApp = path.join(staging, folderName);
 const runtime = path.join(root, 'node_modules', 'electron', 'dist');
+const desktopFiles = [
+  'main.cjs', 'preload.cjs', 'audio-focus.cjs', 'library.cjs', 'updater.cjs',
+  'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'storage.cjs',
+  'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js',
+];
 
 const licenseFiles = [
   ['electron/LICENSE', 'Electron-package.txt'],
@@ -70,14 +75,15 @@ async function validateInputs() {
   assert.throws(() => target(root), /拒绝操作/);
   assert.throws(() => target('other-project'), /拒绝操作/);
   await checkPlainPath(root);
-  for (const file of ['desktop/main.cjs', 'desktop/preload.cjs', 'desktop/library.cjs', 'desktop/updater.cjs', 'desktop/subtitles.cjs', 'desktop/renamer.cjs', 'desktop/folder-icon.cjs', 'desktop/lan-server.cjs', 'desktop/storage.cjs', 'desktop/sync-daemon.cjs', 'desktop/sync-client.cjs', 'desktop/single-instance.cjs', 'desktop/video-player.html', 'desktop/video-player.js', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
+  for (const file of [...desktopFiles, 'AudioFocus.cs']) await fs.access(path.join(root, 'desktop', file));
+  for (const file of ['scripts/build-audio-focus.cjs', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
   for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
 }
 
 async function packageApp() {
   await validateInputs();
   if (process.argv.includes('--check')) {
-    console.log('打包脚本自检通过：输出边界、桌面入口、说明文档与依赖许可证均有效。未创建发布包。');
+    console.log('打包脚本自检通过，已检查输出边界、桌面入口、专注模式源码、说明文档与依赖许可证。未创建发布包。');
     return;
   }
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此脚本需要 Windows x64 Node.js。');
@@ -90,6 +96,7 @@ async function packageApp() {
     if (await exists(path.join(output, 'data'))) throw new Error(`现有便携版含有用户 data 目录，已停止覆盖。请先把整个 ${folderName} 文件夹移到 release 以外保存。`);
   }
   if (await exists(zip)) await checkPlainPath(zip);
+  const audioFocusExe = require('./build-audio-focus.cjs')();
   await fs.mkdir(staging);
   let published = false;
   try {
@@ -100,7 +107,8 @@ async function packageApp() {
     const appDirectory = path.join(stagedApp, 'resources', 'app');
     await fs.mkdir(path.join(appDirectory, 'desktop'), { recursive: true });
     await fs.cp(path.join(root, 'dist'), path.join(appDirectory, 'dist'), { recursive: true });
-    for (const file of ['main.cjs', 'preload.cjs', 'library.cjs', 'updater.cjs', 'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'storage.cjs', 'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js']) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
+    for (const file of desktopFiles) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
+    await fs.copyFile(audioFocusExe, path.join(appDirectory, 'desktop', 'OnKyou.AudioFocus.exe'));
     await fs.mkdir(path.join(appDirectory, 'node_modules'));
     await fs.cp(path.join(root, 'node_modules', 'node-forge'), path.join(appDirectory, 'node_modules', 'node-forge'), { recursive: true, dereference: true });
     await fs.writeFile(path.join(appDirectory, 'package.json'), JSON.stringify({ name: manifest.name, version: manifest.version, description: manifest.description, private: true, main: 'desktop/main.cjs' }, null, 2) + '\n');
@@ -120,6 +128,11 @@ async function packageApp() {
 点击「添加文件夹」，选择音声总目录或单部作品目录。建议每部作品各放一个文件夹，名称保留 RJ 编号。
 本地封面会自动识别；进入作品详情可更换封面、查看目录、收听音频或在独立窗口播放 MP4 视频。
 软件只建立索引，不会移动、改名或删除源作品。文件增减后，请在「本地文件夹」中重新扫描。
+
+专注模式
+点击播放器右下角的「专注模式」，临时静音其他应用和系统提示音。再次点击或退出音境即可恢复，原来静音的应用仍保持静音。
+如果播放设备断开，接回设备并重新打开原应用后，点击「重试恢复声音」。
+需要听到来电或提醒时请先关闭。独占音频设备的应用可能不受控制，新启动的声音也可能短暂传出。
 
 手机收听
 在「手机收听」中开启局域网服务，并用音境 Android 版扫描二维码配对。手机与电脑需处于同一局域网。

@@ -11,6 +11,7 @@ const { version: APP_VERSION } = require('../package.json');
 const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
 const { guiPipePath, acquireGuiLock } = require('./single-instance.cjs');
+const { createAudioFocus } = require('./audio-focus.cjs');
 
 const testMode = process.argv.includes('--test-mode') || process.env.ONKYOU_TEST === '1';
 const startHidden = !testMode && process.argv.includes('--background');
@@ -98,6 +99,14 @@ function startMainProcess() {
   let markGuiReady;
   const guiReady = new Promise(resolve => { markGuiReady = resolve; });
   const videoWindows = new Set();
+  const audioFocus = createAudioFocus({
+    dataDir, packaged: app.isPackaged, testMode,
+    onChange: state => {
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+        mainWindow.webContents.send('onkyou:audioFocusChanged', state);
+      }
+    },
+  });
   const latestLyricsPayload = {
     workId: null,
     workTitle: '',
@@ -402,6 +411,10 @@ function startMainProcess() {
           },
         });
         mainWindow = win;
+        win.webContents.on('render-process-gone', () => {
+          if (mainWindow === win) void audioFocus.set(false);
+        });
+        win.on('session-end', () => { void audioFocus.shutdown(); });
         win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
         void win.webContents.setVisualZoomLevelLimits(1, 1).catch(() => {});
         win.webContents.on('will-navigate', (event, target) => {
@@ -420,7 +433,10 @@ function startMainProcess() {
           if (!win.isDestroyed()) win.show();
         });
         win.on('closed', () => {
-          if (mainWindow === win) mainWindow = null;
+          if (mainWindow === win) {
+            mainWindow = null;
+            void audioFocus.set(false);
+          }
           closeLyricsWindow(true);
         });
         await win.loadURL(developmentUrl || pageUrl);
@@ -541,6 +557,8 @@ function startMainProcess() {
     });
 
     handle('getLibrary', () => library.getLibrary());
+    handle('getAudioFocus', audioFocus.get);
+    handle('setAudioFocus', audioFocus.set);
     handle('getLanHosts', () => getHosts());
     handle('getLanStatus', () => getLanStatusSafe());
     handle('startLan', async host => {
@@ -840,6 +858,7 @@ function startMainProcess() {
       return;
     }
     void cleanupStaleUpdates(dataDir);
+    void audioFocus.recover();
 
     const electronFetch = createElectronFetch(net);
     updater = createUpdater({
@@ -952,7 +971,8 @@ function startMainProcess() {
     event.preventDefault();
     readyToQuit = true;
     // 退出桌面端绝不关闭后台同步守护进程；仅在偏好设置关闭后才停止同步服务。
-    Promise.allSettled([library?.writeQueue, library?.logWriteQueue, guiLock?.close()]).finally(() => app.quit());
+    Promise.allSettled([library?.writeQueue, library?.logWriteQueue, audioFocus.shutdown()])
+      .then(() => guiLock?.close()).catch(console.error).finally(() => app.quit());
   });
   app.on('will-quit', () => {
     globalShortcut.unregisterAll();

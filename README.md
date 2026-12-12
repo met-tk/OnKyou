@@ -4,9 +4,9 @@
 
 ## 下载
 
-- Windows 安装程序：`OnKyou-0.16.0-setup-win-x64.exe`
-- Windows 便携版 ZIP：`OnKyou-0.16.0-portable-win-x64.zip`
-- Android APK：`OnKyou-0.16.0-android-debug.apk`
+- [Windows 0.17.0 安装程序](https://github.com/met-tk/OnKyou/releases/download/v0.17.0/OnKyou-0.17.0-setup-win-x64.exe)
+- [Windows 0.17.0 便携版 ZIP](https://github.com/met-tk/OnKyou/releases/download/v0.17.0/OnKyou-0.17.0-portable-win-x64.zip)
+- [Android 0.16.0 开发预览 APK](https://github.com/met-tk/OnKyou/releases/download/v0.16.0/OnKyou-0.16.0-android-debug.apk)
 
 源码仓库不收录构建产物；本地 `release/` 目录是打包输出。
 
@@ -22,11 +22,11 @@
 
 ## 使用便携版
 
-将 `release/OnKyou-0.16.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `OnKyou.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
+将 `release/OnKyou-0.17.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `OnKyou.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
 
 ## 安装版、升级与卸载
 
-运行 `release/OnKyou-0.16.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
+运行 `release/OnKyou-0.17.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
 
 - 程序目录固定为 `%LOCALAPPDATA%\Programs\OnKyou`；应用数据固定为 `%LOCALAPPDATA%\OnKyou`。
 - 升级时直接运行新版安装程序即可，安装程序会自动优雅关闭正在运行的音境主窗口与后台同步服务（并在升级后自动恢复原后台同步状态），收藏、进度、封面和设置完整保留。同版本可修复，旧版不能覆盖新版。支持启动时自动检查 GitHub Releases 更新并一键下载、校验 SHA-256 后自动升级，整个更新过程零临时文件残留（可在偏好设置中开关自动检查或手动检查）。
@@ -35,7 +35,7 @@
 - 检测到程序占用、目录联接或数据归属异常时会明确阻止操作，避免误删；正常卸载不主动保留应用配置。Windows 自身维护的执行历史、图标缓存等系统记录不在清理范围内。
 - 从便携版迁移：退出两个版本，将便携 `data` 文件夹内的内容复制到 `%LOCALAPPDATA%\OnKyou`。先启动安装版一次并退出，再合并旧数据，保留安装版生成的 `.onkyou-owned` 归属标记。不同版本的便携目录保持独立。
 
-两个发行文件尚未数字签名；SHA-256 校验值见 `release/OnKyou-0.16.0-SHA256SUMS.txt`。
+两个 Windows 发行文件尚未数字签名，可下载 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v0.17.0/OnKyou-0.17.0-SHA256SUMS.txt) 核对文件完整性。
 
 ## 开始收听
 
@@ -48,7 +48,17 @@
 
 在「偏好设置」可选暗粉、夜蓝、墨绿、亮粉、雾蓝和米白六种柔和主题；暗粉为新安装的默认主题。独立视频窗口会跟随桌面主题。Windows 与 Android 程序图标均使用同一枚耳机与声波图案。
 
-快捷键：`Space` 播放或暂停，`Ctrl K` 搜索，`Ctrl + 滚轮` 缩放音声库布局，`Ctrl 0` 重置缩放，`Ctrl + Shift + D` 显隐桌面歌词，`Ctrl + Shift + L` 锁定桌面歌词，`Esc` 退出字幕或专注模式；`Alt + ← / →` 或鼠标侧键后退、前进可切换浏览历史。
+快捷键：`Space` 播放或暂停，`Ctrl K` 搜索，`Ctrl + 滚轮` 缩放音声库布局，`Ctrl 0` 重置缩放，`Ctrl + Shift + D` 显隐桌面歌词，`Ctrl + Shift + L` 锁定桌面歌词，`Esc` 退出字幕或专注播放界面；`Alt + ← / →` 或鼠标侧键后退、前进可切换浏览历史。
+
+### 专注模式（仅 Windows）
+
+点击播放器右下角的「专注模式」按钮，音境会将其他应用和 Windows 系统提示音临时静音，同时继续播放自己的声音。再次点击按钮或退出音境时，音境会恢复它改动过的静音状态。原先已静音的应用会保持静音，系统主音量和各应用的音量不变。
+
+专注模式也会静音来电和提醒，需要听到这些声音时请先关闭。它通过 Windows 音量混合器控制共享音频会话。独占设备或绕过混合器的声音可能不受影响，新建音频会话也可能短暂发声。
+
+设备断开时，音境会保留尚未恢复的记录。接回设备、重新打开原先发声的应用后，点击右下角的「重试恢复声音」。音境启动时也会检查上次中断的恢复任务，专注模式默认关闭。
+
+### 作品目录
 
 推荐每部作品保留一个独立文件夹，例如：
 
@@ -114,6 +124,8 @@ npm run desktop
 
 项目 `.npmrc` 已把 npm 缓存限制在 `.cache/npm`。`npm ci` 将依赖写入项目 `node_modules`；部分 npm 配置会跳过依赖安装脚本，因此上面显式运行 Electron 的项目内安装脚本。`electron_config_cache` 将运行时下载缓存也限制在项目 `.cache/electron`，完成后 Electron 位于 `node_modules/electron/dist`，无需全局安装。若下载失败，可检查网络后重新执行同一条 `node node_modules/electron/install.js`，不要改用系统级安装器。
 
+`npm run desktop` 和 `npm run package` 会使用 Windows 自带的 .NET Framework 64 位 C# 编译器构建专注模式助手。单独执行 `npm run build:audio-focus` 可将助手编译到 `.cache/audio-focus/`。发行包已内置助手，无需用户手动编译。
+
 开发热更新需要两个终端，均位于项目根目录：
 
 ```powershell
@@ -136,6 +148,8 @@ npm run test:ui
 node scripts/package.cjs --check
 npm run package
 ```
+
+Windows x64 的 `npm test` 会编译并运行专注模式的离线测试。要验证真实的 Windows 音频接口，可在当前 PowerShell 进程中设置 `$env:ONKYOU_TEST_AUDIO_SESSIONS = '1'` 后运行 `node --test tests/audio-focus-native.test.cjs`。测试只操作自己创建的两个无声会话，不更改现有应用或设备的音量。
 
 `npm run package` 构建带版本号的便携目录和 ZIP。`node scripts/setup-packaging.cjs` 下载校验过的 Portapps Inno Setup 7.1.0 便携包，仅解压到 `.tools/innosetup`；不运行任何工具安装器，不改全局 PATH。`npm run package:installer` 使用该编译器生成安装包与 SHA-256 清单；`npm run package:all` 顺序生成两种发行包。resedit / pe-library 仅用于给 EXE 写入音境图标与版本资源。发布包仅包含运行所需的 node-forge 依赖，不包含测试或已有用户数据。
 

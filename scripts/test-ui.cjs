@@ -10,6 +10,7 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { SyncDaemonClient } = require('../desktop/sync-client.cjs');
 const root = path.resolve(__dirname, '..');
+const { version } = require('../package.json');
 const output = path.join(root, 'test-results');
 const runDir = path.join(output, `test-data-${Date.now()}`);
 const appDataDir = path.join(runDir, 'app-data');
@@ -110,6 +111,57 @@ async function noOverflow(selector = '.app') {
     await page.getByRole('button', { name: '添加第一个文件夹', exact: true }).waitFor();
     assert.equal(await page.locator('.work-card').count(), 0);
     await snapshot('empty.png');
+  });
+  await check('audio focus: isolated toggle, event ordering, recovery and unsupported hosts', async () => {
+    // Only this isolated Electron process gets mock handlers. Never touch Windows audio.
+    await app.evaluate(({ ipcMain }) => {
+      ipcMain.removeHandler('onkyou:getAudioFocus');
+      ipcMain.removeHandler('onkyou:setAudioFocus');
+      const off = { supported: true, enabled: false, busy: false };
+      const changed = 'onkyou:audioFocusChanged';
+      let first = true, calls = 0;
+      ipcMain.handle('onkyou:getAudioFocus', ({ sender }) => {
+        if (!first) return off;
+        first = false;
+        sender.send(changed, off);
+        return { ...off, supported: false }; // Older initial snapshot must lose to the event.
+      });
+      ipcMain.handle('onkyou:setAudioFocus', async ({ sender }, enabled) => {
+        const call = ++calls;
+        if (enabled !== (call === 1)) throw new Error('Unexpected audio focus request');
+        sender.send(changed, { ...off, enabled: call === 2, busy: true });
+        if (call === 1) {
+          await new Promise(resolve => ipcMain.once('test:finishAudioFocus', resolve));
+          sender.send(changed, { ...off, enabled: true });
+          return off; // A delayed reply must not undo a newer settled event.
+        }
+        if (call === 2) return { ...off, restorePending: true, error: '测试设备暂时无法恢复声音' };
+        return off;
+      });
+    });
+    await page.reload();
+    const button = page.locator('.player-bar').getByRole('button', { name: '专注模式', exact: true });
+    await button.waitFor();
+    assert.equal(await button.getAttribute('aria-pressed'), 'false');
+    assert.match(await button.getAttribute('title'), /静音其他应用/);
+    await button.press('Space');
+    await page.locator('.audio-focus:disabled[aria-busy="true"]').waitFor();
+    await poll(() => app.evaluate(({ ipcMain }) => ipcMain.emit('test:finishAudioFocus')), Boolean, 'mock audio focus command received');
+    await page.locator('.audio-focus:enabled[aria-pressed="true"]').waitFor();
+    assert.equal(await page.locator('.focus-player').count(), 0);
+    await snapshot('audio-focus.png');
+    await button.click();
+    await page.locator('.toast').filter({ hasText: '测试设备暂时无法恢复声音' }).waitFor();
+    await page.getByRole('button', { name: '重试恢复声音', exact: true }).click();
+    await page.locator('.audio-focus:enabled[aria-pressed="false"]').waitFor();
+    await page.getByRole('button', { name: '关闭提示', exact: true }).click();
+    const support = supported => app.evaluate(({ BrowserWindow }, supported) => {
+      BrowserWindow.getAllWindows()[0].webContents.send('onkyou:audioFocusChanged', { supported, enabled: false, busy: false });
+    }, supported);
+    await support(false);
+    await button.waitFor({ state: 'detached' });
+    await support(true);
+    await button.waitFor();
   });
   let work, audioEntries;
   await check('local import, RJ recognition and decoded cover', async () => {
@@ -301,7 +353,7 @@ async function noOverflow(selector = '.app') {
   });
   await check('six gentle light and dark appearances', async () => {
     await page.getByRole('button', { name: '偏好设置', exact: true }).click();
-    assert.match(await page.locator('.about-version-line').innerText(), /v0\.16\.0/);
+    assert.ok((await page.locator('.about-version-line').innerText()).includes(`v${version}`));
     const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
     assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
     for (const [label, id] of [['夜蓝', 'dark-blue'], ['墨绿', 'dark-green'], ['亮粉', 'light-pink'], ['雾蓝', 'light-blue'], ['米白', 'light-ivory'], ['暗粉', 'dark-pink']]) {
@@ -356,6 +408,26 @@ async function noOverflow(selector = '.app') {
     assert.ok(lyricsPage, 'desktop lyrics page exists');
     await lyricsPage.waitForLoadState('networkidle');
     await lyricsPage.locator('.dl-root').waitFor({ state: 'visible' });
+
+    const lock = page.locator('.player-options').getByRole('button', { name: '锁定桌面歌词 (Ctrl+Shift+L)', exact: true });
+    await lock.waitFor();
+    if (await page.evaluate(() => window.onkyou.getAudioFocus?.().then(state => state.supported))) {
+      assert.ok(await lock.evaluate(el => el.nextElementSibling?.classList.contains('audio-focus')), 'audio focus sits next to lyric lock');
+      const win = await app.browserWindow(page);
+      const [width, height] = await win.evaluate(window => window.getSize());
+      await win.evaluate(window => window.setSize(980, 700));
+      await page.waitForFunction(() => innerWidth <= 1000);
+      await noOverflow('.player-bar');
+      await noOverflow('.player-options');
+      assert.ok(await page.evaluate(() => {
+        const options = document.querySelector('.player-options').getBoundingClientRect();
+        const center = document.querySelector('.player-center').getBoundingClientRect();
+        return options.left >= center.right && options.right <= innerWidth;
+      }), 'player tools must not overlap the progress bar or leave the viewport');
+      await snapshot('narrow-audio-focus.png');
+      await win.evaluate((window, size) => window.setSize(...size), [width, height]);
+      await win.dispose();
+    }
 
     const windowProps = await app.evaluate(({ BrowserWindow }) => {
       const win = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('#desktop-lyrics'));
@@ -424,10 +496,28 @@ async function noOverflow(selector = '.app') {
     assert.ok(hitBox, 'locked lyric text box exists');
     const hoverX = hitBox.x + hitBox.width / 2;
     const hoverY = hitBox.y + hitBox.height / 2;
-    await lyricsPage.mouse.move(hoverX, hoverY);
-    await lyricsPage.mouse.move(hoverX + 2, hoverY + 1);
-    await lyricsPage.locator('.dl-unlock-btn').waitFor({ state: 'visible', timeout: 4000 });
-    await snapshot('desktop-lyrics-locked-unlock.png');
+    // Playwright's virtual pointer cannot move the real OS cursor read by a
+    // click-through window. Supply the same position to Electron's polling path
+    // in this test process only. The actual hit test and 800 ms timer still run.
+    const resetCursor = await app.evaluateHandle(({ BrowserWindow, screen }, point) => {
+      const win = BrowserWindow.getAllWindows().find(w => w.webContents.getURL().includes('#desktop-lyrics'));
+      const original = screen.getCursorScreenPoint;
+      let phase = 0;
+      screen.getCursorScreenPoint = () => {
+        const bounds = win.getBounds();
+        phase = 1 - phase;
+        return { x: Math.round(bounds.x + point.x) + phase, y: Math.round(bounds.y + point.y) };
+      };
+      return () => { screen.getCursorScreenPoint = original; };
+    }, { x: hoverX, y: hoverY });
+    try {
+      await lyricsPage.mouse.move(hoverX, hoverY);
+      await lyricsPage.locator('.dl-unlock-btn').waitFor({ state: 'visible', timeout: 4000 });
+      await snapshot('desktop-lyrics-locked-unlock.png');
+    } finally {
+      await resetCursor.evaluate(reset => reset());
+      await resetCursor.dispose();
+    }
     await lyricsPage.locator('.dl-unlock-btn').click();
     await lyricsPage.locator('.dl-root.is-unlocked').waitFor({ state: 'visible' });
 

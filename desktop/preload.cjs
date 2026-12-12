@@ -6,6 +6,14 @@ const { contextBridge, ipcRenderer } = require('electron');
 const invoke = name => (...args) => ipcRenderer.invoke(`onkyou:${name}`, ...args);
 contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   getLibrary: invoke('getLibrary'),
+  getAudioFocus: invoke('getAudioFocus'),
+  setAudioFocus: invoke('setAudioFocus'),
+  onAudioFocusChanged: callback => {
+    if (typeof callback !== 'function') throw new TypeError('专注模式状态回调无效。');
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('onkyou:audioFocusChanged', listener);
+    return () => ipcRenderer.removeListener('onkyou:audioFocusChanged', listener);
+  },
   getLanHosts: invoke('getLanHosts'),
   getLanStatus: invoke('getLanStatus'),
   startLan: invoke('startLan'),
