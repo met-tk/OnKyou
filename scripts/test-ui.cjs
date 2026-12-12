@@ -17,6 +17,7 @@ const appDataDir = path.join(runDir, 'app-data');
 const syncClient = new SyncDaemonClient({ dataDir: appDataDir });
 const fixtureRoot = path.join(runDir, 'fixture-library');
 const workDir = path.join(fixtureRoot, 'RJ123456 安静的测试音声');
+const otherWorkDir = path.join(fixtureRoot, 'RJ654321 另一部作品');
 const trackDuration = 45; // Long enough to test both skip lengths without hitting an endpoint.
 const report = { checks: [], pageErrors: [], consoleErrors: [], blockedNetwork: [], screenshots: [] };
 let app, page;
@@ -113,7 +114,8 @@ async function checkSeekLayout(selector) {
 (async () => {
   await fs.mkdir(path.join(workDir, '有SE', 'WAV'), { recursive: true });
   await fs.mkdir(path.join(workDir, '无SE', 'MP3'), { recursive: true });
-  const trackPaths = [path.join(workDir, '有SE', 'WAV', '01. 测试雨声.wav'), path.join(workDir, '有SE', 'WAV', '02. 测试夜风.wav'), path.join(workDir, '无SE', 'MP3', '03. 无SE测试.wav')];
+  await fs.mkdir(otherWorkDir, { recursive: true });
+  const trackPaths = [path.join(workDir, '有SE', 'WAV', '01. 测试雨声.wav'), path.join(workDir, '有SE', 'WAV', '02. 测试夜风.wav'), path.join(workDir, '无SE', 'MP3', '03. 无SE测试.wav'), path.join(otherWorkDir, '01. 另一部作品.wav')];
   for (let i = 0; i < trackPaths.length; i++) await fs.writeFile(trackPaths[i], wav(180 + i * 60));
   await fs.writeFile(path.join(workDir, '无SE', 'MP3', '03. 无SE测试.lrc'), '[00:01.00]第一句桌面字幕\n[00:05.00]第二句桌面字幕\n[00:10.00]第三句定点跳转字幕\n', 'utf8');
   await fs.writeFile(path.join(workDir, '无SE', 'MP3', '03. 无SE测试.ja.lrc'), '[00:01.00]一枚目の日本語字幕\n', 'utf8');
@@ -162,7 +164,7 @@ async function checkSeekLayout(selector) {
     await page.locator('.audio-focus:disabled[aria-busy="true"]').waitFor();
     await poll(() => app.evaluate(({ ipcMain }) => ipcMain.emit('test:finishAudioFocus')), Boolean, 'mock audio focus command received');
     await page.locator('.audio-focus:enabled[aria-pressed="true"]').waitFor();
-    assert.equal(await page.locator('.focus-player').count(), 0);
+    assert.equal(await page.locator('.player-bar .now-cover').count(), 0, 'no cover action before a track is loaded');
     await snapshot('audio-focus.png');
     await button.click();
     await page.locator('.toast').filter({ hasText: '测试设备暂时无法恢复声音' }).waitFor();
@@ -177,11 +179,13 @@ async function checkSeekLayout(selector) {
     await support(true);
     await button.waitFor();
   });
-  let work, audioEntries;
+  let work, otherWork, audioEntries;
   await check('local import, RJ recognition and decoded cover', async () => {
     const library = await page.evaluate(folder => window.onkyou.addRoot(folder), fixtureRoot);
-    assert.equal(library.works.length, 1); work = library.works[0];
-    assert.equal(work.rjId, 'RJ123456'); assert.equal(work.audioCount, 3); assert.deepEqual(work.formats, ['WAV']);
+    assert.equal(library.works.length, 2);
+    work = library.works.find(item => item.rjId === 'RJ123456');
+    otherWork = library.works.find(item => item.rjId === 'RJ654321');
+    assert.ok(work && otherWork); assert.equal(work.audioCount, 3); assert.deepEqual(work.formats, ['WAV']);
     audioEntries = (await page.evaluate(id => window.onkyou.getEntries(id), work.id)).filter(entry => entry.type === 'audio');
     await page.reload(); await page.locator('.work-card').first().waitFor();
     await page.locator('.work-card img').first().evaluate(image => image.decode());
@@ -224,7 +228,7 @@ async function checkSeekLayout(selector) {
     };
     const library = async () => {
       await page.locator('.library-page').waitFor({ state: 'visible' });
-      assert.equal(await page.locator('.work-card').count(), 1);
+      assert.equal(await page.locator('.work-card').count(), 2);
       assert.equal(await page.locator('.detail-page').count(), 0);
     };
     await library();
@@ -398,25 +402,83 @@ async function checkSeekLayout(selector) {
     await page.getByRole('button', { name: '关闭定时', exact: true }).click();
     await page.getByRole('button', { name: '睡眠定时', exact: true }).waitFor();
   });
-  await check('focus mode, scrolling subtitles and minimum window without horizontal overflow', async () => {
-    await page.getByRole('button', { name: '专注播放', exact: true }).click();
-    await page.locator('.focus-player').waitFor(); await noOverflow('.focus-player'); await snapshot('focus.png');
-    await page.getByRole('button', { name: '查看滚动字幕', exact: true }).click();
-    await page.locator('.focus-subtitle-panel').waitFor({ state: 'visible' });
-    await page.locator('.focus-subtitle-line').filter({ hasText: '第三句定点跳转字幕' }).click();
-    await poll(audioState, state => state && Math.abs(state.time - 10) < 1.2, 'clicking desktop subtitle line must seek');
-    await page.getByRole('combobox', { name: '切换字幕' }).selectOption('无SE/MP3/03. 无SE测试.ja.lrc');
-    await page.locator('.focus-subtitle-line').filter({ hasText: '一枚目の日本語字幕' }).waitFor({ state: 'visible' });
-    await page.keyboard.press('Escape');
-    await page.locator('.focus-subtitle-panel').waitFor({ state: 'hidden' });
-    await page.locator('.focus-player').waitFor({ state: 'visible' });
+  await check('player cover opens the playing work and restores its track list without changing playback or history', async () => {
+    const bar = page.locator('.player-bar');
+    const cover = bar.getByRole('button', { name: '查看正在播放的作品', exact: true });
+    const detail = page.locator('.detail-page');
+    const currentTracks = async () => {
+      await detail.getByRole('heading', { name: work.title, exact: true }).waitFor();
+      await detail.locator('.track-row.selected').filter({ hasText: '03. 无SE测试' }).waitFor();
+      assert.equal(await detail.locator('.track-row').count(), 3);
+      await detail.getByRole('button', { name: '作品信息', exact: true }).waitFor();
+    };
+    assert.equal(await bar.getByRole('button', { name: '专注播放', exact: true }).count(), 0);
+    await page.locator('nav').getByRole('button', { name: /全部作品/ }).click();
+    await page.locator('.library-page').waitFor();
+    const playing = await poll(audioState, s => !s.paused && s.time > .3, 'playing before cover navigation');
+    await cover.click();
+    await currentTracks();
+    await poll(audioState, s => !s.paused && s.src === playing.src && s.time > playing.time, 'cover keeps the same track playing');
+    await bar.getByRole('button', { name: '暂停', exact: true }).click();
+    await range(bar.getByRole('slider', { name: '播放进度' }), 12.5);
+    const pausedAt = time => poll(audioState, s => s.paused && s.src === playing.src && Math.abs(s.time - time) < .1, 'paused position ' + time);
+    await pausedAt(12.5);
+    await detail.getByRole('button', { name: '作品信息', exact: true }).click();
+    await detail.locator('.work-about').waitFor();
+    await cover.press('Enter');
+    await currentTracks();
+    await detail.locator('.folder-tree button[title="有SE/WAV"]').click();
+    assert.equal(await detail.locator('.track-row').count(), 2);
+    await cover.click();
+    await currentTracks();
+    await pausedAt(12.5);
+    await page.keyboard.press('Alt+ArrowLeft');
+    await page.locator('.library-page').waitFor();
+    await page.getByRole('button', { name: `查看 ${otherWork.title}`, exact: true }).click();
+    const otherTitle = detail.getByRole('heading', { name: otherWork.title, exact: true });
+    await otherTitle.waitFor();
+    await cover.click();
+    await currentTracks();
+    await pausedAt(12.5);
+    await page.keyboard.press('Alt+ArrowLeft');
+    await otherTitle.waitFor();
+    await page.keyboard.press('Alt+ArrowRight');
+    await currentTracks();
+    await pausedAt(12.5);
+    await page.keyboard.press('d');
+    await pausedAt(17.5);
+    await page.keyboard.press('ArrowLeft');
+    await pausedAt(2.5);
+    await snapshot('playing-work.png');
+  });
+  await check('minimum window fits work details, player cover and seek controls', async () => {
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 700));
     await page.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 720);
     report.minimumViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, scale: devicePixelRatio }));
-    await checkSeekLayout('.focus-player .transport');
-    await noOverflow('.focus-player'); await snapshot('narrow-focus.png');
-    await page.keyboard.press('Escape'); await noOverflow(); await snapshot('narrow.png');
+    await page.locator('nav').getByRole('button', { name: /全部作品/ }).click();
+    await noOverflow(); await snapshot('narrow.png');
+    await page.locator('.player-bar').getByRole('button', { name: '查看正在播放的作品', exact: true }).click();
+    await page.locator('.detail-page .track-row.selected').filter({ hasText: '03. 无SE测试' }).waitFor();
+    await noOverflow('.detail-page');
+    await noOverflow('.player-bar');
     await checkSeekLayout('.player-bar .transport');
+    await snapshot('narrow-playing-work.png');
+  });
+  await check('work detail subtitles allow seeking, language changes and return to tracks from the player cover', async () => {
+    const detail = page.locator('.detail-page');
+    await detail.locator('.detail-tabs button').filter({ hasText: /^字幕/ }).click();
+    const panel = detail.locator('.track-subtitle-panel');
+    await panel.locator('.track-subtitle-line').filter({ hasText: '第三句定点跳转字幕' }).click();
+    await poll(audioState, state => state.paused && Math.abs(state.time - 10) < .1, 'selecting a subtitle seeks while paused');
+    await noOverflow('.track-subtitle-panel');
+    await snapshot('narrow-track-subtitles.png');
+    await panel.getByRole('combobox', { name: '切换字幕' }).selectOption('无SE/MP3/03. 无SE测试.ja.lrc');
+    await panel.locator('.track-subtitle-line').filter({ hasText: '一枚目の日本語字幕' }).waitFor();
+    await page.locator('.player-bar').getByRole('button', { name: '查看正在播放的作品', exact: true }).click();
+    await panel.waitFor({ state: 'hidden' });
+    await detail.locator('.track-row.selected').filter({ hasText: '03. 无SE测试' }).waitFor();
+    assert.equal(await detail.locator('.track-row').count(), 3);
+    assert.ok(Math.abs((await audioState()).time - 10) < .1);
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 960));
   });
   await check('six gentle light and dark appearances', async () => {
@@ -442,13 +504,13 @@ async function checkSeekLayout(selector) {
     await page.locator('.player-bar').getByRole('button', { name: '前进 5 秒', exact: true }).click();
     saved = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.settings.playback && Math.abs(library.settings.playback.currentTime - 7.3) < .1, 'saved playback');
     assert.equal(saved.settings.playback.workId, work.id); assert.match(saved.settings.playback.trackPath, /03/);
-    assert.equal(saved.works[0].favorite, true);
+    assert.equal(saved.works.find(item => item.id === work.id).favorite, true);
     await app.close(); app = null;
   });
   await check('restart restores library, favorite, exact track, position and settings', async () => {
     await launch(); await page.locator('.work-card').first().waitFor();
     const restored = await page.evaluate(() => window.onkyou.getLibrary());
-    assert.equal(restored.roots[0].path, fixtureRoot); assert.equal(restored.works[0].favorite, true);
+    assert.equal(restored.roots[0].path, fixtureRoot); assert.equal(restored.works.find(item => item.id === work.id).favorite, true);
     assert.equal(restored.playlists[0].id, playlistId); assert.equal(restored.playlists[0].name, '夜间收藏');
     assert.deepEqual(restored.playlists[0].workIds, [work.id]);
     assert.deepEqual(restored.settings.playback, saved.settings.playback);
@@ -464,8 +526,8 @@ async function checkSeekLayout(selector) {
     assert.match(await confirmation.innerText(), /原始文件不会删除/);
     await confirmation.getByRole('button', { name: '删除列表', exact: true }).click();
     const remaining = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists.length === 0, 'playlist deletion');
-    assert.equal(remaining.works.length, 1);
-    assert.equal(await page.locator('.work-card').count(), 1);
+    assert.equal(remaining.works.length, 2);
+    assert.equal(await page.locator('.work-card').count(), 2);
   });
   await check('desktop lyrics floating window: transparent, fallback bar, dual modes, resize, lock passthrough and 0.8s hover unlock', async () => {
     const toggleBtn = page.locator('.player-bar').getByRole('button', { name: '桌面歌词 (Ctrl+Shift+D)', exact: true });
@@ -630,7 +692,7 @@ async function checkSeekLayout(selector) {
     await app.close(); app = null;
     const afterExit = await httpsRequest(syncPort, '/v1/library', { token: pairedToken });
     assert.equal(afterExit.status, 200);
-    assert.equal(JSON.parse(afterExit.body.toString('utf8')).works.length, 1);
+    assert.equal(JSON.parse(afterExit.body.toString('utf8')).works.length, 2);
   });
   await check('relaunch attaches to running sync daemon and only preferences toggle stops it', async () => {
     await launch();

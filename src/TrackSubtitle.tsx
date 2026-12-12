@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Captions, LocateFixed, RefreshCw, X } from 'lucide-react';
+import { Captions, LocateFixed, RefreshCw } from 'lucide-react';
 import type { SubtitleContent, TrackSubtitleOption } from './types';
 
-interface FocusSubtitleProps {
+interface TrackSubtitleProps {
   subtitles: TrackSubtitleOption[];
   selectedPath: string | null;
   content: SubtitleContent | null;
@@ -12,7 +12,6 @@ interface FocusSubtitleProps {
   onSelectSubtitle: (path: string) => void;
   onRetry: () => void;
   onSeek: (seconds: number) => void;
-  onExit: () => void;
 }
 
 function formatCueTime(ms: number) {
@@ -21,7 +20,7 @@ function formatCueTime(ms: number) {
   return `${String(Math.floor(totalSeconds / 60)).padStart(2, '0')}:${String(totalSeconds % 60).padStart(2, '0')}`;
 }
 
-export default function FocusSubtitle({
+export default function TrackSubtitle({
   subtitles,
   selectedPath,
   content,
@@ -31,13 +30,13 @@ export default function FocusSubtitle({
   onSelectSubtitle,
   onRetry,
   onSeek,
-  onExit,
-}: FocusSubtitleProps) {
+}: TrackSubtitleProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const cueRefs = useRef<(HTMLButtonElement | HTMLDivElement | null)[]>([]);
   const programmaticUntilRef = useRef(0);
   const resumeTimerRef = useRef<number | undefined>(undefined);
-  const pointerDownRef = useRef<{ x: number; y: number } | null>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  useEffect(() => { panelRef.current?.scrollIntoView({ block: 'nearest' }); }, []);
   const [userScrolling, setUserScrolling] = useState(false);
 
   const cues = content?.cues ?? [];
@@ -117,30 +116,13 @@ export default function FocusSubtitle({
   const otherSubtitles = subtitles.filter(item => !item.matched);
 
   return (
-    <section
-      className="focus-subtitle-panel"
-      aria-label="滚动字幕"
-      onPointerDown={event => {
-        if ((event.target as HTMLElement).closest('button, select, option, a, input')) {
-          pointerDownRef.current = null;
-          return;
-        }
-        pointerDownRef.current = { x: event.clientX, y: event.clientY };
-      }}
-      onPointerUp={event => {
-        const down = pointerDownRef.current;
-        pointerDownRef.current = null;
-        if (!down) return;
-        if ((event.target as HTMLElement).closest('button, select, option, a, input')) return;
-        if (Math.hypot(event.clientX - down.x, event.clientY - down.y) < 8) onExit();
-      }}
-    >
-      <header className="focus-subtitle-header">
-        <div className="focus-subtitle-source">
+    <section ref={panelRef} className="track-subtitle-panel" aria-label="滚动字幕">
+      <header className="track-subtitle-header">
+        <div className="track-subtitle-source">
           <Captions size={16} />
           {subtitles.length > 1 ? (
             <select
-              className="focus-subtitle-select"
+              className="track-subtitle-select"
               aria-label="切换字幕"
               value={selectedPath ?? ''}
               onChange={event => {
@@ -168,45 +150,40 @@ export default function FocusSubtitle({
               )}
             </select>
           ) : (
-            <span className="focus-subtitle-name">{subtitles[0]?.label || '字幕'}</span>
+            <span className="track-subtitle-name">{subtitles[0]?.label || '字幕'}</span>
           )}
         </div>
-        <button type="button" className="focus-subtitle-exit" aria-label="返回封面" onClick={onExit}>
-          <X size={15} />
-          <span>返回封面</span>
-        </button>
       </header>
 
       <div
         ref={scrollRef}
-        className="focus-subtitle-scroll"
+        className="track-subtitle-scroll"
         onScroll={handleScroll}
         onWheel={markUserScrolling}
       >
         {loading && !content ? (
-          <div className="focus-subtitle-empty">
+          <div className="track-subtitle-empty">
             <RefreshCw size={20} className="spinning" />
             <span>正在读取字幕…</span>
           </div>
         ) : error ? (
-          <div className="focus-subtitle-empty">
+          <div className="track-subtitle-empty">
             <p>{error}</p>
             <button type="button" className="button" onClick={onRetry}>重试</button>
           </div>
         ) : !subtitles.length ? (
-          <div className="focus-subtitle-empty">
+          <div className="track-subtitle-empty">
             <p>当前音轨暂无字幕</p>
-            <button type="button" className="button" onClick={onExit}>返回封面</button>
           </div>
         ) : !selectedPath ? (
-          <div className="focus-subtitle-empty">
+          <div className="track-subtitle-empty">
             <p>当前音轨暂无自动匹配的字幕</p>
-            <div className="focus-subtitle-picks">
+            <div className="track-subtitle-picks">
               {subtitles.map(item => (
                 <button
                   key={item.path}
                   type="button"
-                  className="focus-subtitle-pick"
+                  className="track-subtitle-pick"
                   onClick={() => onSelectSubtitle(item.path)}
                 >
                   {item.label}
@@ -215,12 +192,11 @@ export default function FocusSubtitle({
             </div>
           </div>
         ) : !cues.length ? (
-          <div className="focus-subtitle-empty">
+          <div className="track-subtitle-empty">
             <p>字幕文件内容为空</p>
-            <button type="button" className="button" onClick={onExit}>返回封面</button>
           </div>
         ) : (
-          <div className="focus-subtitle-lines">
+          <div className="track-subtitle-lines">
             {cues.map((cue, index) => {
               const isActive = index === activeIndex;
               const clickable = timed && cue.startMs >= 0;
@@ -230,7 +206,7 @@ export default function FocusSubtitle({
                     key={`${cue.startMs}-${index}`}
                     ref={element => { cueRefs.current[index] = element; }}
                     type="button"
-                    className={`focus-subtitle-line clickable ${isActive ? 'active' : ''}`}
+                    className={`track-subtitle-line clickable ${isActive ? 'active' : ''}`}
                     aria-current={isActive ? 'true' : undefined}
                     onClick={event => {
                       event.stopPropagation();
@@ -239,8 +215,8 @@ export default function FocusSubtitle({
                       onSeek(cue.startMs / 1000);
                     }}
                   >
-                    <span className="focus-subtitle-time">{formatCueTime(cue.startMs)}</span>
-                    <span className="focus-subtitle-text">{cue.text}</span>
+                    <span className="track-subtitle-time">{formatCueTime(cue.startMs)}</span>
+                    <span className="track-subtitle-text">{cue.text}</span>
                   </button>
                 );
               }
@@ -248,9 +224,9 @@ export default function FocusSubtitle({
                 <div
                   key={`plain-${index}`}
                   ref={element => { cueRefs.current[index] = element; }}
-                  className="focus-subtitle-line"
+                  className="track-subtitle-line"
                 >
-                  <span className="focus-subtitle-text">{cue.text}</span>
+                  <span className="track-subtitle-text">{cue.text}</span>
                 </div>
               );
             })}
@@ -259,7 +235,7 @@ export default function FocusSubtitle({
       </div>
 
       {userScrolling && scrollTargetIndex >= 0 && (
-        <button type="button" className="focus-subtitle-locate" onClick={handleReturnToCurrent}>
+        <button type="button" className="track-subtitle-locate" onClick={handleReturnToCurrent}>
           <LocateFixed size={14} />
           <span>回到当前</span>
         </button>
