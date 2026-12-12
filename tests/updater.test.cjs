@@ -16,6 +16,7 @@ const {
   parseSha256Sums,
   summarizeReleaseNotes,
   selectBestRelease,
+  activeUpdateWorker,
   cleanupStaleUpdates,
   createUpdater,
 } = require('../desktop/updater.cjs');
@@ -246,7 +247,7 @@ test('使用 GitHub 自带 SHA-256 直接校验，下载失败可重试且不暴
       assert.equal(url, release.assets[0].browser_download_url);
       return new Response(++downloads === 1 ? Buffer.from('corrupted') : bytes);
     },
-    spawnInstaller: async () => { installed++; },
+    spawnInstaller: async () => () => { installed++; },
   });
   const state = await updater.checkForUpdates();
   assert.equal(state.phase, 'available');
@@ -346,7 +347,7 @@ test('createUpdater 安装版流式下载、进度回调、SHA-256 校验通过�
     installed: true,
     execPath: 'C:\\Users\\Demo\\AppData\\Local\\Programs\\OnKyou\\OnKyou.exe',
     onStateChange: s => states.push(s),
-    spawnInstaller: async (scriptPath, env) => { spawned = { scriptPath, env }; },
+    spawnInstaller: async (scriptPath, env) => () => { spawned = { scriptPath, env }; },
     quitApp: () => { quitCalled = true; },
     fetch: async url => {
       if (url.includes('api.github.com')) {
@@ -386,6 +387,60 @@ test('createUpdater 安装版流式下载、进度回调、SHA-256 校验通过�
   assert.equal(spawned.env.ONKYOU_UPDATER_INSTALLER, path.join(dataDir, 'updates', 'OnKyou-0.16.0-setup-win-x64.exe'));
   assert.ok(states.some(s => s.phase === 'downloading' && s.percent !== null));
   assert.ok(states.some(s => s.phase === 'verifying'));
+});
+
+test('交接失败后释放旧标记，保留未恢复的备份并阻止覆盖下载', async t => {
+  const dataDir = await makeTempDir(t);
+  const updates = path.join(dataDir, 'updates');
+  const backup = path.join(updates, 'rollback', 'OnKyou.exe');
+  await fs.mkdir(path.dirname(backup), { recursive: true });
+  await fs.writeFile(backup, 'keep');
+  await fs.writeFile(path.join(updates, 'running'), String(process.pid));
+  await fs.writeFile(path.join(updates, 'worker.lock'), '');
+  assert.equal(activeUpdateWorker(dataDir), false, '旧 PID 被复用时允许正常启动');
+  await cleanupStaleUpdates(dataDir);
+  const updater = createUpdater({
+    dataDir, currentVersion: '0.18.0', packaged: true, installed: false,
+    fetch: async url => {
+      assert.match(url, /api\.github\.com/);
+      const release = windowsRelease('0.18.2');
+      const asset = release.assets[0];
+      asset.name = asset.name.replace('setup-win-x64.exe', 'portable-win-x64.zip');
+      asset.browser_download_url = asset.browser_download_url.replace('setup-win-x64.exe', 'portable-win-x64.zip');
+      return Response.json([release]);
+    },
+  });
+  assert.equal((await updater.checkForUpdates()).phase, 'available');
+  assert.match((await updater.startUpdate()).error, /备份尚未恢复/);
+  assert.equal(await fs.readFile(backup, 'utf8'), 'keep');
+});
+
+test('助手就绪或提交交接失败时都不退出，下次自动检查可推迟到六小时后', async t => {
+  const dataDir = await makeTempDir(t);
+  const release = windowsRelease('0.18.2');
+  const sequence = [];
+  const updater = createUpdater({
+    dataDir, currentVersion: '0.18.0', packaged: true, installed: true,
+    fetch: async url => url.includes('api.github.com') ? Response.json([release]) : new Response('test'),
+    spawnInstaller: async () => {
+      sequence.push('launch');
+      if (sequence.length === 1) return undefined;
+      return () => { sequence.push('commit'); throw new Error('助手已退出'); };
+    },
+    stopBackgroundSync: () => sequence.push('stop'),
+    quitApp: () => sequence.push('quit'),
+  });
+  t.after(() => updater.dispose());
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  updater.configureAutoCheck({ enabled: true, visible: true, defer: true });
+  t.mock.timers.tick(6 * 60 * 60 * 1000 - 1);
+  assert.equal(updater.getState().phase, 'idle');
+  t.mock.timers.tick(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(updater.getState().phase, 'available');
+  assert.match((await updater.startUpdate()).error, /未就绪/);
+  assert.match((await updater.startUpdate()).error, /助手已退出/);
+  assert.deepEqual(sequence, ['launch', 'launch', 'stop', 'commit']);
 });
 
 test('createUpdater 哈希不匹配或取消下载时立即清空 updates 目录不留垃圾', async t => {
@@ -513,7 +568,7 @@ test('createUpdater 便携版校验版本、停守护进程、生成带两阶段
       await fs.writeFile(path.join(root, 'OnKyou.exe'), 'new-exe', 'utf8');
       await fs.writeFile(path.join(root, 'resources', 'app', 'package.json'), JSON.stringify({ version: '0.16.0' }), 'utf8');
     },
-    spawnInstaller: async (scriptPath, env) => {
+    spawnInstaller: async (scriptPath, env) => async () => {
       capturedScript = await fs.readFile(scriptPath, 'utf8');
       spawned = { scriptPath, env };
     },

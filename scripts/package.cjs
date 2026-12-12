@@ -26,7 +26,7 @@ const temporaryZip = target(`.OnKyou-${stamp}.zip`);
 const stagedApp = path.join(staging, folderName);
 const runtime = path.join(root, 'node_modules', 'electron', 'dist');
 const desktopFiles = [
-  'main.cjs', 'preload.cjs', 'audio-focus.cjs', 'library.cjs', 'updater.cjs',
+  'main.cjs', 'preload.cjs', 'audio-focus.cjs', 'library.cjs', 'updater.cjs', 'apply-update.ps1',
   'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'storage.cjs',
   'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js',
 ];

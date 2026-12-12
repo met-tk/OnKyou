@@ -204,6 +204,11 @@ async function cleanupStaleUpdates(dataDir) {
     const resolvedDataDir = path.resolve(dataDir);
     const updatesDir = path.join(resolvedDataDir, 'updates');
     plainPath(updatesDir);
+    if (activeUpdateWorker(resolvedDataDir)) return;
+    // Never discard the only remaining copy of files from an interrupted rollback.
+    const rollback = path.join(updatesDir, 'rollback');
+    plainPath(rollback);
+    if (fs.existsSync(rollback) && (await fsp.readdir(rollback)).length) return;
     await fsp.rm(updatesDir, { recursive: true, force: true });
   } catch { /* 启动或取消后的垃圾清理失败不得阻断主流程 */ }
 }
@@ -270,112 +275,71 @@ function defaultExtractZip(zipPath, destDir) {
   });
 }
 
-function buildInstalledUpdaterScript() {
-  return '\uFEFF' + [
-    "$ErrorActionPreference = 'SilentlyContinue'",
-    '$pidToWait = [int]$env:ONKYOU_UPDATER_PID',
-    '$installer = $env:ONKYOU_UPDATER_INSTALLER',
-    '$targetExe = $env:ONKYOU_UPDATER_TARGET_EXE',
-    '$updatesDir = $env:ONKYOU_UPDATER_UPDATES_DIR',
-    'for ($i = 0; $i -lt 300; $i++) {',
-    '  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }',
-    '  Start-Sleep -Milliseconds 100',
-    '}',
-    'Start-Sleep -Milliseconds 250',
-    'if ($installer -and (Test-Path -LiteralPath $installer)) {',
-    '  $proc = Start-Process -FilePath $installer -ArgumentList "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait -PassThru',
-    '  Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue',
-    '  if ($proc -and $proc.ExitCode -eq 0 -and $targetExe -and (Test-Path -LiteralPath $targetExe)) {',
-    '    Start-Process -FilePath $targetExe -WorkingDirectory (Split-Path -Parent $targetExe)',
-    '  }',
-    '}',
-    'if ($updatesDir -and (Test-Path -LiteralPath $updatesDir)) {',
-    '  Get-ChildItem -LiteralPath $updatesDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "apply-update.ps1" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue',
-    '}',
-    'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
-  ].join('\r\n') + '\r\n';
+// A detached hidden console can exit before PowerShell reads -File. Use a short
+// launcher as in sync-client, then wait for the independent worker's own signal.
+const START_UPDATE_WORKER = [
+  "$ErrorActionPreference = 'Stop'",
+  "$argsLine = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + $env:ONKYOU_UPDATER_SCRIPT + '\"'",
+  "$worker = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $argsLine -WorkingDirectory $env:ONKYOU_UPDATER_UPDATES_DIR -WindowStyle Hidden -PassThru",
+  'for ($i = 0; $i -lt 200; $i++) {',
+  '  if ($worker.HasExited) { exit 1 }',
+  '  if ([IO.File]::Exists($env:ONKYOU_UPDATER_READY)) { exit 0 }',
+  '  Start-Sleep -Milliseconds 50',
+  '}',
+  'exit 2',
+].join('\n');
+
+function activeUpdateWorker(dataDir) {
+  const marker = path.join(dataDir, 'updates', 'running');
+  const lock = path.join(dataDir, 'updates', 'worker.lock');
+  try {
+    plainPath(marker);
+    plainPath(lock);
+    const pid = Number(fs.readFileSync(marker, 'utf8'));
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+  } catch { return false; }
+  // Windows may reuse a PID after a crash. Only a live worker holds this lock.
+  try {
+    fs.closeSync(fs.openSync(lock, 'r'));
+    return false;
+  } catch (error) { return error.code === 'EBUSY'; }
 }
 
-function buildPortableUpdaterScript() {
-  return '\uFEFF' + [
-    "$ErrorActionPreference = 'Stop'",
-    '$pidToWait = [int]$env:ONKYOU_UPDATER_PID',
-    '$appDir = $env:ONKYOU_UPDATER_APP_DIR',
-    '$newDir = $env:ONKYOU_UPDATER_NEW_DIR',
-    '$updatesDir = $env:ONKYOU_UPDATER_UPDATES_DIR',
-    '$targetExe = $env:ONKYOU_UPDATER_TARGET_EXE',
-    '$rollbackDir = Join-Path $updatesDir "rollback"',
-    'for ($i = 0; $i -lt 300; $i++) {',
-    '  $alive = Get-Process -Id $pidToWait -ErrorAction SilentlyContinue',
-    '  $locked = Get-Process -Name "OnKyou" -ErrorAction SilentlyContinue | Where-Object { $_.Path -and ($_.Path -ieq $targetExe) }',
-    '  if (-not $alive -and -not $locked) { break }',
-    '  Start-Sleep -Milliseconds 100',
-    '}',
-    'if ($alive -or $locked) { exit 1 }',
-    'Start-Sleep -Milliseconds 350',
-    'if (Test-Path -LiteralPath $rollbackDir) { Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue }',
-    'New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null',
-    // 便携版可能与其他文件共用目录，只替换更新包中存在的项目。
-    '$packageEntries = @(Get-ChildItem -LiteralPath $newDir -Force | Where-Object { $_.Name -ine "data" })',
-    '$applied = @()',
-    '$swapping = $false',
-    'try {',
-    '  foreach ($entry in $packageEntries) {',
-    '    $target = Join-Path $appDir $entry.Name',
-    '    if (Test-Path -LiteralPath $target) {',
-    '      Move-Item -LiteralPath $target -Destination (Join-Path $rollbackDir $entry.Name) -Force',
-    '    }',
-    '  }',
-    '  $swapping = $true',
-    '  foreach ($entry in $packageEntries) {',
-    '    $target = Join-Path $appDir $entry.Name',
-    '    Move-Item -LiteralPath $entry.FullName -Destination $target -Force',
-    '    $applied += $target',
-    '  }',
-    '  Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue',
-    '  Remove-Item -LiteralPath (Join-Path $updatesDir "extracted") -Recurse -Force -ErrorAction SilentlyContinue',
-    '} catch {',
-    '  if ($swapping) {',
-    '    foreach ($target in $applied) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }',
-    '  }',
-    '  if (Test-Path -LiteralPath $rollbackDir) {',
-    '    Get-ChildItem -LiteralPath $rollbackDir -Force -ErrorAction SilentlyContinue | ForEach-Object {',
-    '      Move-Item -LiteralPath $_.FullName -Destination (Join-Path $appDir $_.Name) -Force -ErrorAction SilentlyContinue',
-    '    }',
-    '  }',
-    '}',
-    'if ($targetExe -and (Test-Path -LiteralPath $targetExe)) {',
-    '  Start-Process -FilePath $targetExe -WorkingDirectory $appDir',
-    '}',
-    'Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue',
-  ].join('\r\n') + '\r\n';
-}
-
-function defaultSpawnPowerShell(scriptPath, extraEnv) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      'powershell.exe',
-      ['-NoLogo', '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-      {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        env: { ...process.env, ...extraEnv },
-      },
-    );
-    let done = false;
-    child.once('error', err => {
-      if (done) return;
-      done = true;
-      reject(err);
+async function defaultSpawnPowerShell(scriptPath, extraEnv) {
+  const cwd = path.dirname(scriptPath);
+  const ready = path.join(cwd, 'ready-' + crypto.randomUUID());
+  const powershell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const failure = '更新助手未能启动，音境将保持打开。请重试或从发布页手动下载。';
+  await new Promise((resolve, reject) => {
+    const child = spawn(powershell, [
+      '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(START_UPDATE_WORKER, 'utf16le').toString('base64'),
+    ], {
+      cwd, windowsHide: true, stdio: 'ignore',
+      env: { ...process.env, ...extraEnv, ONKYOU_UPDATER_SCRIPT: scriptPath, ONKYOU_UPDATER_READY: ready },
     });
-    setTimeout(() => {
-      if (done) return;
-      done = true;
-      child.unref();
-      resolve();
-    }, 80);
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error('等待更新助手超时，音境将保持打开。请稍后重试。'));
+    }, 15000);
+    child.once('error', error => {
+      clearTimeout(timer);
+      reject(new Error(failure, { cause: error }));
+    });
+    child.once('exit', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve();
+      else reject(new Error(failure));
+    });
   });
+  // Even an exit code of zero can mean the script never ran. Only the worker
+  // can supply its PID, and it will do nothing until its ready file is renamed.
+  const pid = Number(await fsp.readFile(ready, 'utf8').catch(() => ''));
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(failure);
+  return async () => {
+    try { process.kill(pid, 0); } catch { throw new Error(failure); }
+    await fsp.rename(ready, path.join(cwd, 'running'));
+  };
 }
 
 function publicReleaseInfo(info) {
@@ -553,10 +517,11 @@ function createUpdater(options = {}) {
     autoTimer = setTimeout(() => void checkForUpdates({ silent: true }), delay);
   }
 
-  function configureAutoCheck({ enabled = autoEnabled, visible = windowVisible }) {
+  function configureAutoCheck({ enabled = autoEnabled, visible = windowVisible, defer = false }) {
     autoEnabled = enabled;
     windowVisible = visible;
     if (!autoEnabled) nextCheckAt = 0;
+    else if (defer) nextCheckAt = Date.now() + AUTO_CHECK_INTERVAL_MS;
     if ((!autoEnabled || !windowVisible) && checkController?.silent) {
       checkController.controller.abort();
       nextCheckAt = 0;
@@ -599,7 +564,11 @@ function createUpdater(options = {}) {
 
   async function downloadVerifiedAsset(info, opId) {
     const updatesDir = path.join(dataDir, 'updates');
+    if (activeUpdateWorker(dataDir)) throw new Error('更新正在进行中，请等待音境重新打开。');
     await cleanupStaleUpdates(dataDir);
+    if (fs.existsSync(path.join(updatesDir, 'rollback'))) {
+      throw new Error('上次更新的备份尚未恢复，请保留 data/updates/rollback 目录并手动更新。');
+    }
     plainPath(dataDir);
     await fsp.mkdir(updatesDir, { recursive: true });
     plainPath(updatesDir);
@@ -760,22 +729,9 @@ function createUpdater(options = {}) {
           throw Object.assign(new Error('用户取消更新'), { name: 'AbortError' });
         }
 
-        if (mode === 'installed') {
-          emitState({ phase: 'installing', percent: 100, error: '' });
-          const scriptPath = path.join(updatesDir, 'apply-update.ps1');
-          await fsp.writeFile(scriptPath, buildInstalledUpdaterScript(), 'utf8');
-          await spawnInstaller(scriptPath, {
-            ONKYOU_UPDATER_PID: String(process.pid),
-            ONKYOU_UPDATER_INSTALLER: assetPath,
-            ONKYOU_UPDATER_TARGET_EXE: execPath,
-            ONKYOU_UPDATER_UPDATES_DIR: updatesDir,
-          });
-          quitApp();
-          return getState();
-        }
-
+        const appDir = path.dirname(execPath);
+        let newRoot = '';
         if (mode === 'portable') {
-          const appDir = path.dirname(execPath);
           plainPath(appDir);
           emitState({ phase: 'extracting', percent: 100, error: '' });
           const extractDir = path.join(updatesDir, 'extracted');
@@ -783,29 +739,34 @@ function createUpdater(options = {}) {
           await extractZip(assetPath, extractDir);
           await fsp.rm(assetPath, { force: true }).catch(() => {});
 
-          const newRoot = await locatePortableAppRoot(extractDir);
+          newRoot = await locatePortableAppRoot(extractDir);
           await checkDirectoryNoSymlinks(newRoot);
           const newPkg = JSON.parse(await fsp.readFile(path.join(newRoot, 'resources', 'app', 'package.json'), 'utf8'));
           if (newPkg?.version !== targetInfo.latestVersion) {
             throw new Error('解压后的版本与目标版本不一致，已中止更新。');
           }
-
-          emitState({ phase: 'installing', percent: 100, error: '' });
-          await stopBackgroundSync();
-          const scriptPath = path.join(updatesDir, 'apply-portable-update.ps1');
-          await fsp.writeFile(scriptPath, buildPortableUpdaterScript(), 'utf8');
-          await spawnInstaller(scriptPath, {
-            ONKYOU_UPDATER_PID: String(process.pid),
-            ONKYOU_UPDATER_APP_DIR: appDir,
-            ONKYOU_UPDATER_NEW_DIR: newRoot,
-            ONKYOU_UPDATER_UPDATES_DIR: updatesDir,
-            ONKYOU_UPDATER_TARGET_EXE: path.join(appDir, 'OnKyou.exe'),
-          });
-          quitApp();
-          return getState();
+        } else if (mode !== 'installed') {
+          throw new Error('不支持的更新运行模式。');
         }
 
-        throw new Error('不支持的更新运行模式。');
+        emitState({ phase: 'installing', percent: 100, error: '' });
+        const scriptPath = path.join(updatesDir, mode === 'installed' ? 'apply-update.ps1' : 'apply-portable-update.ps1');
+        const script = await fsp.readFile(path.join(__dirname, 'apply-update.ps1'), 'utf8');
+        await fsp.writeFile(scriptPath, '\uFEFF' + script, 'utf8');
+        const commitUpdate = await spawnInstaller(scriptPath, {
+          ONKYOU_UPDATER_PID: String(process.pid),
+          ONKYOU_UPDATER_VERSION: targetInfo.latestVersion,
+          ONKYOU_UPDATER_INSTALLER: mode === 'installed' ? assetPath : '',
+          ONKYOU_UPDATER_APP_DIR: appDir,
+          ONKYOU_UPDATER_NEW_DIR: newRoot,
+          ONKYOU_UPDATER_UPDATES_DIR: updatesDir,
+          ONKYOU_UPDATER_TARGET_EXE: execPath,
+        });
+        if (typeof commitUpdate !== 'function') throw new Error('更新助手未就绪，音境将保持打开。');
+        await stopBackgroundSync();
+        await commitUpdate();
+        quitApp();
+        return getState();
       } catch (error) {
         if (opId !== activeOpId) {
           return getState();
@@ -891,6 +852,7 @@ module.exports = {
   parseSha256Sums,
   summarizeReleaseNotes,
   selectBestRelease,
+  activeUpdateWorker,
   cleanupStaleUpdates,
   createUpdater,
 };

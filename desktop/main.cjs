@@ -6,7 +6,7 @@ const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl, createElectronFetch } = require('./library.cjs');
 const { prepareStorage } = require('./storage.cjs');
-const { createUpdater, cleanupStaleUpdates, trustedReleasePageUrl } = require('./updater.cjs');
+const { createUpdater, activeUpdateWorker, cleanupStaleUpdates, trustedReleasePageUrl } = require('./updater.cjs');
 const { version: APP_VERSION } = require('../package.json');
 const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
@@ -865,6 +865,14 @@ function startMainProcess() {
       app.exit(0);
       return;
     }
+    // A second launch during the handoff must not remove the live installation files.
+    if (activeUpdateWorker(dataDir)) {
+      readyToQuit = true;
+      markGuiReady();
+      app.exit(0);
+      return;
+    }
+    const updateFailed = ['failed', 'running'].some(name => fs.existsSync(path.join(dataDir, 'updates', name)));
     await cleanupStaleUpdates(dataDir);
     void audioFocus.recover();
 
@@ -876,7 +884,7 @@ function startMainProcess() {
       installed,
       execPath: process.execPath,
       fetch: electronFetch,
-      stopBackgroundSync: () => syncClient.stop().catch(() => {}),
+      stopBackgroundSync: () => syncClient.stop(),
       quitApp: () => app.quit(),
       onStateChange: state => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -931,6 +939,17 @@ function startMainProcess() {
     registerIpc(initialized);
     markGuiReady();
     await Promise.all([ensureMainWindow(), initialized]);
+    if (updateFailed) {
+      void dialog.showMessageBox(mainWindow, {
+        type: 'warning',
+        title: '音境更新',
+        message: '上次更新未完成',
+        detail: `当前版本为 ${APP_VERSION}。可在「偏好设置」中重试，或从发布页下载后覆盖安装。\n更新日志：${path.join(dataDir, 'logs', 'update.log')}`,
+        buttons: ['知道了', '查看发布页'],
+      }).then(({ response }) => {
+        if (response === 1) return shell.openExternal('https://github.com/met-tk/OnKyou/releases');
+      }).catch(console.error);
+    }
     const initialSettings = library.getLibrary().settings;
     latestLyricsPayload.theme = initialSettings.theme;
     latestLyricsPayload.settings = sanitizeDesktopLyrics(initialSettings.desktopLyrics, DEFAULT_DESKTOP_LYRICS);
@@ -953,7 +972,7 @@ function startMainProcess() {
       applyLoginItem(true);
       void syncClient.ensureRunning({ host: syncDesiredHost() }).catch(console.error);
     }
-    updater.configureAutoCheck({ enabled: !testMode && initialSettings.autoCheckUpdates !== false });
+    updater.configureAutoCheck({ enabled: !testMode && initialSettings.autoCheckUpdates !== false, defer: updateFailed });
   }).catch(error => {
     readyToQuit = true;
     markGuiReady();

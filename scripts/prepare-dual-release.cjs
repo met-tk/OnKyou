@@ -47,6 +47,8 @@ async function prepare() {
   for (const mode of ['installed', 'portable']) {
     if (!selectBestRelease(manifest, { currentVersion: '0.0.0', mode })) throw new Error(`无法识别 ${mode} 更新包。`);
   }
+  // Check asset names above as if published, then mark test builds so clients skip them.
+  if (process.argv.includes('--prerelease')) manifest[0].prerelease = true;
   fs.writeFileSync(path.join(output, 'OnKyou-updates.json'), JSON.stringify(manifest, null, 2) + '\n');
   console.log([...assets.map(asset => asset.name), 'OnKyou-updates.json'].join('\n'));
 }

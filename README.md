@@ -39,6 +39,8 @@
 
 ## 应用更新
 
+**Windows 0.18.0 或 0.18.1 下载更新后退出，未自动重启时**，请先重新打开音境核对版本。旧版需要手动升级一次，可从 [0.18.2 测试版](https://github.com/met-tk/OnKyou/releases/tag/v0.18.2) 下载修复包。安装版直接运行新版安装程序覆盖安装，请勿卸载。便携版请把 ZIP 解压到新目录，退出旧版后把备份的 `data` 复制到新目录。自 0.18.2 起，更新助手会在数据目录的 `logs/update.log` 记录安装和重启情况。
+
 Windows 打开「偏好设置」，Android 打开「设置」，在「应用更新」中点击「检查更新」。音境会在 [GitHub Releases](https://github.com/met-tk/OnKyou/releases) 查找适用于当前平台的正式版，显示版本号、更新说明和下载大小。
 
 - 选择「立即更新」后，音境会下载并校验对应的安装包。Windows 安装版和便携版会分别更新并重启。Android 会打开系统安装界面，请按提示确认安装。
@@ -166,5 +168,7 @@ Windows x64 的 `npm test` 会编译并运行专注模式的离线测试。要�
 脚本先在 `release` 内暂存完整文件，再发布成品。所有清理操作限制在脚本明确创建的路径；如果现有便携目录含有 `data`，会停止覆盖，需先把整个旧便携目录移到 `release` 以外保存。`--check` 只检查脚本输出边界、入口、文档与许可证，不执行打包，也不代表应用已通过运行测试。
 
 双端同版发布时，先统一两端版本号并递增 Android 的 `versionCode`，更新 `CHANGELOG.md`。运行 `npm run test:updates` 检查双端界面。分别执行 `npm run package:all` 和 `npm --prefix mobile run android:debug` 后，运行 `npm run release:prepare`。将命令列出的五个附件一起上传到同一个正式 Release，包括三个程序包、合并的 SHA-256 校验文件和 `OnKyou-updates.json`。最后一项供 GitHub API 限流或无法连接时使用，客户端仍按当前平台筛选并校验安装包。更换任何程序包后都需要重新生成清单。
+
+发布手动下载的测试版本时，使用 `npm run release:prepare -- --prerelease`，同时将 GitHub Release 标记为预发布。正式版客户端会跳过预发布版本。
 
 第三方声明与研究参考见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。设计参考位于 [docs/design-target.png](docs/design-target.png)。
