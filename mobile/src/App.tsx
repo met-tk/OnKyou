@@ -21,7 +21,8 @@ import QueueSheet from './QueueSheet';
 import SleepSheet, { formatSleepClock } from './SleepSheet';
 import SubtitleView from './SubtitleView';
 import TextPreviewModal from './TextPreviewModal';
-import UpdateSheet from './UpdateSheet';
+import UpdateSheet, { UpdateSettings } from './UpdateSheet';
+import { isUpdating, updateError } from '../../shared/updates';
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'recent' | 'favorites' | string;
@@ -224,11 +225,10 @@ function App() {
   const [ignoredUpdateVersion, setIgnoredUpdateVersion] = useState<string>(readIgnoredUpdateVersion);
   const [updateState, setUpdateState] = useState<MobileUpdateState | null>(null);
   const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
-  const [updateNotice, setUpdateNotice] = useState('');
+  const [updateCheckError, setUpdateCheckError] = useState('');
   const [updateSheetError, setUpdateSheetError] = useState('');
   const autoUpdatePromptedRef = useRef('');
-  const ignoredUpdateRef = useRef(ignoredUpdateVersion);
-  ignoredUpdateRef.current = ignoredUpdateVersion;
+  const lastUpdateCheck = useRef(0);
 
   // Local multi-select & batch sync
   const [selectMode, setSelectMode] = useState(false);
@@ -308,56 +308,79 @@ function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     let active = true;
+    let receivedEvent = false;
     const handleUpdate = (next: MobileUpdateState) => {
       if (!active) return;
       setUpdateState(next);
-      if (
-        next.phase === 'available'
-        && next.update
-        && next.update.latestVersion !== ignoredUpdateRef.current
-        && autoUpdatePromptedRef.current !== next.update.latestVersion
-      ) {
-        autoUpdatePromptedRef.current = next.update.latestVersion;
-        setUpdateSheetOpen(true);
-      }
+      setUpdateCheckError('');
+      if (!next.update) setUpdateSheetOpen(false);
     };
-    void native.getUpdateState().then(handleUpdate).catch(() => {});
-    const subPromise = native.addListener('updateState', handleUpdate);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (readAutoCheckUpdates()) {
-      timer = setTimeout(() => {
-        void native.checkForUpdates({ silent: true }).then(handleUpdate).catch(() => {});
-      }, 2500);
-    }
+    const subPromise = native.addListener('updateState', next => {
+      receivedEvent = true;
+      handleUpdate(next);
+    });
+    void native.getUpdateState().then(next => { if (!receivedEvent) handleUpdate(next); }).catch(() => {});
     return () => {
       active = false;
-      if (timer) clearTimeout(timer);
       void subPromise.then(sub => sub.remove()).catch(() => {});
     };
   }, []);
 
-  const manualCheckUpdate = useCallback(async () => {
-    if (!Capacitor.isNativePlatform()) return;
-    setUpdateNotice('');
-    if (updateState?.update && ['available', 'downloading', 'verifying', 'installing'].includes(updateState.phase)) {
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform() || !autoCheckUpdates || updateSheetOpen
+        || updateState?.phase === 'checking' || isUpdating(updateState?.phase)) return;
+    const interval = 6 * 60 * 60 * 1000;
+    let timer: number;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (document.hidden) return;
+      const elapsed = Date.now() - lastUpdateCheck.current;
+      const delay = lastUpdateCheck.current ? Math.max(0, interval - Math.max(0, elapsed)) : 2500;
+      timer = window.setTimeout(() => {
+        if (document.hidden) return;
+        lastUpdateCheck.current = Date.now();
+        void native.checkForUpdates({ silent: true }).then(setUpdateState).catch(() => {});
+        schedule();
+      }, delay);
+    };
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [autoCheckUpdates, updateSheetOpen, updateState?.phase]);
+
+  const anotherSheetOpen = sleepSheetOpen || queueSheetOpen || playlistDrawerOpen || playlistSheetTarget !== null
+    || textPreviewEntry !== null || lightboxIndex !== null || workEditorOpen;
+  useEffect(() => {
+    const latest = updateState?.update?.latestVersion;
+    if (!latest || anotherSheetOpen) return;
+    if (isUpdating(updateState?.phase)) {
       setUpdateSheetOpen(true);
-      return;
+    } else if (autoCheckUpdates && updateState?.phase === 'available'
+        && latest !== ignoredUpdateVersion && autoUpdatePromptedRef.current !== latest) {
+      autoUpdatePromptedRef.current = latest;
+      setUpdateSheetOpen(true);
     }
+  }, [updateState, autoCheckUpdates, ignoredUpdateVersion, anotherSheetOpen]);
+
+  const manualCheckUpdate = async () => {
+    if (!Capacitor.isNativePlatform() || updateState?.phase === 'checking' || isUpdating(updateState?.phase)) return;
+    setUpdateCheckError('');
+    setUpdateSheetError('');
+    lastUpdateCheck.current = Date.now();
     try {
       const next = await native.checkForUpdates({ silent: false });
       setUpdateState(next);
       if (next.phase === 'available' && next.update) {
         autoUpdatePromptedRef.current = next.update.latestVersion;
         setUpdateSheetOpen(true);
-      } else if (next.phase === 'up-to-date') {
-        setUpdateNotice('当前已是最新版本');
-      } else if (next.phase === 'error' && next.error) {
-        setUpdateNotice(next.error);
       }
     } catch (failure) {
-      setUpdateNotice(errorMessage(failure));
+      setUpdateCheckError(updateError(errorMessage(failure)));
     }
-  }, [updateState]);
+  };
 
   useEffect(() => {
     subtitleListCache.current.clear();
@@ -488,7 +511,12 @@ function App() {
 
   useEffect(() => {
     const onBack = () => {
-      if (lightboxIndex !== null) setLightboxIndex(null);
+      if (updateSheetOpen) {
+        if (!isUpdating(updateState?.phase)) {
+          setUpdateSheetError('');
+          setUpdateSheetOpen(false);
+        }
+      } else if (lightboxIndex !== null) setLightboxIndex(null);
       else if (textPreviewEntry !== null) setTextPreviewEntry(null);
       else if (playlistSheetTarget !== null) setPlaylistSheetTarget(null);
       else if (queueSheetOpen) setQueueSheetOpen(false);
@@ -512,7 +540,7 @@ function App() {
       } else void native.minimize().catch(failure => setError(errorMessage(failure)));
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && (sleepSheetOpen || playlistDrawerOpen || queueSheetOpen || playlistSheetTarget !== null || textPreviewEntry !== null)) {
+      if (event.key === 'Escape' && (updateSheetOpen || sleepSheetOpen || playlistDrawerOpen || queueSheetOpen || playlistSheetTarget !== null || textPreviewEntry !== null)) {
         event.preventDefault();
         onBack();
       }
@@ -523,7 +551,7 @@ function App() {
   }, [
     screen, canReturnLibrary, work, libraryFilter, playerReturnScreen, playlistDrawerOpen,
     settingsReturnScreen, sourcesReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen,
-    queueSheetOpen, playlistSheetTarget, textPreviewEntry, selectMode,
+    queueSheetOpen, playlistSheetTarget, textPreviewEntry, selectMode, updateSheetOpen, updateState?.phase,
   ]);
 
   const activePlaybackSource: LibrarySource = playback.source === 'lan' || playback.source === 'local'
@@ -1703,40 +1731,25 @@ function App() {
                 <button className="connect-action" onClick={() => setScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>
               )}
               {error && <p className="error-box" role="alert">{error}</p>}
-              {Capacitor.isNativePlatform() && (
-                <div className="setting-row">
-                  <span>启动时自动检查更新</span>
-                  <button
-                    type="button"
-                    className={`icon-chip-btn ${autoCheckUpdates ? 'active' : ''}`}
-                    aria-label={autoCheckUpdates ? '关闭自动检查更新' : '开启自动检查更新'}
-                    aria-pressed={autoCheckUpdates}
-                    onClick={() => setAutoCheckUpdates(prev => !prev)}
-                  >
-                    <RefreshCw size={17} />
-                  </button>
-                </div>
-              )}
-              {updateNotice && <p className="sleep-status-banner" role="status">{updateNotice}</p>}
             </section>
+
+            {Capacitor.isNativePlatform() && <UpdateSettings
+              state={updateState}
+              version={appVersion}
+              checkError={updateCheckError}
+              autoCheck={autoCheckUpdates}
+              onToggle={() => {
+                lastUpdateCheck.current = 0;
+                setAutoCheckUpdates(prev => !prev);
+              }}
+              onCheck={() => void manualCheckUpdate()}
+              onView={() => setUpdateSheetOpen(true)}
+            />}
 
             <footer className="settings-version">
               <span>音境 · おんきょう / OnKyou</span>
               <span className="settings-version-sep" aria-hidden="true">·</span>
-              <span>版本 {appVersion}</span>
-              {Capacitor.isNativePlatform() && (
-                <button
-                  type="button"
-                  className="icon-chip-btn mobile-update-check-btn"
-                  aria-label="检查更新"
-                  title="检查更新"
-                  disabled={updateState?.phase === 'checking'}
-                  onClick={() => void manualCheckUpdate()}
-                >
-                  <RefreshCw size={14} className={updateState?.phase === 'checking' ? 'spin' : ''} />
-                  {updateState?.phase === 'available' && <span className="mobile-update-dot" aria-hidden="true" />}
-                </button>
-              )}
+              <span>版本 {updateState?.currentVersion || appVersion}</span>
               <span className="settings-version-sep" aria-hidden="true">·</span>
               <a className="creator-link" href={CREATOR_URL} onClick={event => {
                 event.preventDefault();
@@ -2162,27 +2175,15 @@ function App() {
         actionError={updateSheetError}
         onStart={() => {
           setUpdateSheetError('');
-          void native.startUpdate().then(setUpdateState).catch(failure => {
-            const msg = errorMessage(failure);
-            setUpdateSheetError(msg);
-            setUpdateNotice(msg);
-          });
+          void native.startUpdate().then(setUpdateState).catch(failure => setUpdateSheetError(errorMessage(failure)));
         }}
         onCancel={() => {
           setUpdateSheetError('');
-          void native.cancelUpdate().then(setUpdateState).catch(() => {});
+          void native.cancelUpdate().then(setUpdateState).catch(failure => setUpdateSheetError(errorMessage(failure)));
         }}
         onOpenRelease={url => {
           setUpdateSheetError('');
-          if (Capacitor.isNativePlatform()) {
-            void native.openExternalUrl({ url }).catch(failure => {
-              const msg = errorMessage(failure);
-              setUpdateSheetError(msg);
-              setUpdateNotice(msg);
-            });
-          } else {
-            window.open(url, '_blank', 'noopener,noreferrer');
-          }
+          void native.openExternalUrl({ url }).catch(failure => setUpdateSheetError(errorMessage(failure)));
         }}
         onIgnore={ver => {
           setUpdateSheetError('');

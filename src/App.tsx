@@ -10,7 +10,8 @@ import PlaylistDialog from './PlaylistDialog';
 import LanSettings from './LanSettings';
 import OrganizerSettingsSection from './OrganizerSettingsSection';
 import OrganizeModal from './OrganizeModal';
-import UpdateDialog from './UpdateDialog';
+import UpdateDialog, { UpdateSettings } from './UpdateDialog';
+import { isUpdating, updateError } from '../shared/updates';
 import SelectMenu from './SelectMenu';
 import SleepPopover from './SleepPopover';
 import ThemePicker from './ThemePicker';
@@ -75,6 +76,7 @@ export default function App() {
   const [organizeWorkIds, setOrganizeWorkIds] = useState<string[] | null | undefined>(undefined);
   const [bgSync, setBgSync] = useState<BackgroundSyncStatus | null>(null), [bgSyncBusy, setBgSyncBusy] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null), [updateDialogOpen, setUpdateDialogOpen] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState('');
   const [libraryZoom, setLibraryZoom] = useState(1), [zoomHud, setZoomHud] = useState('');
   const [trackSubtitles, setTrackSubtitles] = useState<TrackSubtitleOption[]>([]), [selectedSubtitlePath, setSelectedSubtitlePath] = useState<string | null>(null);
   const [subtitleContent, setSubtitleContent] = useState<SubtitleContent | null>(null), [subtitleListLoading, setSubtitleListLoading] = useState(false), [subtitleContentLoading, setSubtitleContentLoading] = useState(false), [subtitleError, setSubtitleError] = useState('');
@@ -88,8 +90,7 @@ export default function App() {
   const historyRef = useRef<Page[]>([{ view: 'all', selected: null, playlistId: null }]), historyIndexRef = useRef(0);
   const lastSideNavigation = useRef<{ direction: 'back' | 'forward'; at: number } | null>(null);
   const autoPromptedVersionRef = useRef('');
-  const ignoredUpdateVersionRef = useRef('');
-  ignoredUpdateVersionRef.current = library.settings.ignoredUpdateVersion || '';
+  const autoCheckUpdates = library.settings.autoCheckUpdates !== false;
   const notify = useCallback((message: unknown) => { setToast(formatIpcError(message)); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 6500); }, []);
   const refreshBgSync = useCallback(async () => {
     if (!api?.getBackgroundSyncStatus) return;
@@ -120,49 +121,50 @@ export default function App() {
     }
   };
   const manualCheckUpdate = async () => {
-    if (!api?.checkForUpdates) return;
-    if (updateState?.update && ['available', 'downloading', 'verifying', 'extracting', 'installing'].includes(updateState.phase)) {
-      setUpdateDialogOpen(true);
-      return;
-    }
+    if (!api?.checkForUpdates || isUpdating(updateState?.phase) || updateState?.phase === 'checking') return;
+    setUpdateCheckError('');
     try {
       const next = await api.checkForUpdates({ silent: false });
       setUpdateState(next);
       if (next.phase === 'available' && next.update) {
         autoPromptedVersionRef.current = next.update.latestVersion;
         setUpdateDialogOpen(true);
-      } else if (next.phase === 'up-to-date') {
-        notify('当前已是最新版本');
-      } else if (next.phase === 'error' && next.error) {
-        notify(next.error);
       }
     } catch (error) {
-      notify(error);
+      setUpdateCheckError(updateError(formatIpcError(error)));
     }
   };
   useEffect(() => {
     if (!api?.getUpdateState || !api?.onUpdateState) return;
-    let active = true;
+    let active = true, receivedEvent = false;
     const handleState = (next: UpdateState) => {
       if (!active) return;
       setUpdateState(next);
-      if (
-        next.phase === 'available'
-        && next.update
-        && next.update.latestVersion !== ignoredUpdateVersionRef.current
-        && autoPromptedVersionRef.current !== next.update.latestVersion
-      ) {
-        autoPromptedVersionRef.current = next.update.latestVersion;
-        setUpdateDialogOpen(true);
-      }
+      setUpdateCheckError('');
+      if (!next.update) setUpdateDialogOpen(false);
     };
-    void api.getUpdateState().then(handleState).catch(() => {});
-    const unsubscribe = api.onUpdateState(handleState);
+    const unsubscribe = api.onUpdateState(next => {
+      receivedEvent = true;
+      handleState(next);
+    });
+    void api.getUpdateState().then(next => { if (!receivedEvent) handleState(next); }).catch(() => {});
     return () => {
       active = false;
       unsubscribe();
     };
   }, [api]);
+  useEffect(() => {
+    // Wait for saved preferences and any open editor before prompting.
+    const latest = updateState?.update?.latestVersion;
+    if (loading || busy || playlistDialog || organizeWorkIds !== undefined || !latest) return;
+    if (isUpdating(updateState?.phase)) {
+      setUpdateDialogOpen(true);
+    } else if (autoCheckUpdates && updateState?.phase === 'available'
+        && latest !== library.settings.ignoredUpdateVersion && latest !== autoPromptedVersionRef.current) {
+      autoPromptedVersionRef.current = latest;
+      setUpdateDialogOpen(true);
+    }
+  }, [updateState, loading, busy, playlistDialog, organizeWorkIds, autoCheckUpdates, library.settings.ignoredUpdateVersion]);
   useEffect(() => {
     if (view !== 'settings') return;
     void refreshBgSync();
@@ -555,7 +557,17 @@ export default function App() {
       <div className="scroll-content">
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
-        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}，到时前 3 秒渐弱音量。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div><OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div><h2>关于音境</h2><div className="setting-row"><div><h3>启动时自动检查更新</h3><p>启动桌面端时自动检测 GitHub 是否有更高版本，发现后提示一键更新。</p></div><button type="button" role="switch" className={`toggle-switch ${library.settings.autoCheckUpdates !== false ? 'is-on' : ''}`} aria-checked={library.settings.autoCheckUpdates !== false} aria-label="启动时自动检查更新" disabled={!api} onClick={() => void toggleAutoCheckUpdates()}><span className="toggle-thumb" /></button></div><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span>{api?.checkForUpdates && <button type="button" className={`icon-button update-check-btn ${updateState?.phase === 'available' ? 'has-update' : ''}`} title="检查更新" aria-label="检查更新" disabled={updateState?.phase === 'checking'} onClick={() => void manualCheckUpdate()}><RefreshCw size={15} className={updateState?.phase === 'checking' ? 'spinning' : ''} />{updateState?.phase === 'available' && <span className="update-dot" aria-hidden="true" />}</button>}<a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p>快捷键：<kbd>Space</kbd> 播放 / 暂停　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> 后退　<kbd>Alt →</kbd> 前进　<kbd>Esc</kbd> 退出字幕或专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
+        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}，到时前 3 秒渐弱音量。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div><OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
+          {api?.checkForUpdates && <UpdateSettings
+            state={updateState}
+            version={version}
+            checkError={updateCheckError}
+            autoCheck={autoCheckUpdates}
+            onToggle={() => void toggleAutoCheckUpdates()}
+            onCheck={() => void manualCheckUpdate()}
+            onView={() => setUpdateDialogOpen(true)}
+          />}
+          <h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p>快捷键：<kbd>Space</kbd> 播放 / 暂停　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> 后退　<kbd>Alt →</kbd> 前进　<kbd>Esc</kbd> 退出字幕或专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
           <div className="section-heading">
             <div>
               <h1>{view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '我的音声库', recent: '最近收听', favorites: '我的收藏', sources: '', mobile: '', settings: '' }[view]}</h1>

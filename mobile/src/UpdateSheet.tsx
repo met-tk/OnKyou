@@ -1,5 +1,6 @@
 import { Download, ExternalLink, EyeOff, RefreshCw, X } from 'lucide-react';
 import type { MobileUpdateState } from './api';
+import { formatUpdateSize as formatBytes, isUpdating, releaseNotes, updateError } from '../../shared/updates';
 
 interface UpdateSheetProps {
   open: boolean;
@@ -12,11 +13,43 @@ interface UpdateSheetProps {
   onClose: () => void;
 }
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 MB';
-  return bytes < 1024 * 1024
-    ? `${(bytes / 1024).toFixed(0)} KB`
-    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+interface UpdateSettingsProps {
+  state: MobileUpdateState | null;
+  version: string;
+  checkError: string;
+  autoCheck: boolean;
+  onToggle: () => void;
+  onCheck: () => void;
+  onView: () => void;
+}
+
+export function UpdateSettings({ state, version, checkError, autoCheck, onToggle, onCheck, onView }: UpdateSettingsProps) {
+  const checking = state?.phase === 'checking';
+  const error = checkError || (state?.phase === 'error' ? updateError(state.error) : '');
+  return (
+    <section className="settings-group" aria-labelledby="settings-updates">
+      <div className="settings-heading"><Download size={18} /><h2 id="settings-updates">应用更新</h2></div>
+      <div className="setting-row update-version-row">
+        <div>
+          当前版本 v{state?.currentVersion || version}
+          <div className="mobile-update-status" role="status">
+            {error && <small>{error}</small>}
+            {checking ? '正在检查更新…' : state?.update ? (
+              <button type="button" onClick={onView}>查看新版 v{state.update.latestVersion}</button>
+            ) : !error && (state?.phase === 'up-to-date' ? '当前已是最新版本' : 'GitHub Releases')}
+          </div>
+        </div>
+        <button type="button" className="mobile-update-button" disabled={checking || isUpdating(state?.phase)} onClick={onCheck}>
+          <RefreshCw size={16} className={checking ? 'spin' : ''} />检查更新
+        </button>
+      </div>
+      <div className="setting-row update-version-row">
+        <div>自动检查更新<span className="mobile-update-status">启动时和使用期间每 6 小时检查一次</span></div>
+        <button type="button" role="switch" className="mobile-update-switch" aria-label="自动检查更新"
+          aria-checked={autoCheck} onClick={onToggle}><span /></button>
+      </div>
+    </section>
+  );
 }
 
 function UpdateSheet({
@@ -32,7 +65,7 @@ function UpdateSheet({
   const info = state?.update;
   if (!open || !state || !info) return null;
 
-  const busy = state.phase === 'downloading' || state.phase === 'verifying' || state.phase === 'installing';
+  const busy = isUpdating(state.phase);
   const progressText = state.phase === 'downloading'
     ? `正在下载 APK${state.percent !== null ? ` ${state.percent}%` : ''} · ${formatBytes(state.receivedBytes)}${state.totalBytes > 0 ? ` / ${formatBytes(state.totalBytes)}` : ''}`
     : state.phase === 'verifying'
@@ -78,11 +111,17 @@ function UpdateSheet({
 
         <div className="sleep-sheet-body">
           <div className="mobile-update-notes">
-            {(info.notes ? info.notes.split('\n') : [`GitHub 已发布音境 Android v${info.latestVersion}。`]).map((line, idx) => (
+            {releaseNotes(info.notes, info.latestVersion).map((line, idx) => (
               <p key={idx}>{line}</p>
             ))}
           </div>
 
+          {!busy && (
+            <p className="mobile-update-hint">
+              {state.readyToInstall ? '安装包已校验，可继续安装。' : '下载并校验后，请在系统提示中确认安装。'}
+              如需授权，请允许音境安装应用后返回。
+            </p>
+          )}
           {busy && (
             <div className="mobile-update-progress" role="status" aria-live="polite">
               <div className="mobile-update-bar">
@@ -96,7 +135,7 @@ function UpdateSheet({
           )}
 
           {(actionError || (state.phase === 'error' && state.error)) && (
-            <p className="error-box" role="alert">{actionError || state.error}</p>
+            <p className="error-box" role="alert">{updateError(actionError || state.error)}</p>
           )}
 
           <div className="mobile-update-actions">
@@ -122,37 +161,18 @@ function UpdateSheet({
               </button>
             </div>
 
-            {state.phase === 'downloading' ? (
-              <button
-                type="button"
-                className="icon-chip-btn wide danger"
-                aria-label="取消下载"
-                title="取消下载"
-                onClick={onCancel}
-              >
-                <X size={19} />
-              </button>
-            ) : state.phase === 'verifying' || state.phase === 'installing' ? (
-              <button
-                type="button"
-                className="icon-pill-action"
-                aria-label="正在准备安装"
-                title="正在准备安装"
-                disabled
-              >
-                <RefreshCw size={20} className="spin" />
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="icon-pill-action"
-                aria-label="下载并安装更新"
-                title="下载并安装更新"
-                onClick={onStart}
-              >
-                <Download size={20} />
-              </button>
-            )}
+            <div className="mobile-update-secondary">
+              {!busy && <button type="button" className="mobile-update-later" onClick={onClose}>稍后</button>}
+              {state.phase === 'downloading' ? (
+                <button type="button" className="mobile-update-button danger" onClick={onCancel}><X size={16} />取消下载</button>
+              ) : busy ? (
+                <button type="button" className="mobile-update-button" disabled><RefreshCw size={16} className="spin" />准备安装</button>
+              ) : (
+                <button type="button" className="mobile-update-button primary" onClick={onStart}>
+                  <Download size={16} />{state.readyToInstall ? '继续安装' : state.phase === 'error' ? '重试更新' : '立即更新'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </aside>

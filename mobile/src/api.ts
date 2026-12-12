@@ -186,6 +186,7 @@ export interface MobileUpdateInfo {
 
 export interface MobileUpdateState {
   phase: MobileUpdatePhase;
+  readyToInstall?: boolean;
   currentVersion: string;
   update: MobileUpdateInfo | null;
   receivedBytes: number;

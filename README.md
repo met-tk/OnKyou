@@ -4,9 +4,9 @@
 
 ## 下载
 
-- [Windows 0.17.0 安装程序](https://github.com/met-tk/OnKyou/releases/download/v0.17.0/OnKyou-0.17.0-setup-win-x64.exe)
-- [Windows 0.17.0 便携版 ZIP](https://github.com/met-tk/OnKyou/releases/download/v0.17.0/OnKyou-0.17.0-portable-win-x64.zip)
-- [Android 0.16.0 开发预览 APK](https://github.com/met-tk/OnKyou/releases/download/v0.16.0/OnKyou-0.16.0-android-debug.apk)
+- [Windows 0.18.0 安装程序](https://github.com/met-tk/OnKyou/releases/download/v0.18.0/OnKyou-0.18.0-setup-win-x64.exe)
+- [Windows 0.18.0 便携版 ZIP](https://github.com/met-tk/OnKyou/releases/download/v0.18.0/OnKyou-0.18.0-portable-win-x64.zip)
+- [Android 0.18.0 开发预览 APK](https://github.com/met-tk/OnKyou/releases/download/v0.18.0/OnKyou-0.18.0-android-debug.apk)
 
 源码仓库不收录构建产物；本地 `release/` 目录是打包输出。
 
@@ -22,20 +22,30 @@
 
 ## 使用便携版
 
-将 `release/OnKyou-0.17.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `OnKyou.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
+将 `release/OnKyou-0.18.0-portable-win-x64.zip` **完整解压**到可写目录，双击其中的 `OnKyou.exe`。无需安装 Node.js 或其他运行时。请保留旁边的 DLL、`resources` 和许可文件，不要从压缩包中直接启动。
 
 ## 安装版、升级与卸载
 
-运行 `release/OnKyou-0.17.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
+运行 `release/OnKyou-0.18.0-setup-win-x64.exe`，按中文向导完成安装。支持 Windows 10 2004 及以上的 x64 系统。程序仅为当前用户安装，无需管理员权限；默认开始菜单快捷方式，可选桌面快捷方式，并登记到 Windows「已安装的应用」。
 
 - 程序目录固定为 `%LOCALAPPDATA%\Programs\OnKyou`；应用数据固定为 `%LOCALAPPDATA%\OnKyou`。
-- 升级时直接运行新版安装程序即可，安装程序会自动优雅关闭正在运行的音境主窗口与后台同步服务（并在升级后自动恢复原后台同步状态），收藏、进度、封面和设置完整保留。同版本可修复，旧版不能覆盖新版。支持启动时自动检查 GitHub Releases 更新并一键下载、校验 SHA-256 后自动升级，整个更新过程零临时文件残留（可在偏好设置中开关自动检查或手动检查）。
+- 升级时直接运行新版安装程序即可，安装程序会自动优雅关闭正在运行的音境主窗口与后台同步服务（并在升级后自动恢复原后台同步状态），收藏、进度、封面和设置完整保留。同版本可修复，旧版不能覆盖新版。
 - 在 Windows 设置中卸载「音境 OnKyou」。卸载会删除本软件安装的文件、快捷方式、卸载注册项，以及带归属标记的专用数据目录（包含索引、收藏、进度、封面缓存、Chromium 缓存、日志）。原音声目录不参与清理。
 - 卸载会永久清除上述记录；如需备份，先退出音境并复制整个数据目录。不要将原始音声存入程序目录或专用数据目录。用户手动放入程序目录的未知文件不会被强制删除。
 - 检测到程序占用、目录联接或数据归属异常时会明确阻止操作，避免误删；正常卸载不主动保留应用配置。Windows 自身维护的执行历史、图标缓存等系统记录不在清理范围内。
 - 从便携版迁移：退出两个版本，将便携 `data` 文件夹内的内容复制到 `%LOCALAPPDATA%\OnKyou`。先启动安装版一次并退出，再合并旧数据，保留安装版生成的 `.onkyou-owned` 归属标记。不同版本的便携目录保持独立。
 
-两个 Windows 发行文件尚未数字签名，可下载 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v0.17.0/OnKyou-0.17.0-SHA256SUMS.txt) 核对文件完整性。
+两个 Windows 发行文件尚未数字签名，可下载 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v0.18.0/OnKyou-0.18.0-SHA256SUMS.txt) 核对文件完整性。
+
+## 应用更新
+
+Windows 打开「偏好设置」，Android 打开「设置」，在「应用更新」中点击「检查更新」。音境会在 [GitHub Releases](https://github.com/met-tk/OnKyou/releases) 查找适用于当前平台的正式版，显示版本号、更新说明和下载大小。
+
+- 选择「立即更新」后，音境会下载并校验对应的安装包。Windows 安装版和便携版会分别更新并重启。Android 会打开系统安装界面，请按提示确认安装。
+- 选择「稍后」会收起提示，仍可在设置里查看新版。选择「忽略此版本」会停止该版本的自动提醒，手动检查仍可更新。
+- 默认在启动时和前台使用期间每 6 小时检查一次。可关闭「自动检查更新」，退出应用后不会检查。
+
+**从 0.17.0 或更早的 Windows 便携版升级前**，请先将个人文件移出程序目录，保留原位的 `data` 文件夹。旧版更新器可能清除同目录下的其他文件。也可以将新 ZIP 解压到空目录，退出旧版后把备份的 `data` 复制到新版 `OnKyou.exe` 旁边。
 
 ## 开始收听
 
@@ -85,7 +95,7 @@
 
 开启服务后，同步服务会作为独立后台进程持续运行并随系统自动启动；关闭或退出音境软件后，手机仍可继续浏览与收听。仅在「偏好设置 - 手机同步」中关闭「后台常驻同步服务」开关后才会停止同步进程并断开连接（电脑休眠或断网时播放也会暂停）。在「手机收听」页可随时热切换监听网卡或撤销已配对设备。服务仅面向内网访问，使用 HTTPS、证书指纹钉扎与设备专属令牌；不会自动设置路由器端口转发或全局防火墙规则。
 
-Android 开发预览包见 `release/OnKyou-0.16.0-android-debug.apk`，校验值见同目录的 `OnKyou-0.16.0-android-debug-SHA256.txt`。手机端支持查看作品内的图片网格与全屏缩放灯箱、浏览 MP4 视频并在独立播放器界面播放；正在播放与作品详情界面展示可点击的社团与声优（CV）标签以便按社团/声优筛选音声库；正在播放与迷你播放器等长标题支持自适应滚动展示完整名称；展开音频播放页后点击封面可展开向上延伸的滚动字幕面板并点击台词定点跳转，点击底部桌面歌词按钮即可开启跨应用悬浮歌词（支持双源字幕同步、上下句跳转、字号与配色调节、锁定触摸穿透、通知栏解锁与后台防杀保护）；可在原生后台睡眠定时面板设置预设/自定义分钟或播完本曲后暂停，或跳转到所属作品定位当前音轨、循环切换顺序播放、单曲循环、列表循环与随机播放。音声库顶部的固定搜索栏可随时搜索，右侧按钮打开导航与播放列表抽屉；底部「设置」可查看连接状态、管理桌面歌词与后台保活权限、选择六种主题并切换单栏、双栏或三栏音声库视图。扫码组件内置于应用，不依赖 Google Play 服务。它使用开发签名，后续正式签名版无法直接覆盖升级；正式发布前还需在真实 Android 设备上完成局域网、扫码与后台播放验收。构建说明见 `mobile/README.md`。
+Android 开发预览包见 `release/OnKyou-0.18.0-android-debug.apk`，校验值见同目录的 `OnKyou-0.18.0-android-debug-SHA256.txt`。手机端支持查看作品内的图片网格与全屏缩放灯箱、浏览 MP4 视频并在独立播放器界面播放；正在播放与作品详情界面展示可点击的社团与声优（CV）标签以便按社团/声优筛选音声库；正在播放与迷你播放器等长标题支持自适应滚动展示完整名称；展开音频播放页后点击封面可展开向上延伸的滚动字幕面板并点击台词定点跳转，点击底部桌面歌词按钮即可开启跨应用悬浮歌词（支持双源字幕同步、上下句跳转、字号与配色调节、锁定触摸穿透、通知栏解锁与后台防杀保护）；可在原生后台睡眠定时面板设置预设/自定义分钟或播完本曲后暂停，或跳转到所属作品定位当前音轨、循环切换顺序播放、单曲循环、列表循环与随机播放。音声库顶部的固定搜索栏可随时搜索，右侧按钮打开导航与播放列表抽屉；底部「设置」可查看连接状态、管理桌面歌词与后台保活权限、选择六种主题并切换单栏、双栏或三栏音声库视图。扫码组件内置于应用，不依赖 Google Play 服务。它使用开发签名，后续正式签名版无法直接覆盖升级；正式发布前还需在真实 Android 设备上完成局域网、扫码与后台播放验收。构建说明见 `mobile/README.md`。
 
 | 音声库 | 正在播放（封面） | 正在播放（滚动字幕） | 主题与视图设置 |
 | :---: | :---: | :---: | :---: |
@@ -154,5 +164,7 @@ Windows x64 的 `npm test` 会编译并运行专注模式的离线测试。要�
 `npm run package` 构建带版本号的便携目录和 ZIP。`node scripts/setup-packaging.cjs` 下载校验过的 Portapps Inno Setup 7.1.0 便携包，仅解压到 `.tools/innosetup`；不运行任何工具安装器，不改全局 PATH。`npm run package:installer` 使用该编译器生成安装包与 SHA-256 清单；`npm run package:all` 顺序生成两种发行包。resedit / pe-library 仅用于给 EXE 写入音境图标与版本资源。发布包仅包含运行所需的 node-forge 依赖，不包含测试或已有用户数据。
 
 脚本先在 `release` 内暂存完整文件，再发布成品。所有清理操作限制在脚本明确创建的路径；如果现有便携目录含有 `data`，会停止覆盖，需先把整个旧便携目录移到 `release` 以外保存。`--check` 只检查脚本输出边界、入口、文档与许可证，不执行打包，也不代表应用已通过运行测试。
+
+双端同版发布时，先统一两端版本号并递增 Android 的 `versionCode`，更新 `CHANGELOG.md`。运行 `npm run test:updates` 检查双端界面。分别执行 `npm run package:all` 和 `npm --prefix mobile run android:debug` 后，运行 `npm run release:prepare`。将命令列出的五个附件一起上传到同一个正式 Release，包括三个程序包、合并的 SHA-256 校验文件和 `OnKyou-updates.json`。最后一项供 GitHub API 限流或无法连接时使用，客户端仍按当前平台筛选并校验安装包。更换任何程序包后都需要重新生成清单。
 
 第三方声明与研究参考见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。设计参考位于 [docs/design-target.png](docs/design-target.png)。

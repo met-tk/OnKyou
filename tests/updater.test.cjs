@@ -28,6 +28,18 @@ async function makeTempDir(t) {
 
 const sha256Hex = buf => crypto.createHash('sha256').update(buf).digest('hex');
 
+function windowsRelease(version, bytes = Buffer.from('test')) {
+  const name = `OnKyou-${version}-setup-win-x64.exe`;
+  return {
+    tag_name: `v${version}`,
+    html_url: `https://github.com/met-tk/OnKyou/releases/tag/v${version}`,
+    assets: [{
+      name, size: bytes.length, state: 'uploaded', digest: `sha256:${sha256Hex(bytes)}`,
+      browser_download_url: `https://github.com/met-tk/OnKyou/releases/download/v${version}/${name}`,
+    }],
+  };
+}
+
 test('parseSemver、compareSemver、安全域名与校验清单解析边界正确', () => {
   assert.deepEqual(parseSemver('v0.15.0'), [0, 15, 0]);
   assert.deepEqual(parseSemver('1.2.3'), [1, 2, 3]);
@@ -105,6 +117,210 @@ test('selectBestRelease 正确匹配安装版/便携版/开发版并跳过草稿
   assert.equal(devMatch.canAutoUpdate, false);
 
   assert.equal(selectBestRelease(releases, { currentVersion: '0.16.0', mode: 'installed' }), null);
+});
+
+test('仅选择本项目当前标签下可校验、已上传的对应 Windows 版本', () => {
+  const options = { currentVersion: '0.15.0', mode: 'installed' };
+  const release = windowsRelease('0.16.0');
+  const invalid = windowsRelease('0.18.0');
+  const asset = invalid.assets[0];
+  const skipped = [
+    { ...invalid, draft: true },
+    { ...invalid, prerelease: true },
+    { ...invalid, html_url: release.html_url },
+    { ...invalid, assets: [] },
+    { ...invalid, assets: [{ ...asset, state: 'starter' }] },
+    { ...invalid, assets: [{ ...asset, digest: 'sha256:1234' }] },
+    { ...invalid, assets: [{ ...asset, browser_download_url: asset.browser_download_url.replace('met-tk', 'other') }] },
+    { ...invalid, assets: [{ ...asset, browser_download_url: asset.browser_download_url.replace('v0.18', 'v0.16') }] },
+  ];
+  assert.equal(selectBestRelease([...skipped, release], options).latestVersion, '0.16.0');
+  assert.equal(selectBestRelease([release], { ...options, mode: 'portable' }), null);
+  assert.equal(selectBestRelease([{ ...invalid, assets: [] }], { ...options, mode: 'dev' }), null);
+  assert.equal(selectBestRelease([release, windowsRelease('0.17.0')], options).latestVersion, '0.17.0');
+});
+
+const fallbackUrl = 'https://github.com/met-tk/OnKyou/releases/latest/download/OnKyou-updates.json';
+const manifestUpdater = fetch => createUpdater({
+  currentVersion: '0.17.0', packaged: true, installed: true, fetch,
+});
+
+test('API 限流或连接中断时读取 Release 附件，仍按平台、版本和来源筛选', async () => {
+  const cdnUrl = 'https://release-assets.githubusercontent.com/example/manifest';
+  for (const failure of [403, 429, 'offline', 'broken stream']) {
+    const requests = [];
+    const updater = manifestUpdater(async (url, init) => {
+      requests.push(url);
+      assert.equal(init.redirect, 'manual');
+      if (url === fallbackUrl) return Response.redirect(cdnUrl);
+      if (url === cdnUrl) return Response.json([
+        { ...windowsRelease('0.20.0'), draft: true },
+        { ...windowsRelease('0.19.0'), assets: [] },
+        windowsRelease('0.18.0'),
+      ]);
+      if (failure === 'offline') throw new TypeError('fetch failed');
+      if (failure === 'broken stream') {
+        return new Response(new ReadableStream({ start(c) { c.error(new Error('connection reset')); } }));
+      }
+      return new Response(null, { status: failure });
+    });
+    const state = await updater.checkForUpdates();
+    assert.equal(state.phase, 'available');
+    assert.equal(state.update.latestVersion, '0.18.0');
+    assert.deepEqual(requests.slice(1), [fallbackUrl, cdnUrl]);
+  }
+  const current = manifestUpdater(async url => url === fallbackUrl
+    ? Response.json([windowsRelease('0.17.0')]) : new Response(null, { status: 403 }));
+  assert.equal((await current.checkForUpdates()).phase, 'up-to-date');
+});
+
+test('备用清单缺失、损坏、超限或无可信版本时仍报告原始 API 错误', async () => {
+  for (const fallback of [
+    new Response(null, { status: 404 }),
+    new Response('bad JSON'),
+    new Response('[]', { headers: { 'content-length': String(3 * 1024 * 1024) } }),
+    Response.json([]),
+    Response.json([{}]),
+    Response.json([{ ...windowsRelease('0.18.0'), html_url: 'https://github.com/other/project/releases/tag/v0.18.0' }]),
+    Response.redirect('https://example.org/untrusted'),
+  ]) {
+    const requests = [];
+    const updater = manifestUpdater(async url => {
+      requests.push(url);
+      return url === fallbackUrl ? fallback : new Response(null, { status: 429 });
+    });
+    const state = await updater.checkForUpdates();
+    assert.equal(state.phase, 'error');
+    assert.match(state.error, /HTTP 429/);
+    assert.deepEqual(requests.slice(1), [fallbackUrl]);
+  }
+});
+
+test('API 有正常结果、非限流 HTTP 错误或不安全响应时不访问备用源', async () => {
+  for (const [response, phase] of [
+    [Response.json([]), 'up-to-date'],
+    [Response.json([windowsRelease('0.18.0')]), 'available'],
+    [new Response(null, { status: 404 }), 'error'],
+    [new Response(null, { status: 500 }), 'error'],
+    [Response.redirect('https://example.org/untrusted'), 'error'],
+    [new Response('bad JSON'), 'error'],
+    [new Response('[]', { headers: { 'content-length': String(3 * 1024 * 1024) } }), 'error'],
+  ]) {
+    let requests = 0;
+    const updater = manifestUpdater(async () => { requests++; return response; });
+    assert.equal((await updater.checkForUpdates()).phase, phase);
+    assert.equal(requests, 1);
+  }
+});
+
+test('API 超时后备用源获得独立超时，关闭自动检查则不会发起备用请求', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let requests = 0;
+  const updater = manifestUpdater(async (url, { signal }) => {
+    requests++;
+    if (url === fallbackUrl) return Response.json([windowsRelease('0.18.0')]);
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  const checking = updater.checkForUpdates();
+  t.mock.timers.tick(20000);
+  assert.equal((await checking).phase, 'available');
+  assert.equal(requests, 2);
+  const background = updater.checkForUpdates({ silent: true });
+  updater.configureAutoCheck({ enabled: false });
+  assert.equal((await background).phase, 'available');
+  assert.equal(requests, 3);
+});
+
+test('使用 GitHub 自带 SHA-256 直接校验，下载失败可重试且不暴露安装地址', async t => {
+  const dataDir = await makeTempDir(t);
+  const bytes = Buffer.from('test-installer');
+  const release = windowsRelease('0.16.0', bytes);
+  let downloads = 0;
+  let installed = 0;
+  const updater = createUpdater({
+    dataDir, currentVersion: '0.15.0', packaged: true, installed: true,
+    fetch: async url => {
+      if (url.includes('api.github.com')) return Response.json([release]);
+      assert.equal(url, release.assets[0].browser_download_url);
+      return new Response(++downloads === 1 ? Buffer.from('corrupted') : bytes);
+    },
+    spawnInstaller: async () => { installed++; },
+  });
+  const state = await updater.checkForUpdates();
+  assert.equal(state.phase, 'available');
+  assert.equal(state.update.assetUrl, undefined);
+  assert.equal(state.update.sha256, undefined);
+  assert.match((await updater.startUpdate()).error, /SHA-256/);
+  assert.equal(installed, 0);
+  assert.equal((await updater.startUpdate()).phase, 'installing');
+  assert.equal(installed, 1);
+});
+
+test('自动检查按可见状态和实时开关调度，手动检查重置六小时间隔', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10000 });
+  const interval = 6 * 60 * 60 * 1000;
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  let requests = 0;
+  const updater = createUpdater({
+    currentVersion: '0.15.0', packaged: true, installed: true,
+    fetch: async () => { requests++; return Response.json([windowsRelease('0.16.0')]); },
+  });
+  t.after(() => updater.dispose());
+  updater.configureAutoCheck({ enabled: true });
+  await advance(interval);
+  assert.equal(requests, 0);
+  updater.configureAutoCheck({ visible: true });
+  await advance(2499);
+  assert.equal(requests, 0);
+  await advance(1);
+  assert.equal(updater.getState().phase, 'available');
+  assert.equal(requests, 1);
+  await advance(interval / 2);
+  await updater.checkForUpdates();
+  await advance(interval / 2);
+  assert.equal(requests, 2);
+  await advance(interval / 2);
+  assert.equal(requests, 3);
+  updater.configureAutoCheck({ visible: false });
+  await advance(interval * 2);
+  assert.equal(requests, 3);
+  updater.configureAutoCheck({ visible: true });
+  await advance(2500);
+  assert.equal(requests, 4);
+  updater.configureAutoCheck({ enabled: false });
+  await advance(interval * 2);
+  assert.equal(requests, 4);
+  await updater.checkForUpdates();
+  assert.equal(requests, 5);
+});
+
+test('关闭开关中止后台检查，静默失败保留已发现版本，手动检查明确报告异常响应', async () => {
+  let request = 0;
+  const updater = createUpdater({
+    currentVersion: '0.15.0', packaged: true, installed: true,
+    fetch: async (_, { signal }) => {
+      request++;
+      if (request === 1) return Response.json([windowsRelease('0.16.0')]);
+      if (request === 2) return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      });
+      return Response.json({ message: 'unexpected response' });
+    },
+  });
+  const available = await updater.checkForUpdates();
+  const checking = updater.checkForUpdates({ silent: true });
+  updater.configureAutoCheck({ enabled: false });
+  assert.deepEqual(await checking, available);
+  assert.deepEqual(await updater.checkForUpdates({ silent: true }), available);
+  const failed = await updater.checkForUpdates();
+  assert.equal(failed.phase, 'error');
+  assert.match(failed.error, /版本信息无效/);
+  assert.equal(failed.update, null);
 });
 
 test('createUpdater 安装版流式下载、进度回调、SHA-256 校验通过后启动升级并支持残留清理', async t => {
@@ -330,6 +546,9 @@ test('createUpdater 便携版校验版本、停守护进程、生成带两阶段
   assert.match(capturedScript, /\$swapping = \$false/);
   assert.match(capturedScript, /if \(\$swapping\)/);
   assert.match(capturedScript, /\$_\.Name -ine "data"/);
+  assert.doesNotMatch(capturedScript, /Get-ChildItem -LiteralPath \$appDir/);
+  assert.match(capturedScript, /foreach \(\$entry in \$packageEntries\)/);
+  assert.match(capturedScript, /foreach \(\$target in \$applied\)/);
   await assert.rejects(fs.access(path.join(dataDir, 'updates', 'OnKyou-0.16.0-portable-win-x64.zip')));
 });
 

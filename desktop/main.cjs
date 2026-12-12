@@ -93,7 +93,6 @@ function startMainProcess() {
   let lyricsDragSession = null;
   let library = null;
   let updater = null;
-  let autoUpdateTimer = null;
   let guiLock = null;
   let readyToQuit = false;
   let markGuiReady;
@@ -411,6 +410,12 @@ function startMainProcess() {
           },
         });
         mainWindow = win;
+        for (const event of ['show', 'restore']) {
+          win.on(event, () => updater.configureAutoCheck({ visible: true }));
+        }
+        for (const event of ['hide', 'minimize', 'closed']) {
+          win.on(event, () => updater.configureAutoCheck({ visible: false }));
+        }
         win.webContents.on('render-process-gone', () => {
           if (mainWindow === win) void audioFocus.set(false);
         });
@@ -689,6 +694,9 @@ function startMainProcess() {
     }));
     handle('saveSettings', async patch => {
       const updated = await library.saveSettings(patch);
+      if (patch && 'autoCheckUpdates' in patch) {
+        updater.configureAutoCheck({ enabled: !testMode && updated.autoCheckUpdates });
+      }
       if (patch && 'lanHost' in patch) void syncClient.notifyLibraryChanged();
       if (patch && 'theme' in patch) {
         latestLyricsPayload.theme = updated.theme;
@@ -857,7 +865,7 @@ function startMainProcess() {
       app.exit(0);
       return;
     }
-    void cleanupStaleUpdates(dataDir);
+    await cleanupStaleUpdates(dataDir);
     void audioFocus.recover();
 
     const electronFetch = createElectronFetch(net);
@@ -945,12 +953,7 @@ function startMainProcess() {
       applyLoginItem(true);
       void syncClient.ensureRunning({ host: syncDesiredHost() }).catch(console.error);
     }
-    if (!testMode && !startHidden && initialSettings.autoCheckUpdates !== false) {
-      autoUpdateTimer = setTimeout(() => {
-        autoUpdateTimer = null;
-        void updater.checkForUpdates({ silent: true });
-      }, 2500);
-    }
+    updater.configureAutoCheck({ enabled: !testMode && initialSettings.autoCheckUpdates !== false });
   }).catch(error => {
     readyToQuit = true;
     markGuiReady();
@@ -960,10 +963,6 @@ function startMainProcess() {
   });
 
   app.on('before-quit', event => {
-    if (autoUpdateTimer) {
-      clearTimeout(autoUpdateTimer);
-      autoUpdateTimer = null;
-    }
     updater?.dispose();
     closeLyricsWindow(true);
     if (readyToQuit) return;

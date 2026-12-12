@@ -7,7 +7,6 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
@@ -80,6 +79,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     private final AtomicReference<Call> activeUpdateCall = new AtomicReference<>();
     private volatile AppUpdater.UpdateInfo activeUpdateInfo;
     private volatile File pendingInstallApk;
+    private volatile boolean manualUpdateCheck;
     private volatile String updatePhase = "idle";
     private volatile long updateReceivedBytes = 0L;
     private volatile long updateTotalBytes = 0L;
@@ -626,27 +626,33 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     @PluginMethod public void checkForUpdates(PluginCall call) {
         boolean silent = Boolean.TRUE.equals(call.getBoolean("silent", false));
-        if ("checking".equals(updatePhase) || "downloading".equals(updatePhase)
+        if ("checking".equals(updatePhase)) {
+            // A manual request during the startup check should get its final result, including errors.
+            if (!silent) manualUpdateCheck = true;
+            updateIo.execute(() -> call.resolve(buildUpdateStateJson()));
+            return;
+        }
+        if ("downloading".equals(updatePhase)
                 || "verifying".equals(updatePhase) || "installing".equals(updatePhase)) {
             call.resolve(buildUpdateStateJson());
             return;
         }
+        manualUpdateCheck = !silent;
         emitUpdateState("checking", 0L, 0L, null, "");
         updateIo.execute(() -> {
             try {
-                AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(currentAppVersion(), activeUpdateCall);
-                if (found == null) {
-                    activeUpdateInfo = null;
-                    emitUpdateState("up-to-date", 0L, 0L, null, "");
-                } else {
-                    activeUpdateInfo = found;
-                    emitUpdateState("available", 0L, 0L, null, "");
+                AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(BuildConfig.VERSION_NAME, activeUpdateCall);
+                AppUpdater.UpdateInfo previous = activeUpdateInfo;
+                if (found == null || previous == null || !found.assetUrl.equals(previous.assetUrl)
+                        || found.assetSha256 == null || !found.assetSha256.equals(previous.assetSha256)) {
+                    pendingInstallApk = null;
                 }
+                activeUpdateInfo = found;
+                emitUpdateState(found == null ? "up-to-date" : "available", 0L, 0L, null, "");
                 handler.post(() -> call.resolve(buildUpdateStateJson()));
             } catch (Exception err) {
-                if (silent) {
-                    activeUpdateInfo = null;
-                    emitUpdateState("idle", 0L, 0L, null, "");
+                if (!manualUpdateCheck) {
+                    emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
                     handler.post(() -> call.resolve(buildUpdateStateJson()));
                 } else {
                     String msg = err.getMessage() != null && !err.getMessage().isEmpty()
@@ -674,6 +680,12 @@ public final class OnKyouMobilePlugin extends Plugin {
         final long gen = updateGeneration.incrementAndGet();
         final AtomicBoolean taskCancelled = new AtomicBoolean(false);
         activeUpdateCancelled = taskCancelled;
+        File verified = pendingInstallApk;
+        if (verified != null && verified.isFile()) {
+            emitUpdateState("installing", 0L, 0L, 100, "");
+            handler.post(() -> launchApkInstallerOrRequestPerm(call, verified, gen, taskCancelled));
+            return;
+        }
         pendingInstallApk = null;
         emitUpdateState("downloading", 0L, target.assetSize, 0, "");
         updateIo.execute(() -> {
@@ -687,7 +699,8 @@ public final class OnKyouMobilePlugin extends Plugin {
                         target,
                         (received, total, percent) -> {
                             if (gen == updateGeneration.get() && !taskCancelled.get()) {
-                                emitUpdateState("downloading", received, total, percent, "");
+                                emitUpdateState(Integer.valueOf(100).equals(percent) ? "verifying" : "downloading",
+                                        received, total, percent, "");
                             }
                         },
                         taskCancelled,
@@ -719,7 +732,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     @PluginMethod public void cancelUpdate(PluginCall call) {
-        if ("installing".equals(updatePhase)) {
+        if (!"downloading".equals(updatePhase) && !"verifying".equals(updatePhase)) {
             call.resolve(buildUpdateStateJson());
             return;
         }
@@ -735,13 +748,19 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private void launchApkInstallerOrRequestPerm(PluginCall call, File apk, long gen, AtomicBoolean taskCancelled) {
-        if (gen != updateGeneration.get() || taskCancelled.get() || apk == null || !apk.exists()) {
+        if (gen != updateGeneration.get() || taskCancelled.get()) {
+            call.resolve(buildUpdateStateJson());
+            return;
+        }
+        if (apk == null || !apk.isFile()) {
+            pendingInstallApk = null;
+            emitUpdateState("error", 0L, 0L, null, "安装包已被清理，请重新下载");
             call.resolve(buildUpdateStateJson());
             return;
         }
         Context ctx = getContext();
+        emitUpdateState("installing", 0L, 0L, 100, "");
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !ctx.getPackageManager().canRequestPackageInstalls()) {
-            emitUpdateState("installing", 0L, 0L, 100, "");
             try {
                 Intent permIntent = new Intent(
                         Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
@@ -749,8 +768,6 @@ public final class OnKyouMobilePlugin extends Plugin {
                 );
                 startActivityForResult(call, permIntent, "onInstallPermissionResult");
             } catch (Exception err) {
-                pendingInstallApk = null;
-                updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
                 emitUpdateState("error", 0L, 0L, null, "无法打开安装权限设置：" + err.getMessage());
                 call.resolve(buildUpdateStateJson());
             }
@@ -764,8 +781,6 @@ public final class OnKyouMobilePlugin extends Plugin {
             emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
             call.resolve(buildUpdateStateJson());
         } catch (Exception err) {
-            pendingInstallApk = null;
-            updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
             emitUpdateState("error", 0L, 0L, null, "无法启动系统安装程序：" + err.getMessage());
             call.resolve(buildUpdateStateJson());
         }
@@ -774,46 +789,21 @@ public final class OnKyouMobilePlugin extends Plugin {
     @ActivityCallback private void onInstallPermissionResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
         Context ctx = getContext();
-        File apk = pendingInstallApk;
         boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.getPackageManager().canRequestPackageInstalls();
-        if (granted && apk != null && apk.exists()) {
-            try {
-                Intent installIntent = AppUpdater.buildInstallIntent(ctx, apk);
-                Activity activity = getActivity();
-                if (activity != null) activity.startActivity(installIntent);
-                else ctx.startActivity(installIntent);
-                emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
-                call.resolve(buildUpdateStateJson());
-                return;
-            } catch (Exception err) {
-                pendingInstallApk = null;
-                updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
-                emitUpdateState("error", 0L, 0L, null, "无法启动系统安装程序：" + err.getMessage());
-                call.resolve(buildUpdateStateJson());
-                return;
-            }
+        if (granted) {
+            launchApkInstallerOrRequestPerm(call, pendingInstallApk, updateGeneration.get(), activeUpdateCancelled);
+            return;
         }
-        pendingInstallApk = null;
-        updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(ctx));
-        emitUpdateState("error", 0L, 0L, null, "未授予安装未知应用权限，无法启动安装器");
+        emitUpdateState("error", 0L, 0L, null, "请允许音境安装应用，返回后继续安装");
         call.resolve(buildUpdateStateJson());
-    }
-
-    private String currentAppVersion() {
-        try {
-            Context ctx = getContext();
-            PackageInfo info = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
-            if (info != null && info.versionName != null && !info.versionName.trim().isEmpty()) {
-                return info.versionName.trim();
-            }
-        } catch (Exception ignored) { }
-        return "0.16.0";
     }
 
     private JSObject buildUpdateStateJson() {
         JSObject obj = new JSObject();
         obj.put("phase", updatePhase);
-        obj.put("currentVersion", currentAppVersion());
+        obj.put("currentVersion", BuildConfig.VERSION_NAME);
+        File verified = pendingInstallApk;
+        obj.put("readyToInstall", verified != null && verified.isFile());
         obj.put("receivedBytes", updateReceivedBytes);
         obj.put("totalBytes", updateTotalBytes);
         obj.put("percent", updatePercent == null ? JSONObject.NULL : updatePercent);

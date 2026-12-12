@@ -2,12 +2,15 @@ package app.onkyou.mobile;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.SystemClock;
 import android.system.Os;
 import android.system.OsConstants;
 
 import androidx.core.content.FileProvider;
+import androidx.core.content.pm.PackageInfoCompat;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -19,8 +22,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -37,8 +38,9 @@ import okhttp3.Response;
 final class AppUpdater {
     static final String GITHUB_OWNER = "met-tk";
     static final String GITHUB_REPO = "OnKyou";
-    static final String RELEASES_API_URL = "https://api.github.com/repos/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases?per_page=10";
+    static final String RELEASES_API_URL = "https://api.github.com/repos/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases?per_page=30";
     static final String RELEASES_PAGE_PREFIX = "/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases";
+    static final String RELEASES_FALLBACK_URL = "https://github.com" + RELEASES_PAGE_PREFIX + "/latest/download/OnKyou-updates.json";
 
     private static final int MAX_REDIRECTS = 5;
     private static final long MAX_RELEASES_JSON_BYTES = 2L * 1024L * 1024L;
@@ -46,7 +48,7 @@ final class AppUpdater {
     private static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
     private static final long PROGRESS_THROTTLE_MS = 120L;
     private static final Pattern SEMVER_PATTERN = Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)$");
-    private static final Pattern ANDROID_APK_PATTERN = Pattern.compile("^OnKyou-[A-Za-z0-9._-]+-android[A-Za-z0-9._-]*\\.apk$");
+    private static final Pattern SHA256_DIGEST = Pattern.compile("^sha256:([0-9a-fA-F]{64})$");
     private static final Pattern SHA256_LINE_PATTERN = Pattern.compile("^([0-9a-fA-F]{64})\\s+\\*?(.+)$");
     private static final OkHttpClient HTTP_CLIENT = new OkHttpClient.Builder()
             .followRedirects(false)
@@ -70,6 +72,7 @@ final class AppUpdater {
         final long assetSize;
         final String assetUrl;
         final String checksumUrl;
+        final String assetSha256;
 
         UpdateInfo(
                 String currentVersion,
@@ -81,7 +84,8 @@ final class AppUpdater {
                 String assetName,
                 long assetSize,
                 String assetUrl,
-                String checksumUrl
+                String checksumUrl,
+                String assetSha256
         ) {
             this.currentVersion = currentVersion;
             this.latestVersion = latestVersion;
@@ -93,6 +97,7 @@ final class AppUpdater {
             this.assetSize = assetSize;
             this.assetUrl = assetUrl;
             this.checksumUrl = checksumUrl;
+            this.assetSha256 = assetSha256;
         }
     }
 
@@ -209,22 +214,28 @@ final class AppUpdater {
     static String summarizeReleaseNotes(String body) {
         if (body == null || body.trim().isEmpty()) return "";
         String[] lines = body.split("\\r?\\n");
-        List<String> kept = new ArrayList<>();
+        StringBuilder kept = new StringBuilder();
+        int count = 0;
         for (String raw : lines) {
             String line = raw
                     .replaceAll("[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f]", "")
                     .replaceAll("^\\s*#{1,6}\\s*", "")
                     .trim();
             if (line.isEmpty()) continue;
-            kept.add(line);
-            if (kept.size() >= 12) break;
+            if (count > 0) kept.append('\n');
+            kept.append(line);
+            if (++count >= 12 || kept.length() > 1200) break;
         }
-        String joined = String.join("\n", kept);
-        return joined.length() > 1200 ? joined.substring(0, 1199) + "…" : joined;
+        return kept.length() > 1200 ? kept.substring(0, 1199) + "…" : kept.toString();
     }
 
     private static OkHttpClient buildHttpClient() {
         return HTTP_CLIENT;
+    }
+
+    // Invalid responses are terminal. Only transport errors and GitHub rate limits allow a fallback.
+    private static final class InvalidResponse extends IOException {
+        InvalidResponse(String message) { super(message); }
     }
 
     private static Response executeWithRedirects(
@@ -250,10 +261,10 @@ final class AppUpdater {
                 String location = response.header("Location");
                 response.close();
                 if (location == null || location.trim().isEmpty()) {
-                    throw new IOException("更新重定向缺少目标地址");
+                    throw new InvalidResponse("更新重定向缺少目标地址");
                 }
                 HttpUrl resolved = HttpUrl.parse(current).resolve(location);
-                if (resolved == null) throw new IOException("更新重定向地址无效");
+                if (resolved == null) throw new InvalidResponse("更新重定向地址无效");
                 current = trustedUpdateUrl(resolved.toString());
                 continue;
             }
@@ -262,17 +273,17 @@ final class AppUpdater {
                 if (code == 403 || code == 429) {
                     throw new IOException("GitHub 接口请求受限 (HTTP " + code + ")");
                 }
-                throw new IOException("GitHub 更新检查失败 (HTTP " + code + ")");
+                throw new InvalidResponse("GitHub 更新检查失败 (HTTP " + code + ")");
             }
             return response;
         }
-        throw new IOException("更新重定向次数过多");
+        throw new InvalidResponse("更新重定向次数过多");
     }
 
     private static byte[] readLimitedBytes(Response response, long maxBytes) throws IOException {
         if (response.body() == null) return new byte[0];
         long contentLength = response.body().contentLength();
-        if (contentLength > maxBytes) throw new IOException("更新响应体积超出限制");
+        if (contentLength > maxBytes) throw new InvalidResponse("更新响应体积超出限制");
         try (InputStream in = response.body().byteStream();
              ByteArrayOutputStream out = new ByteArrayOutputStream()) {
             byte[] buf = new byte[16 * 1024];
@@ -280,7 +291,7 @@ final class AppUpdater {
             int read;
             while ((read = in.read(buf)) != -1) {
                 total += read;
-                if (total > maxBytes) throw new IOException("更新响应体积超出限制");
+                if (total > maxBytes) throw new InvalidResponse("更新响应体积超出限制");
                 out.write(buf, 0, read);
             }
             return out.toByteArray();
@@ -288,97 +299,93 @@ final class AppUpdater {
     }
 
     static UpdateInfo checkForUpdates(String currentVersion, AtomicReference<Call> activeCall) throws Exception {
-        int[] currentParsed = parseSemver(currentVersion);
-        if (currentParsed == null) {
-            throw new IllegalArgumentException("当前应用版本号格式无效");
-        }
-        String normalizedCurrent = currentParsed[0] + "." + currentParsed[1] + "." + currentParsed[2];
-        OkHttpClient client = buildHttpClient();
-        try (Response res = executeWithRedirects(
-                client,
-                RELEASES_API_URL,
-                "application/vnd.github+json",
-                "OnKyou-Android/" + normalizedCurrent,
-                activeCall
-        )) {
-            byte[] raw = readLimitedBytes(res, MAX_RELEASES_JSON_BYTES);
-            JSONArray releases = new JSONArray(new String(raw, StandardCharsets.UTF_8));
-            int[] bestParsed = null;
-            UpdateInfo bestInfo = null;
+        return checkForUpdates(currentVersion, activeCall, buildHttpClient());
+    }
 
-            for (int i = 0; i < releases.length(); i++) {
-                JSONObject rel = releases.optJSONObject(i);
-                if (rel == null || rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) {
-                    continue;
-                }
-                String tag = rel.optString("tag_name", "").trim();
-                int[] parsed = parseSemver(tag);
-                if (parsed == null || compareSemver(parsed, currentParsed) <= 0) continue;
-
-                String releaseUrl;
-                try {
-                    releaseUrl = trustedReleasePageUrl(rel.optString("html_url", ""));
-                } catch (Exception ignored) {
-                    continue;
-                }
-
-                String latestVersion = parsed[0] + "." + parsed[1] + "." + parsed[2];
-                JSONArray assets = rel.optJSONArray("assets");
-                if (assets == null) continue;
-
-                String apkName = null;
-                long apkSize = 0L;
-                String apkUrl = null;
-                String shaSpecificUrl = null;
-                String shaSumsUrl = null;
-                String specificSumName = "OnKyou-" + latestVersion + "-android-debug-SHA256.txt";
-                String sumsName = "OnKyou-" + latestVersion + "-SHA256SUMS.txt";
-
-                for (int j = 0; j < assets.length(); j++) {
-                    JSONObject asset = assets.optJSONObject(j);
-                    if (asset == null) continue;
-                    String name = asset.optString("name", "");
-                    String downloadUrl = asset.optString("browser_download_url", "");
-                    if (name.isEmpty() || downloadUrl.isEmpty()) continue;
-                    try {
-                        String trusted = trustedUpdateUrl(downloadUrl);
-                        if (apkName == null && ANDROID_APK_PATTERN.matcher(name).matches()) {
-                            apkName = name;
-                            apkSize = Math.max(0L, asset.optLong("size", 0L));
-                            apkUrl = trusted;
-                        } else if (specificSumName.equals(name)) {
-                            shaSpecificUrl = trusted;
-                        } else if (sumsName.equals(name)) {
-                            shaSumsUrl = trusted;
-                        }
-                    } catch (Exception ignored) {
-                        // Ignore untrusted URLs.
-                    }
-                }
-
-                String checksumUrl = shaSpecificUrl != null ? shaSpecificUrl : shaSumsUrl;
-                if (apkUrl == null || checksumUrl == null) continue;
-
-                if (bestParsed == null || compareSemver(parsed, bestParsed) > 0) {
-                    bestParsed = parsed;
-                    bestInfo = new UpdateInfo(
-                            normalizedCurrent,
-                            latestVersion,
-                            tag,
-                            releaseUrl,
-                            summarizeReleaseNotes(rel.optString("body", "")),
-                            rel.optString("published_at", ""),
-                            apkName,
-                            apkSize,
-                            apkUrl,
-                            checksumUrl
-                    );
-                }
+    static UpdateInfo checkForUpdates(String currentVersion, AtomicReference<Call> activeCall, OkHttpClient client) throws Exception {
+        try {
+            return selectUpdate(currentVersion, fetchReleases(client, RELEASES_API_URL, currentVersion, activeCall));
+        } catch (IOException apiError) {
+            Call request = activeCall == null ? null : activeCall.get();
+            if (apiError instanceof InvalidResponse || (activeCall != null && (request == null || request.isCanceled()))) {
+                throw apiError;
             }
-            return bestInfo;
+            try {
+                JSONArray manifest = fetchReleases(client, RELEASES_FALLBACK_URL, currentVersion, activeCall);
+                return selectUpdate(currentVersion, manifest, true);
+            } catch (Exception fallbackError) {
+                apiError.addSuppressed(fallbackError);
+                throw apiError;
+            }
         } finally {
             if (activeCall != null) activeCall.set(null);
         }
+    }
+
+    private static JSONArray fetchReleases(OkHttpClient client, String url, String version, AtomicReference<Call> activeCall) throws Exception {
+        String accept = RELEASES_API_URL.equals(url) ? "application/vnd.github+json" : "*/*";
+        try (Response res = executeWithRedirects(client, url, accept, "OnKyou-Android/" + version, activeCall)) {
+            return new JSONArray(new String(readLimitedBytes(res, MAX_RELEASES_JSON_BYTES), StandardCharsets.UTF_8));
+        }
+    }
+
+    static UpdateInfo selectUpdate(String currentVersion, JSONArray releases) {
+        return selectUpdate(currentVersion, releases, false);
+    }
+
+    private static UpdateInfo selectUpdate(String currentVersion, JSONArray releases, boolean requireAndroidRelease) {
+        int[] current = parseSemver(currentVersion);
+        if (current == null) throw new IllegalArgumentException("当前应用版本号格式无效");
+        int[] bestVersion = null;
+        UpdateInfo best = null;
+        for (int i = 0; i < releases.length(); i++) {
+            JSONObject rel = releases.optJSONObject(i);
+            if (rel == null || rel.optBoolean("draft") || rel.optBoolean("prerelease")) continue;
+            String tag = rel.optString("tag_name", "").trim();
+            int[] parsed = parseSemver(tag);
+            if (parsed == null || (bestVersion != null && compareSemver(parsed, bestVersion) <= 0)) continue;
+            String version = parsed[0] + "." + parsed[1] + "." + parsed[2];
+            String page = "https://github.com" + RELEASES_PAGE_PREFIX + "/tag/" + tag;
+            JSONArray assets = rel.optJSONArray("assets");
+            if (assets == null || !page.equals(rel.optString("html_url"))) continue;
+
+            // A Windows-only release may be newer. Match this build's Android channel and version.
+            String stem = "OnKyou-" + version;
+            String apkStem = stem + "-android" + (BuildConfig.DEBUG ? "-debug" : "-release");
+            JSONObject apk = findAsset(assets, tag, apkStem + ".apk");
+            if (apk == null) {
+                apkStem = stem + "-android";
+                apk = findAsset(assets, tag, apkStem + ".apk");
+            }
+            if (apk == null) continue;
+            long size = apk.optLong("size");
+            if (size < 0 || size > MAX_APK_BYTES) continue;
+            Matcher digest = SHA256_DIGEST.matcher(apk.optString("digest", ""));
+            String sha256 = digest.matches() ? digest.group(1).toLowerCase(Locale.ROOT) : null;
+            JSONObject sums = findAsset(assets, tag, apkStem + "-SHA256.txt");
+            if (sums == null) sums = findAsset(assets, tag, stem + "-SHA256SUMS.txt");
+            if (sha256 == null && sums == null) continue;
+
+            bestVersion = parsed;
+            best = new UpdateInfo(currentVersion, version, tag, page,
+                    summarizeReleaseNotes(rel.isNull("body") ? "" : rel.optString("body")),
+                    rel.optString("published_at", ""), apk.optString("name"), size,
+                    apk.optString("browser_download_url"),
+                    sums == null ? null : sums.optString("browser_download_url"), sha256);
+        }
+        if (requireAndroidRelease && best == null) throw new IllegalArgumentException("更新清单中缺少可验证的 Android 版本");
+        return bestVersion != null && compareSemver(bestVersion, current) > 0 ? best : null;
+    }
+
+    private static JSONObject findAsset(JSONArray assets, String tag, String name) {
+        String url = "https://github.com" + RELEASES_PAGE_PREFIX + "/download/" + tag + "/" + name;
+        for (int i = 0; i < assets.length(); i++) {
+            JSONObject asset = assets.optJSONObject(i);
+            if (asset != null && name.equals(asset.optString("name"))
+                    && "uploaded".equals(asset.optString("state", "uploaded"))
+                    && url.equals(asset.optString("browser_download_url"))) return asset;
+        }
+        return null;
     }
 
     static File downloadAndVerifyApk(
@@ -401,12 +408,14 @@ final class AppUpdater {
         try {
             if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
 
-            final String expectedSha;
-            try (Response sumRes = executeWithRedirects(client, info.checksumUrl, "*/*", userAgent, activeCall)) {
-                byte[] sumBytes = readLimitedBytes(sumRes, MAX_CHECKSUMS_BYTES);
-                expectedSha = parseSha256Sums(new String(sumBytes, StandardCharsets.UTF_8), info.assetName);
-                if (expectedSha == null) {
-                    throw new IOException("校验清单中缺少 APK 的 SHA-256 校验值");
+            String expectedSha = info.assetSha256;
+            if (expectedSha == null) {
+                try (Response sumRes = executeWithRedirects(client, info.checksumUrl, "*/*", userAgent, activeCall)) {
+                    byte[] sumBytes = readLimitedBytes(sumRes, MAX_CHECKSUMS_BYTES);
+                    expectedSha = parseSha256Sums(new String(sumBytes, StandardCharsets.UTF_8), info.assetName);
+                    if (expectedSha == null) {
+                        throw new IOException("校验清单中缺少 APK 的 SHA-256 校验值");
+                    }
                 }
             }
 
@@ -453,7 +462,7 @@ final class AppUpdater {
                         long now = SystemClock.elapsedRealtime();
                         if (progressCallback != null && now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
                             lastEmitMs = now;
-                            Integer pct = totalBytes > 0 ? Math.min(100, (int) Math.round((received * 100.0) / totalBytes)) : null;
+                            Integer pct = totalBytes > 0 ? Math.min(99, (int) Math.round((received * 100.0) / totalBytes)) : null;
                             progressCallback.onProgress(received, totalBytes, pct);
                         }
                     }
@@ -473,6 +482,14 @@ final class AppUpdater {
 
             if (!partFile.renameTo(finalFile)) {
                 throw new IOException("无法保存已校验的安装包");
+            }
+            PackageManager pm = context.getPackageManager();
+            PackageInfo apk = pm.getPackageArchiveInfo(finalFile.getPath(), 0);
+            PackageInfo installed = pm.getPackageInfo(context.getPackageName(), 0);
+            if (apk == null || !context.getPackageName().equals(apk.packageName)
+                    || !info.latestVersion.equals(apk.versionName)
+                    || PackageInfoCompat.getLongVersionCode(apk) <= PackageInfoCompat.getLongVersionCode(installed)) {
+                throw new SecurityException("安装包与当前应用或发布版本不匹配，请查看发布页");
             }
             success = true;
             return finalFile;

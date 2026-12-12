@@ -9,8 +9,9 @@ const { plainPath } = require('./storage.cjs');
 
 const GITHUB_OWNER = 'met-tk';
 const GITHUB_REPO = 'OnKyou';
-const RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=10`;
+const RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=30`;
 const RELEASES_PAGE_PREFIX = `/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
+const RELEASES_MANIFEST_URL = `https://github.com${RELEASES_PAGE_PREFIX}/latest/download/OnKyou-updates.json`;
 const MAX_RELEASES_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES = 256 * 1024;
 const MAX_UPDATE_ASSET_BYTES = 512 * 1024 * 1024;
@@ -18,8 +19,13 @@ const MAX_REDIRECTS = 5;
 const META_TIMEOUT_MS = 20000;
 const STREAM_STALL_TIMEOUT_MS = 45000;
 const PROGRESS_THROTTLE_MS = 120;
+const AUTO_CHECK_DELAY_MS = 2500;
+const AUTO_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
+
+// 只有连接中断、超时或限流才切换来源，格式、大小和信任校验错误直接报告。
+class GitHubUnavailableError extends Error {}
 
 function parseSemver(value) {
   if (typeof value !== 'string') return null;
@@ -116,6 +122,7 @@ function selectBestRelease(releases, { currentVersion, mode }) {
     let releaseUrl;
     try {
       releaseUrl = trustedReleasePageUrl(rel.html_url);
+      if (releaseUrl !== `https://github.com${RELEASES_PAGE_PREFIX}/tag/${tag}`) continue;
     } catch {
       continue;
     }
@@ -128,24 +135,24 @@ function selectBestRelease(releases, { currentVersion, mode }) {
     const checksumName = `OnKyou-${latestVersion}-SHA256SUMS.txt`;
 
     const findTrustedAsset = name => {
-      const asset = assets.find(item => item && item.name === name && typeof item.browser_download_url === 'string');
+      // 仅信任当前仓库与标签下的原始链接。GitHub CDN 域名仅用于后续重定向。
+      const url = `https://github.com${RELEASES_PAGE_PREFIX}/download/${tag}/${name}`;
+      const asset = assets.find(item => item?.name === name && item.browser_download_url === url
+        && (!item.state || item.state === 'uploaded'));
       if (!asset) return null;
-      try {
-        return {
-          name: asset.name,
-          size: Number.isFinite(asset.size) && asset.size > 0 ? asset.size : 0,
-          url: trustedUpdateUrl(asset.browser_download_url),
-        };
-      } catch {
-        return null;
-      }
+      return {
+        name,
+        size: Number.isSafeInteger(asset.size) && asset.size > 0 ? asset.size : 0,
+        url,
+        sha256: /^sha256:([0-9a-f]{64})$/i.exec(asset.digest)?.[1].toLowerCase(),
+      };
     };
 
     const primaryAsset = findTrustedAsset(expectedAssetName);
     const checksumAsset = findTrustedAsset(checksumName);
 
     if (mode === 'installed' || mode === 'portable') {
-      if (!primaryAsset || !checksumAsset) continue;
+      if (!primaryAsset || (!primaryAsset.sha256 && !checksumAsset)) continue;
       candidates.push({
         parsed,
         info: {
@@ -160,13 +167,13 @@ function selectBestRelease(releases, { currentVersion, mode }) {
           assetName: primaryAsset.name,
           assetSize: primaryAsset.size,
           assetUrl: primaryAsset.url,
-          checksumUrl: checksumAsset.url,
+          sha256: primaryAsset.sha256,
+          checksumUrl: checksumAsset?.url,
         },
       });
     } else {
       const fallbackAsset = primaryAsset || findTrustedAsset(`OnKyou-${latestVersion}-setup-win-x64.exe`);
-      const mobileOnly = assets.some(item => /-android/i.test(item?.name || '')) && !fallbackAsset;
-      if (mobileOnly) continue;
+      if (!fallbackAsset) continue;
       candidates.push({
         parsed,
         info: {
@@ -178,8 +185,8 @@ function selectBestRelease(releases, { currentVersion, mode }) {
           publishedAt: typeof rel.published_at === 'string' ? rel.published_at : '',
           mode: 'dev',
           canAutoUpdate: false,
-          assetName: fallbackAsset ? fallbackAsset.name : null,
-          assetSize: fallbackAsset ? fallbackAsset.size : 0,
+          assetName: fallbackAsset.name,
+          assetSize: fallbackAsset.size,
           assetUrl: null,
           checksumUrl: null,
         },
@@ -304,23 +311,32 @@ function buildPortableUpdaterScript() {
     '  if (-not $alive -and -not $locked) { break }',
     '  Start-Sleep -Milliseconds 100',
     '}',
+    'if ($alive -or $locked) { exit 1 }',
     'Start-Sleep -Milliseconds 350',
     'if (Test-Path -LiteralPath $rollbackDir) { Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue }',
     'New-Item -ItemType Directory -Path $rollbackDir -Force | Out-Null',
+    // 便携版可能与其他文件共用目录，只替换更新包中存在的项目。
+    '$packageEntries = @(Get-ChildItem -LiteralPath $newDir -Force | Where-Object { $_.Name -ine "data" })',
+    '$applied = @()',
     '$swapping = $false',
     'try {',
-    '  Get-ChildItem -LiteralPath $appDir -Force | Where-Object { $_.Name -ine "data" } | ForEach-Object {',
-    '    Move-Item -LiteralPath $_.FullName -Destination (Join-Path $rollbackDir $_.Name) -Force',
+    '  foreach ($entry in $packageEntries) {',
+    '    $target = Join-Path $appDir $entry.Name',
+    '    if (Test-Path -LiteralPath $target) {',
+    '      Move-Item -LiteralPath $target -Destination (Join-Path $rollbackDir $entry.Name) -Force',
+    '    }',
     '  }',
     '  $swapping = $true',
-    '  Get-ChildItem -LiteralPath $newDir -Force | Where-Object { $_.Name -ine "data" } | ForEach-Object {',
-    '    Move-Item -LiteralPath $_.FullName -Destination (Join-Path $appDir $_.Name) -Force',
+    '  foreach ($entry in $packageEntries) {',
+    '    $target = Join-Path $appDir $entry.Name',
+    '    Move-Item -LiteralPath $entry.FullName -Destination $target -Force',
+    '    $applied += $target',
     '  }',
     '  Remove-Item -LiteralPath $rollbackDir -Recurse -Force -ErrorAction SilentlyContinue',
     '  Remove-Item -LiteralPath (Join-Path $updatesDir "extracted") -Recurse -Force -ErrorAction SilentlyContinue',
     '} catch {',
     '  if ($swapping) {',
-    '    Get-ChildItem -LiteralPath $appDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ine "data" } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue',
+    '    foreach ($target in $applied) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue }',
     '  }',
     '  if (Test-Path -LiteralPath $rollbackDir) {',
     '    Get-ChildItem -LiteralPath $rollbackDir -Force -ErrorAction SilentlyContinue | ForEach-Object {',
@@ -399,6 +415,11 @@ function createUpdater(options = {}) {
   let activeOpId = 0;
   let activeTaskPromise = null;
   let cancelRequested = false;
+  let checkController = null;
+  let autoEnabled = false;
+  let windowVisible = false;
+  let autoTimer = null;
+  let nextCheckAt = 0;
   let state = {
     phase: 'idle',
     mode,
@@ -420,14 +441,20 @@ function createUpdater(options = {}) {
   async function requestWithRedirects(url, { accept = '*/*', signal } = {}) {
     let current = trustedUpdateUrl(url);
     for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
-      const response = await fetcher(current, {
-        redirect: 'manual',
-        signal,
-        headers: {
-          Accept: accept,
-          'User-Agent': `OnKyou/${currentVersion}`,
-        },
-      });
+      let response;
+      try {
+        response = await fetcher(current, {
+          redirect: 'manual',
+          signal,
+          headers: {
+            Accept: accept,
+            'User-Agent': `OnKyou/${currentVersion}`,
+          },
+        });
+      } catch (error) {
+        if (url !== RELEASES_API_URL || signal?.aborted) throw error;
+        throw new GitHubUnavailableError(error.message, { cause: error });
+      }
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         await response.body?.cancel();
         const location = response.headers.get('location');
@@ -437,9 +464,10 @@ function createUpdater(options = {}) {
       }
       if (!response.ok) {
         await response.body?.cancel();
-        throw new Error(response.status === 403 || response.status === 429
-          ? `GitHub 接口请求受限 (HTTP ${response.status})`
-          : `GitHub 更新检查失败 (HTTP ${response.status})`);
+        if (response.status === 403 || response.status === 429) {
+          throw new GitHubUnavailableError(`GitHub 接口请求受限 (HTTP ${response.status})`);
+        }
+        throw new Error(`GitHub 更新检查失败 (HTTP ${response.status})`);
       }
       return response;
     }
@@ -458,7 +486,9 @@ function createUpdater(options = {}) {
     let total = 0;
     try {
       while (true) {
-        const { done, value } = await reader.read();
+        const { done, value } = await reader.read().catch(error => {
+          throw new GitHubUnavailableError(error.message, { cause: error });
+        });
         if (done) break;
         total += value.length;
         if (total > maxBytes) throw new Error('更新响应体积超出限制。');
@@ -473,21 +503,80 @@ function createUpdater(options = {}) {
     return Buffer.concat(chunks);
   }
 
+  async function readReleaseList(url, signal) {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(new GitHubUnavailableError('检查更新超时')), META_TIMEOUT_MS);
+    const requestSignal = AbortSignal.any([signal, timeout.signal]);
+    try {
+      const response = await requestWithRedirects(url, {
+        accept: url === RELEASES_API_URL ? 'application/vnd.github+json' : '*/*',
+        signal: requestSignal,
+      });
+      const bytes = await readResponseBuffer(response, MAX_RELEASES_JSON_BYTES);
+      requestSignal.throwIfAborted();
+      let releases;
+      try { releases = JSON.parse(bytes.toString('utf8')); } catch { /* 统一处理无效响应 */ }
+      if (!Array.isArray(releases)) throw new Error('GitHub 返回的版本信息无效，请稍后重试。');
+      return releases;
+    } catch (error) {
+      requestSignal.throwIfAborted();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function findUpdate(signal) {
+    try {
+      const releases = await readReleaseList(RELEASES_API_URL, signal);
+      return selectBestRelease(releases, { currentVersion, mode });
+    } catch (apiError) {
+      if (!(apiError instanceof GitHubUnavailableError) || signal.aborted) throw apiError;
+      try {
+        const releases = await readReleaseList(RELEASES_MANIFEST_URL, signal);
+        // 清单必须至少包含当前平台的一个可信版本，才能据此判定“已是最新”。
+        const best = selectBestRelease(releases, { currentVersion, mode });
+        if (best || selectBestRelease(releases, { currentVersion: '0.0.0', mode })) return best;
+      } catch {
+        signal.throwIfAborted();
+      }
+      throw apiError;
+    }
+  }
+
+  function scheduleAutoCheck() {
+    clearTimeout(autoTimer);
+    autoTimer = null;
+    if (!autoEnabled || !windowVisible) return;
+    // 用绝对时间记录下次检查，恢复窗口时只补查已到期的任务。
+    const delay = Math.max(AUTO_CHECK_DELAY_MS, Math.min(AUTO_CHECK_INTERVAL_MS, nextCheckAt - Date.now()));
+    autoTimer = setTimeout(() => void checkForUpdates({ silent: true }), delay);
+  }
+
+  function configureAutoCheck({ enabled = autoEnabled, visible = windowVisible }) {
+    autoEnabled = enabled;
+    windowVisible = visible;
+    if (!autoEnabled) nextCheckAt = 0;
+    if ((!autoEnabled || !windowVisible) && checkController?.silent) {
+      checkController.controller.abort();
+      nextCheckAt = 0;
+    }
+    scheduleAutoCheck();
+  }
+
   async function checkForUpdates({ silent = false } = {}) {
+    nextCheckAt = Date.now() + AUTO_CHECK_INTERVAL_MS;
+    scheduleAutoCheck();
     if (['checking', 'downloading', 'verifying', 'extracting', 'installing'].includes(state.phase)) {
       return getState();
     }
-    emitState({ phase: 'checking', error: '', receivedBytes: 0, totalBytes: 0, percent: null });
+    const previous = getState();
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new DOMException('检查更新超时', 'TimeoutError')), META_TIMEOUT_MS);
+    checkController = { controller, silent };
+    emitState({ phase: 'checking', error: '', receivedBytes: 0, totalBytes: 0, percent: null });
     try {
-      const response = await requestWithRedirects(RELEASES_API_URL, {
-        accept: 'application/vnd.github+json',
-        signal: controller.signal,
-      });
-      const bytes = await readResponseBuffer(response, MAX_RELEASES_JSON_BYTES);
-      const releases = JSON.parse(bytes.toString('utf8'));
-      const best = selectBestRelease(releases, { currentVersion, mode });
+      const best = await findUpdate(controller.signal);
+      controller.signal.throwIfAborted();
       if (!best) {
         activeInfo = null;
         return emitState({ phase: 'up-to-date', update: null, error: '', receivedBytes: 0, totalBytes: 0, percent: null });
@@ -495,15 +584,16 @@ function createUpdater(options = {}) {
       activeInfo = best;
       return emitState({ phase: 'available', update: publicReleaseInfo(best), error: '', receivedBytes: 0, totalBytes: 0, percent: null });
     } catch (error) {
-      const message = error?.message || '检查更新失败。';
+      if (silent && controller.signal.reason?.name === 'AbortError') return emitState(previous);
+      const message = /^(?:net::|fetch failed)/i.test(error?.message)
+        ? '无法连接 GitHub，请检查网络后重试。'
+        : error?.message || '检查更新失败。';
       try { logError(`[updater] checkForUpdates failed: ${message}`); } catch { /* ignore */ }
-      if (silent) {
-        activeInfo = null;
-        return emitState({ phase: 'idle', update: null, error: '', receivedBytes: 0, totalBytes: 0, percent: null });
-      }
-      return emitState({ phase: 'error', error: message });
+      if (silent) return emitState(previous);
+      activeInfo = null;
+      return emitState({ phase: 'error', update: null, error: message });
     } finally {
-      clearTimeout(timer);
+      checkController = null;
     }
   }
 
@@ -513,6 +603,7 @@ function createUpdater(options = {}) {
     plainPath(dataDir);
     await fsp.mkdir(updatesDir, { recursive: true });
     plainPath(updatesDir);
+    if (opId !== activeOpId) throw new Error('用户取消更新');
 
     const controller = new AbortController();
     activeAbort = controller;
@@ -525,11 +616,14 @@ function createUpdater(options = {}) {
     };
 
     try {
-      armStall();
-      const sumRes = await requestWithRedirects(info.checksumUrl, { signal: controller.signal });
-      const sumBytes = await readResponseBuffer(sumRes, MAX_CHECKSUMS_BYTES);
-      const expectedSha = parseSha256Sums(sumBytes.toString('utf8'), info.assetName);
-      if (!expectedSha) throw new Error('校验清单中缺少对应安装包的 SHA-256 校验值。');
+      let expectedSha = info.sha256;
+      if (!expectedSha) {
+        armStall();
+        const sumRes = await requestWithRedirects(info.checksumUrl, { signal: controller.signal });
+        const sumBytes = await readResponseBuffer(sumRes, MAX_CHECKSUMS_BYTES);
+        expectedSha = parseSha256Sums(sumBytes.toString('utf8'), info.assetName);
+        if (!expectedSha) throw new Error('校验清单中缺少对应安装包的 SHA-256 校验值。');
+      }
 
       armStall();
       const assetRes = await requestWithRedirects(info.assetUrl, { signal: controller.signal });
@@ -770,10 +864,14 @@ function createUpdater(options = {}) {
 
   return {
     getState,
+    configureAutoCheck,
     checkForUpdates,
     startUpdate,
     cancelUpdate,
     dispose() {
+      autoEnabled = false;
+      clearTimeout(autoTimer);
+      checkController?.controller.abort();
       if (activeAbort && !['extracting', 'installing'].includes(state.phase)) {
         activeAbort.abort(Object.assign(new Error('应用退出'), { name: 'AbortError' }));
         activeAbort = null;

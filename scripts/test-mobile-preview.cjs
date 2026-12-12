@@ -216,7 +216,7 @@ async function ready() {
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('heading', { name: '外观主题' }).waitFor();
       assert.equal(await page.locator('.theme-choice').count(), 6);
-      assert.match(await page.locator('.settings-version').innerText(), /版本 0\.16\.0/);
+      assert((await page.locator('.settings-version').innerText()).includes(`版本 ${require('../mobile/package.json').version}`));
       const creatorLink = page.getByRole('link', { name: 'AI-driven by Taketo', exact: true });
       assert.equal(await creatorLink.getAttribute('href'), 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0');
       await creatorLink.click();
