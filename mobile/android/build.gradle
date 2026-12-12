@@ -24,6 +24,9 @@ allprojects {
     }
 }
 
+// Keep Capacitor's .transforms out of deeply nested node_modules on Windows.
+project(':capacitor-android').layout.buildDirectory.set(layout.buildDirectory.dir('cap'))
+
 task clean(type: Delete) {
     delete rootProject.buildDir
 }
