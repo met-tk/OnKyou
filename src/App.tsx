@@ -35,7 +35,7 @@ const setBoundedCache = <K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) =
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 const playbackRateOptions = [.5, .75, 1, 1.25, 1.5, 2].map(rate => ({ value: String(rate), label: rate + '×' }));
 function IconButton({ label, children, active, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode; active?: boolean }) {
-  return <button {...props} title={label} aria-label={label} className={`icon-button ${active ? 'active' : ''} ${props.className || ''}`}>{children}</button>;
+  return <button {...props} title={props.title ?? label} aria-label={label} className={`icon-button ${active ? 'active' : ''} ${props.className || ''}`}>{children}</button>;
 }
 function CoverImage({ src, alt }: { src: string; alt: string }) {
   const [broken, setBroken] = useState(false), [loaded, setLoaded] = useState(false);
@@ -50,13 +50,34 @@ function Cover({ work, className = '' }: { work: Work; className?: string }) {
 function SeekBar({ player }: { player: Player }) {
   return <div className="seek-row"><span>{timeLabel(player.position)}</span><input aria-label="播放进度" type="range" min="0" max={player.duration || 1} step=".1" value={Math.min(player.position, player.duration || 0)} disabled={!player.duration} onChange={e => player.seek(Number(e.target.value))} style={{ '--progress': `${player.duration ? player.position / player.duration * 100 : 0}%` } as CSSProperties} /><span>{timeLabel(player.duration)}</span></div>;
 }
+const seekShortcuts = [
+  { key: 'ArrowLeft', hint: '←', seconds: -15 },
+  { key: 'A', hint: 'A', seconds: -5 },
+  { key: 'D', hint: 'D', seconds: 5 },
+  { key: 'ArrowRight', hint: '→', seconds: 15 },
+];
 function Transport({ player, large = false }: { player: Player; large?: boolean }) {
+  const seekButton = ({ key, hint, seconds }: typeof seekShortcuts[number]) => {
+    const amount = Math.abs(seconds);
+    const label = `${seconds < 0 ? '后退' : '前进'} ${amount} 秒`;
+    return <IconButton key={key} label={label} title={`${label} (${hint})`} aria-keyshortcuts={key}
+      disabled={!player.duration} onClick={() => player.seekBy(seconds)}>
+      <svg aria-hidden="true" width={large ? 25 : 22} height={large ? 25 : 22} viewBox="0 0 24 24" fill="none">
+        <path d="M5 7.6A8.8 8.8 0 1 0 12 4.2h-1.5M13.3 1.4l-2.8 2.8L13.3 7"
+          transform={seconds > 0 ? 'translate(24 0) scale(-1 1)' : undefined}
+          stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" />
+        <text x="12" y="16.7" fill="currentColor" textAnchor="middle" fontSize="9.5" fontWeight="600">{amount}</text>
+      </svg>
+    </IconButton>;
+  };
   return <div className={`transport ${large ? 'transport-large' : ''}`}>
+    {seekShortcuts.slice(0, 2).map(seekButton)}
     <IconButton label={player.settings.shuffle ? '关闭随机播放' : '随机播放'} active={player.settings.shuffle} onClick={() => player.patchSettings({ shuffle: !player.settings.shuffle })}><Shuffle size={17} /></IconButton>
     <IconButton label="上一首" disabled={!player.work} onClick={() => player.next(-1)}><SkipBack size={21} fill="currentColor" /></IconButton>
     <button className="play-button" aria-label={player.playing ? '暂停' : '播放'} disabled={!player.work} onClick={player.toggle}>{player.playing ? <Pause size={large ? 28 : 21} fill="currentColor" /> : <Play size={large ? 28 : 21} fill="currentColor" />}</button>
     <IconButton label="下一首" disabled={!player.work} onClick={() => player.next()}><SkipForward size={21} fill="currentColor" /></IconButton>
     <IconButton label={`循环模式：${{ off: '关闭', all: '列表循环', one: '单曲循环' }[player.settings.repeat]}`} active={player.settings.repeat !== 'off'} onClick={() => player.patchSettings({ repeat: player.settings.repeat === 'off' ? 'all' : player.settings.repeat === 'all' ? 'one' : 'off' })}>{player.settings.repeat === 'one' ? <Repeat1 size={18} /> : <Repeat size={18} />}</IconButton>
+    {seekShortcuts.slice(2).map(seekButton)}
   </div>;
 }
 
@@ -257,8 +278,9 @@ export default function App() {
   }, [goSideHistory, modalOpen]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
-      if (modalOpen) return;
-      const tag = (event.target as HTMLElement).tagName;
+      if (modalOpen || event.defaultPrevented || event.isComposing || !(event.target instanceof HTMLElement)) return;
+      const target = event.target;
+      const tag = target.tagName;
       if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); goHistory(event.key === 'ArrowLeft' ? 'back' : 'forward'); }
       if (event.key === 'BrowserBack' || event.key === 'BrowserForward') { event.preventDefault(); if (!modalOpen) goSideHistory(event.key === 'BrowserBack' ? 'back' : 'forward'); }
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPage({ view: 'all', selected: null, playlistId: null }); searchRef.current?.focus(); }
@@ -267,10 +289,18 @@ export default function App() {
         if (focus && focusSubtitle) { setFocusSubtitle(false); return; }
         setFocus(false); setFocusSubtitle(false); setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set());
       }
-      if (event.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag) && !(event.target as HTMLElement).isContentEditable) { event.preventDefault(); player.toggle(); }
+      if (event.code === 'Space' && !['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON'].includes(tag) && !target.isContentEditable) { event.preventDefault(); player.toggle(); }
+      if (!player.duration || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
+      const shortcut = seekShortcuts.find(item => item.key === key);
+      if (!shortcut || target.isContentEditable) return;
+      if (target.matches('input, textarea, select') && !target.matches('.seek-row input')) return;
+      if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+      event.preventDefault();
+      player.seekBy(shortcut.seconds);
     };
     window.addEventListener('keydown', keydown); return () => window.removeEventListener('keydown', keydown);
-  }, [player.toggle, goHistory, goSideHistory, openPage, modalOpen, focus, focusSubtitle, inLibraryCollection, applyLibraryZoom]);
+  }, [player.toggle, player.seekBy, player.duration, goHistory, goSideHistory, openPage, modalOpen, focus, focusSubtitle, inLibraryCollection, applyLibraryZoom]);
   const run = async (label: string, action: () => Promise<unknown>) => {
     if (busy) return; setBusy(label);
     try { await action(); } catch (error) { notify(error instanceof Error ? error.message : String(error)); } finally { setBusy(''); }
@@ -567,7 +597,7 @@ export default function App() {
             onCheck={() => void manualCheckUpdate()}
             onView={() => setUpdateDialogOpen(true)}
           />}
-          <h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p>快捷键：<kbd>Space</kbd> 播放 / 暂停　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> 后退　<kbd>Alt →</kbd> 前进　<kbd>Esc</kbd> 退出字幕或专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
+          <h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p><kbd>Space</kbd> 播放 / 暂停　<kbd>A</kbd> / <kbd>D</kbd> 后退 / 前进 5 秒　<kbd>←</kbd> / <kbd>→</kbd> 后退 / 前进 15 秒　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> / <kbd>Alt →</kbd> 浏览历史　<kbd>Esc</kbd> 退出字幕或专注模式。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
           <div className="section-heading">
             <div>
               <h1>{view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '我的音声库', recent: '最近收听', favorites: '我的收藏', sources: '', mobile: '', settings: '' }[view]}</h1>

@@ -132,7 +132,15 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
   }, [sleepMode, sleepUntil]);
   const patchSettings = (patch: Partial<Settings>) => { setSettings(s => ({ ...s, ...patch })); void api?.saveSettings(patch).catch(error => onError(error.message)); };
   const toggle = () => { const element = audio.current!; if (!element.src) return; if (element.paused) void element.play().catch(() => onError('无法播放此音轨，请重新选择文件。')); else element.pause(); };
-  const seek = (value: number) => { if (Number.isFinite(value) && duration) { audio.current!.currentTime = Math.max(0, Math.min(duration, value)); setPosition(value); savePosition(); } };
+  const seek = (value: number) => {
+    if (!Number.isFinite(value) || !duration) return;
+    const target = Math.max(0, Math.min(duration, value));
+    audio.current!.currentTime = target;
+    setPosition(target);
+    savePosition();
+  };
+  // Read the live position so consecutive jumps also work between timeupdate events.
+  const seekBy = (seconds: number) => seek(audio.current!.currentTime + seconds);
   const stop = () => { savePosition(); audio.current!.pause(); audio.current!.removeAttribute('src'); audio.current!.load(); setWork(null); setQueue([]); setDuration(0); setPosition(0); };
   useEffect(() => {
     if (!('mediaSession' in navigator) || !work) return;
@@ -144,7 +152,7 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
     return () => { ['play', 'pause', 'previoustrack', 'nexttrack'].forEach(action => navigator.mediaSession.setActionHandler(action as MediaSessionAction, null)); };
   }, [work, index, queue]);
   return {
-    work, queue, index, playing, position, duration, settings, start, next, toggle, seek, patchSettings, stop,
+    work, queue, index, playing, position, duration, settings, start, next, toggle, seek, seekBy, patchSettings, stop,
     sleepMode, sleepRemaining, sleepRemainingMs, sleepUntil,
     setSleep: (minutes: number) => {
       const safe = Math.floor(minutes);

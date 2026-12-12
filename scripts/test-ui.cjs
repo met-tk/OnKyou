@@ -17,6 +17,7 @@ const appDataDir = path.join(runDir, 'app-data');
 const syncClient = new SyncDaemonClient({ dataDir: appDataDir });
 const fixtureRoot = path.join(runDir, 'fixture-library');
 const workDir = path.join(fixtureRoot, 'RJ123456 安静的测试音声');
+const trackDuration = 45; // Long enough to test both skip lengths without hitting an endpoint.
 const report = { checks: [], pageErrors: [], consoleErrors: [], blockedNetwork: [], screenshots: [] };
 let app, page;
 
@@ -43,7 +44,7 @@ function httpsRequest(port, pathname, { method = 'GET', token, body } = {}) {
 }
 
 function wav(frequency) {
-  const rate = 22050, samples = rate * 15, buffer = Buffer.alloc(44 + samples * 2);
+  const rate = 22050, samples = rate * trackDuration, buffer = Buffer.alloc(44 + samples * 2);
   buffer.write('RIFF', 0); buffer.writeUInt32LE(buffer.length - 8, 4); buffer.write('WAVEfmt ', 8);
   buffer.writeUInt32LE(16, 16); buffer.writeUInt16LE(1, 20); buffer.writeUInt16LE(1, 22);
   buffer.writeUInt32LE(rate, 24); buffer.writeUInt32LE(rate * 2, 28); buffer.writeUInt16LE(2, 32); buffer.writeUInt16LE(16, 34);
@@ -94,6 +95,19 @@ async function noOverflow(selector = '.app') {
   assert(metrics.scroll <= metrics.width + 1, `${selector} overflows: ${JSON.stringify(metrics)}`);
   const documentMetrics = await page.evaluate(() => ({ width: innerWidth, scroll: document.documentElement.scrollWidth }));
   assert(documentMetrics.scroll <= documentMetrics.width + 1, `document overflows: ${JSON.stringify(documentMetrics)}`);
+}
+async function checkSeekLayout(selector) {
+  await noOverflow(selector);
+  const controls = page.locator(selector);
+  const box = name => controls.getByRole('button', { name, exact: true }).boundingBox();
+  const shuffle = await box('随机播放');
+  const repeat = await box(/^循环模式/);
+  for (const seconds of [5, 15]) {
+    const back = await box(`后退 ${seconds} 秒`);
+    const forward = await box(`前进 ${seconds} 秒`);
+    assert(back && back.x + back.width <= shuffle.x + 1, `${selector} back ${seconds}s must fit left of shuffle`);
+    assert(forward && forward.x >= repeat.x + repeat.width - 1, `${selector} forward ${seconds}s must fit right of repeat`);
+  }
 }
 
 (async () => {
@@ -297,12 +311,64 @@ async function noOverflow(selector = '.app') {
   });
   await check('audio decoding, real playback time, pause and seek', async () => {
     await page.getByRole('button', { name: '播放作品', exact: true }).click();
-    await poll(audioState, state => state?.duration === 15 && state.time > .4 && !state.paused, 'WAV must play');
+    await poll(audioState, state => state?.duration === trackDuration && state.time > .4 && !state.paused, 'WAV must play');
     await page.locator('.player-bar').getByRole('button', { name: '暂停', exact: true }).click();
     await range(page.locator('.player-bar').getByRole('slider', { name: '播放进度' }), 6.5);
     await poll(audioState, state => state?.paused && Math.abs(state.time - 6.5) < .1, 'seek while paused');
     await page.locator('.player-bar').getByRole('button', { name: '播放', exact: true }).click();
     await poll(audioState, state => state?.time > 6.8 && !state.paused, 'play after seek');
+  });
+  await check('5s and 15s skips preserve the current track and playback state', async () => {
+    const bar = page.locator('.player-bar');
+    const button = name => bar.getByRole('button', { name, exact: true });
+    const progress = bar.getByRole('slider', { name: '播放进度' });
+    const start = await audioState();
+    await button('前进 5 秒').click();
+    await poll(audioState, s => !s.paused && s.src === start.src && s.time >= start.time + 4.9, 'skip while playing');
+    await button('暂停').click();
+    const pausedAt = async (time, action) => {
+      await poll(audioState, s => s.paused && s.src === start.src && Math.abs(s.time - time) < .1, action);
+      await poll(() => progress.inputValue(), value => Math.abs(Number(value) - time) < .1, action + ' progress');
+    };
+    await range(progress, 6.5);
+    await pausedAt(6.5, 'initial position');
+    for (const [name, time] of [['前进 5 秒', 11.5], ['前进 15 秒', 26.5], ['后退 5 秒', 21.5], ['后退 15 秒', 6.5]]) {
+      await button(name).click();
+      await pausedAt(time, name);
+    }
+    await page.evaluate(() => document.activeElement.blur());
+    for (const [key, time] of [['d', 11.5], ['ArrowRight', 26.5], ['a', 21.5], ['ArrowLeft', 6.5], ['ArrowLeft', 0]]) {
+      await page.keyboard.press(key);
+      await pausedAt(time, key);
+    }
+    await progress.press('ArrowRight');
+    await pausedAt(15, 'seek bar uses the 15s shortcut instead of its native step');
+    await progress.press('a');
+    await pausedAt(10, '5s shortcut with seek bar focused');
+    await range(progress, trackDuration - 2);
+    await button('前进 15 秒').click();
+    await pausedAt(trackDuration, 'clamp to end without starting the next track');
+    await button('后退 5 秒').click();
+    await pausedAt(trackDuration - 5, 'seek back from the end');
+  });
+  await check('seek shortcuts leave text editing and volume arrows intact', async () => {
+    const bar = page.locator('.player-bar');
+    await range(bar.getByRole('slider', { name: '播放进度' }), 20);
+    const search = page.getByRole('textbox', { name: '搜索音声库' });
+    await search.fill('');
+    for (const key of ['a', 'd', 'ArrowLeft', 'ArrowRight']) {
+      await search.press(key);
+      assert(Math.abs((await audioState()).time - 20) < .1, 'search must retain ' + key);
+    }
+    assert.equal(await search.inputValue(), 'ad');
+    await search.fill('');
+    const volume = bar.getByRole('slider', { name: '音量', exact: true });
+    const initial = await volume.inputValue();
+    await volume.press(Number(initial) > 0 ? 'ArrowLeft' : 'ArrowRight');
+    assert.notEqual(await volume.inputValue(), initial, 'native volume adjustment');
+    assert(Math.abs((await audioState()).time - 20) < .1, 'volume arrows must not seek');
+    await range(volume, initial);
+    await bar.getByRole('button', { name: '播放', exact: true }).click();
   });
   await check('next track, queue, rate, volume, repeat and timer', async () => {
     await page.locator('.player-bar').getByRole('button', { name: '下一首', exact: true }).click();
@@ -347,8 +413,10 @@ async function noOverflow(selector = '.app') {
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 700));
     await page.waitForFunction(() => innerWidth <= 1000 && innerHeight <= 720);
     report.minimumViewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, scale: devicePixelRatio }));
+    await checkSeekLayout('.focus-player .transport');
     await noOverflow('.focus-player'); await snapshot('narrow-focus.png');
     await page.keyboard.press('Escape'); await noOverflow(); await snapshot('narrow.png');
+    await checkSeekLayout('.player-bar .transport');
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 960));
   });
   await check('six gentle light and dark appearances', async () => {
@@ -370,7 +438,8 @@ async function noOverflow(selector = '.app') {
   await check('persist non-null progress before restart', async () => {
     const pause = page.locator('.player-bar').getByRole('button', { name: '暂停', exact: true });
     if (await pause.count()) await pause.click();
-    await range(page.locator('.player-bar').getByRole('slider', { name: '播放进度' }), 7.3);
+    await range(page.locator('.player-bar').getByRole('slider', { name: '播放进度' }), 2.3);
+    await page.locator('.player-bar').getByRole('button', { name: '前进 5 秒', exact: true }).click();
     saved = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.settings.playback && Math.abs(library.settings.playback.currentTime - 7.3) < .1, 'saved playback');
     assert.equal(saved.settings.playback.workId, work.id); assert.match(saved.settings.playback.trackPath, /03/);
     assert.equal(saved.works[0].favorite, true);
@@ -384,7 +453,7 @@ async function noOverflow(selector = '.app') {
     assert.deepEqual(restored.playlists[0].workIds, [work.id]);
     assert.deepEqual(restored.settings.playback, saved.settings.playback);
     assert.equal(restored.settings.volume, .23); assert.equal(restored.settings.playbackRate, 1.25);
-    await poll(audioState, state => state?.paused && Math.abs(state.time - 7.3) < .1 && state.duration === 15, 'restored actual audio position');
+    await poll(audioState, state => state?.paused && Math.abs(state.time - 7.3) < .1 && state.duration === trackDuration, 'restored actual audio position');
     assert.match(await page.locator('.now-text button').textContent(), /03/);
     await page.locator('nav').getByRole('button', { name: /我的收藏/ }).click(); assert.equal(await page.locator('.work-card').count(), 1);
   });

@@ -200,8 +200,9 @@ kbd { font-family: inherit; font-size: 9px; color: var(--muted); border: 1px sol
 .now-playing > .icon-button { margin-left: 3px; }
 .idle-cover { width: 53px; height: 53px; display: grid; place-items: center; color: var(--muted); background: var(--surface); border-radius: 7px; }
 .player-center { min-width: 0; }
-.transport { display: flex; align-items: center; justify-content: center; gap: 18px; margin-bottom: 8px; }
-.play-button { display: grid; place-items: center; width: 35px; height: 35px; padding: 0; background: var(--accent); color: var(--ink); border-radius: 50%; }
+.transport { display: flex; align-items: center; justify-content: space-between; max-width: 435px; margin: 0 auto 8px; }
+.transport .icon-button { flex-shrink: 1; min-width: 24px; }
+.play-button { display: grid; place-items: center; flex: none; width: 35px; height: 35px; padding: 0; background: var(--accent); color: var(--ink); border-radius: 50%; }
 .play-button:hover:not(:disabled) { background: var(--accent-hover); transform: scale(1.04); }
 .play-button > svg:first-child { margin-left: 1px; }
 .seek-row { display: flex; align-items: center; gap: 11px; width: 100%; }
@@ -404,7 +405,7 @@ input[type='range']:disabled { opacity: .4; cursor: default; }
 .focus-info h1 { font-size: 29px; line-height: 1.65; margin-top: 20px; overflow-wrap: anywhere; }
 .focus-track { font-size: 13px; color: var(--muted); margin-top: 19px; line-height: 1.7; }
 .focus-info .seek-row { margin-top: 40px; }
-.transport-large { margin: 30px 0; gap: 32px; }
+.transport-large { margin: 30px auto; max-width: 450px; }
 .transport-large .play-button { width: 61px; height: 61px; }
 .focus-options { display: flex; align-items: center; justify-content: center; gap: 25px; margin-top: 22px; }
 .focus-options .text-button { font-size: 10px; }
