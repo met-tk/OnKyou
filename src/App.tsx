@@ -352,6 +352,9 @@ export default function App() {
   const activeWork = library.works.find(work => work.id === selected);
   const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
   const indexedPlaylistCount = activePlaylist?.workIds.filter(id => library.works.some(work => work.id === id)).length || 0;
+  const missingPlaylistCount = view === 'playlist' && activePlaylist ? activePlaylist.workIds.length - indexedPlaylistCount : 0;
+  const allPlaylistWorksMissing = missingPlaylistCount > 0 && indexedPlaylistCount === 0;
+  const checkPlaylistSources = <IconButton label="检查本地文件夹" onClick={() => navigate('sources')}><FolderOpen size={18} /></IconButton>;
   const featured = library.works.find(work => work.id === player.work?.id) || [...library.works].sort((a, b) => (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || ''))[0];
   const formats = [...new Set(library.works.flatMap(work => work.formats))].sort();
   const filtered = library.works.filter(work => {
@@ -631,7 +634,7 @@ export default function App() {
               <IconButton label="删除播放列表" onClick={() => setPlaylistDialog({ mode: 'delete', playlistId: activePlaylist.id })}><Trash2 size={17} /></IconButton>
             </div> : <div className="collection-heading-actions"><span className="collection-total">{filtered.length} 部作品</span>{view === 'all' && <><button className="button" onClick={batchMatch} disabled={!api || !!busy || !library.works.length}><RefreshCw size={15} />批量匹配资料</button>{api?.previewOrganize && <IconButton label="整理文件夹与封面" disabled={!api || !!busy || !library.works.length} onClick={() => setOrganizeWorkIds(null)}><FolderSync size={17} /></IconButton>}</>}</div>}
           </div>
-          {view === 'playlist' && activePlaylist && activePlaylist.workIds.length > indexedPlaylistCount && <p className="playlist-unavailable">{activePlaylist.workIds.length - indexedPlaylistCount} 部作品的文件夹暂时不可用，索引仍保留。重新添加音声来源后即可恢复。</p>}
+          {missingPlaylistCount > 0 && !allPlaylistWorksMissing && <p className="playlist-unavailable">音声库中未找到 {missingPlaylistCount} 部作品，列表记录已保留。{checkPlaylistSources}</p>}
           {view === 'all' && batchFailures.length > 0 && <div className="warning-banner batch-failures"><details><summary>{batchFailures.length} 部作品匹配失败</summary>{batchFailures.map((failure, index) => <p key={index}>{failure}</p>)}</details><IconButton label="关闭匹配失败提示" onClick={() => setBatchFailures([])}><X size={16} /></IconButton></div>}
           {tagFilter && <div className="active-filters"><span>标签：{tagFilter}</span><button type="button" onClick={() => openPage({ view: 'all', selected: null, playlistId: null })}>清除筛选 <X size={13} /></button></div>}
           {featured && featured.audioCount > 0 && (featured.lastPlayedAt || player.work?.id === featured.id) && view === 'all' && !query && !tagFilter && format === 'all' && <div className="featured"><button className="featured-art" onClick={() => openWork(featured.id)} aria-label={`查看 ${featured.title}`}><Cover work={featured} /></button><div className="featured-copy"><span className="listening-label"><Headphones size={15} />{player.work?.id === featured.id ? '当前播放' : '最近收听'}</span><button className="featured-title" onClick={() => openWork(featured.id)}>{featured.title}</button><p>{featured.circle || '本地作品'} <span>·</span> {featured.audioCount} 条音轨{featured.cvs.length ? ` · ${featured.cvs.join(' / ')}` : ''}</p><div className="featured-actions"><button className="button button-primary" onClick={() => player.work?.id === featured.id ? player.toggle() : void player.start(featured)}>{player.playing && player.work?.id === featured.id ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{player.work?.id === featured.id ? player.playing ? '暂停播放' : '继续收听' : '开始收听'}</button><button className="text-button" onClick={() => openWork(featured.id)}>查看作品 <ChevronRight size={15} /></button></div></div><div className="featured-end"><Disc3 size={108} strokeWidth={.45} /></div></div>}
@@ -666,7 +669,18 @@ export default function App() {
             <button className="button" onClick={() => bulkChange('正在取消收藏…', selectedWorks.filter(work => work.favorite).map(work => work.id), id => api!.updateWork(id, { favorite: false }), '已取消收藏')} disabled={!!busy || !selectedWorks.some(work => work.favorite)}><Heart size={15} />取消收藏</button>
             {api?.previewOrganize && <IconButton label="整理选中作品文件夹与封面" disabled={!!busy || !selectedIds.size} onClick={() => setOrganizeWorkIds([...selectedIds])}><FolderSync size={16} /></IconButton>}
           </div>}
-          {!filtered.length ? <div className="inline-empty"><Search size={34} /><h2>{tagFilter ? '没有带此标签的作品' : query ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>{!tagFilter && !query && view === 'playlist' && <p>可将作品拖入左侧播放列表。</p>}{view === 'playlist' && <button className="button" onClick={() => navigate('all')}>浏览全部作品</button>}{query && <button className="button" onClick={() => { setQuery(''); setFormat('all'); }}>清除筛选</button>}</div> : <div className={'work-collection ' + (layout === 'list' ? 'work-list' : 'work-grid') + (multiSelect ? ' selecting' : '')} style={{ '--library-zoom': String(libraryZoom) } as CSSProperties} data-zoom-compact={libraryZoom <= 0.75 ? 'true' : undefined}>
+          {allPlaylistWorksMissing ? <div className="inline-empty">
+            <FolderSync size={34} />
+            <h2>暂时找不到列表中的 {missingPlaylistCount} 部作品</h2>
+            <p>列表记录已保留。请检查本地文件夹并重新扫描。</p>
+            {checkPlaylistSources}
+          </div> : !filtered.length ? <div className="inline-empty">
+            <Search size={34} />
+            <h2>{tagFilter ? '没有带此标签的作品' : query || format !== 'all' ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>
+            {!tagFilter && !query && format === 'all' && view === 'playlist' && <p>可将作品拖入左侧播放列表。</p>}
+            {view === 'playlist' && <IconButton label="浏览全部作品" onClick={() => navigate('all')}><LibraryIcon size={18} /></IconButton>}
+            {(query || format !== 'all') && <IconButton label="清除筛选" onClick={() => { setQuery(''); setFormat('all'); }}><X size={18} /></IconButton>}
+          </div> : <div className={'work-collection ' + (layout === 'list' ? 'work-list' : 'work-grid') + (multiSelect ? ' selecting' : '')} style={{ '--library-zoom': String(libraryZoom) } as CSSProperties} data-zoom-compact={libraryZoom <= 0.75 ? 'true' : undefined}>
             {filtered.map(work => <article className={'work-card' + (selectedIds.has(work.id) ? ' is-selected' : '') + (draggedWorkId === work.id ? ' is-dragging' : '')} key={work.id} draggable={!multiSelect && !!api && library.playlists.length > 0} onDragStart={event => { if (!api || multiSelect) { event.preventDefault(); return; } event.dataTransfer.setData('application/x-onkyou-work', work.id); event.dataTransfer.effectAllowed = 'copy'; setDraggedWorkId(work.id); }} onDragEnd={() => { setDraggedWorkId(null); setDropTargetId(null); }}>
               <div className="card-art" inert={multiSelect}>
                 <button className="cover-button" aria-label={'查看 ' + work.title} onClick={() => openWork(work.id)}><Cover work={work} /></button>
