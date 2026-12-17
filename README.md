@@ -31,19 +31,19 @@
 
 **维护与帮助**　[应用更新](#应用更新) · [备份与迁移](#备份与迁移) · [格式与常见问题](#格式与常见问题) · [开发与打包](#开发与打包)
 
-![Windows 音声库。左侧是最近收听、收藏和播放列表，右侧是当前作品与封面墙，底部是播放器](docs/screenshots/v1.0.1/desktop-library.png)
+![Windows 音声库。左侧是最近收听、收藏和播放列表，右侧是当前作品与封面墙，底部是播放器](docs/screenshots/v1.0.2/desktop-library.png)
 
-> 本页展示 [1.0.1 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.1)。Windows 截图来自便携版程序，Android 截图使用同版 APK 内的界面资源和模拟的本机数据，在手机尺寸下渲染。图中的作品、封面和台词均为示例。
+> 本页展示 [1.0.2 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.2)。Windows 截图来自便携版程序，Android 截图使用同版 APK 内的界面资源和模拟的本机数据，在手机尺寸下渲染。图中的作品、封面和台词均为示例。
 
 ## 下载与安装
 
 | 选哪个版本 | 适合的场景 | 第一次打开 |
 | --- | --- | --- |
-| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.1/OnKyou-1.0.1-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
-| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.1/OnKyou-1.0.1-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
-| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.1/OnKyou-1.0.1-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
+| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.2/OnKyou-1.0.2-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
+| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.2/OnKyou-1.0.2-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
+| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.2/OnKyou-1.0.2-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
 
-电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.1/OnKyou-1.0.1-SHA256SUMS.txt) 核对三个下载文件。Android 包使用开发签名。
+电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.2/OnKyou-1.0.2-SHA256SUMS.txt) 核对三个下载文件。Android 包使用开发签名。
 
 **第一次在电脑上收听**，点右上角「添加文件夹」，选中存放作品的目录。扫描完成后，点一张封面，再点一条音轨就可以听。没有作品编号、联网资料或字幕也能播放本地文件。
 
@@ -92,7 +92,7 @@
 | 一次整理多部作品 | 先搜索或筛选，再点「多选」。逐部勾选或点「全选当前结果」，然后收藏、取消收藏或加入列表。 |
 | 调整已有列表 | 打开列表后可按列表顺序浏览、重命名、移出作品或删除列表。移出作品和删除列表都不会删除源文件。 |
 
-![Windows 播放列表。选中三部作品后，可批量加入其他列表、移出当前列表或调整收藏](docs/screenshots/v1.0.1/desktop-playlist.png)
+![Windows 播放列表。选中三部作品后，可批量加入其他列表、移出当前列表或调整收藏](docs/screenshots/v1.0.2/desktop-playlist.png)
 
 ### 打开一部作品
 
@@ -102,7 +102,7 @@
 
 | 作品详情 | 播放队列 |
 | :---: | :---: |
-| ![作品详情页左侧按目录过滤，右侧第二条音轨高亮](docs/screenshots/v1.0.1/desktop-detail.png) | ![底栏右侧打开的播放队列，逐条显示音轨与所属文件夹](docs/screenshots/v1.0.1/desktop-queue.png) |
+| ![作品详情页左侧按目录过滤，右侧第二条音轨高亮](docs/screenshots/v1.0.2/desktop-detail.png) | ![底栏右侧打开的播放队列，逐条显示音轨与所属文件夹](docs/screenshots/v1.0.2/desktop-queue.png) |
 | 按作品内的文件夹选取要听的内容。 | 点任一行切歌，当前音轨会高亮。 |
 
 **播放列表**用来长期收藏和归类整部作品。**播放队列**列出这次要听的音轨。
@@ -117,7 +117,7 @@
 
 点封面卡片上的播放按钮可直接收听，也可以在详情页点「播放作品」。底部播放器会一直保留，浏览其他作品时仍可拖动进度条、调音量、静音、切歌或查看队列。重新打开音境会恢复上次的音轨和位置，等你按下播放。
 
-![Windows 底部播放器。后退 15 秒、后退 5 秒在左侧，前进 5 秒、前进 15 秒在右侧](docs/screenshots/v1.0.1/desktop-seek.png)
+![Windows 底部播放器。后退 15 秒、后退 5 秒在左侧，前进 5 秒、前进 15 秒在右侧](docs/screenshots/v1.0.2/desktop-seek.png)
 
 | 想听哪里 | 后退 | 前进 |
 | --- | --- | --- |
@@ -136,7 +136,7 @@
 
 播放音轨后，点左下角封面打开作品详情，再点「音轨」旁的「字幕」。字幕会跟随当前音轨滚动。下图中，从 **10:21** 后退 5 秒，台词和底部进度一起回到了 **10:16**。
 
-![作品详情的字幕页回退到 10:16，左侧高亮“雨滴落在窗沿上，一声，又一声。”](docs/screenshots/v1.0.1/desktop-track-subtitle.png)
+![作品详情的字幕页回退到 10:16，左侧高亮“雨滴落在窗沿上，一声，又一声。”](docs/screenshots/v1.0.2/desktop-track-subtitle.png)
 
 音境会按文件名、轨号和所在目录匹配 `.lrc`、`.vtt`、`.srt`、`.ass`、`.ssa`。选错语言或没自动匹配时，可在字幕面板切换作品内的字幕文件。
 
@@ -171,7 +171,7 @@
 
 > **整理会写入磁盘。** 批量处理前建议先备份作品，再选一部试用。首次使用时，「匹配资料时自动整理文件夹」和「匹配资料时自动设置文件夹图标」默认关闭。开启后，匹配成功就会按相应规则执行。
 
-![偏好设置中的资料语言、请求间隔、自动整理与图标开关、整理模式和命名模板预览](docs/screenshots/v1.0.1/desktop-organizer.png)
+![偏好设置中的资料语言、请求间隔、自动整理与图标开关、整理模式和命名模板预览](docs/screenshots/v1.0.2/desktop-organizer.png)
 
 ### 选择整理方式
 
@@ -215,7 +215,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 | 音声库 | 播放列表与本地目录 | 作品详情 |
 | :---: | :---: | :---: |
-| ![Android 音声库的搜索、格式筛选、封面和迷你播放器](docs/screenshots/v1.0.1/mobile-library.png) | ![Android 播放列表抽屉中有最近收听、收藏、本地目录和自建列表](docs/screenshots/v1.0.1/mobile-playlists.png) | ![Android 作品详情中的社团、声优、标签和当前音轨](docs/screenshots/v1.0.1/mobile-detail.png) |
+| ![Android 音声库的搜索、格式筛选、封面和迷你播放器](docs/screenshots/v1.0.2/mobile-library.png) | ![Android 播放列表抽屉中有最近收听、收藏、本地目录和自建列表](docs/screenshots/v1.0.2/mobile-playlists.png) | ![Android 作品详情中的社团、声优、标签和当前音轨](docs/screenshots/v1.0.2/mobile-detail.png) |
 
 手机文件有变化后，在「管理本地目录」点「全部重新扫描」。「移出目录」会释放该目录的读取权限并清除对应索引，原文件会保留。资料语言、批量抓取间隔和清空元数据缓存也在「设置」的「本地音声库」中。
 
@@ -225,7 +225,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 | 封面与播放控制 | 滚动字幕 | 睡眠定时 |
 | :---: | :---: | :---: |
-| ![Android 封面两侧各有一个 15 秒跳转键](docs/screenshots/v1.0.1/mobile-player.png) | ![Android 字幕面板高亮与电脑示例相同的台词](docs/screenshots/v1.0.1/mobile-player-subtitle.png) | ![Android 定时面板可选预设分钟、播完本轨或自定义分钟](docs/screenshots/v1.0.1/mobile-timer.png) |
+| ![Android 封面两侧各有一个 15 秒跳转键](docs/screenshots/v1.0.2/mobile-player.png) | ![Android 字幕面板高亮与电脑示例相同的台词](docs/screenshots/v1.0.2/mobile-player-subtitle.png) | ![Android 定时面板可选预设分钟、播完本轨或自定义分钟](docs/screenshots/v1.0.2/mobile-timer.png) |
 
 - **定位与续播**　封面左右的按钮分别后退和前进 15 秒。也可拖进度条，打开队列选轨，切换顺序、单曲循环、列表循环或随机播放。手机按音轨保存位置，想接着听指定章节时，重新打开那一轨。
 - **变速与定时**　点击倍速数字，在 0.5 到 2 倍之间选七档速度。点「定时」可选预设、自定义 1 至 240 分钟，或播完本轨暂停。倒计时结束前 3 秒会逐渐降低音量。
@@ -233,12 +233,15 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 - **跨应用歌词**　点播放器底部的字幕图标，首次按系统提示允许显示在其他应用上层。悬浮歌词支持双源字幕、上下句跳转、字号和配色。锁定后触摸会穿透，从通知栏或音境设置中解锁。
 - **后台收听**　若切换应用或锁屏后经常中断，可在「设置」的「播放」下检查「后台持续运行保护」，按需申请电池优化豁免。
 - **附图与视频**　从作品的「图片」页打开插画，滑动切换，放大查看。点视频可进入独立播放器，切换横竖屏。
+- **后台听与小窗播放**　播放手机视频或电脑共享的 MP4 时，轻点画面，点耳机图标即可收起画面继续听，点小窗图标可边看边使用其他应用。点底部迷你播放条的片名可回到视频。[查看操作与设备要求](mobile/README.md#视频后台听与小窗播放)
+
+<img src="docs/screenshots/v1.0.2/mobile-video-mini.png" alt="Android 视频后台听，底部迷你播放条可以返回画面、暂停或关闭视频" width="300">
 
 ## 连接电脑
 
 希望手机直接听电脑里的作品时，只需在同一可信局域网内配对一次。电脑可以接网线，手机使用同一路由器的 Wi-Fi。
 
-![Windows 手机收听页，左侧可选择连接网络并开启手机同步，右侧用于生成配对码](docs/screenshots/v1.0.1/desktop-connect.png)
+![Windows 手机收听页，左侧可选择连接网络并开启手机同步，右侧用于生成配对码](docs/screenshots/v1.0.2/desktop-connect.png)
 
 1. **电脑开启服务**　左侧点「手机收听」，保留「自动适应局域网（推荐）」，点击「开启手机同步」。已开启时可点「生成配对码」。
 2. **手机完成配对**　在「连接电脑」页点「扫描电脑二维码」，按提示允许相机权限。也可以粘贴完整的 `onkyou://pair?...` 配对内容。二维码一次有效，5 分钟后过期，过期后在电脑端换一个配对码。
@@ -247,7 +250,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 | 手机上的连接入口 | 数据源与主题 |
 | :---: | :---: |
-| <img src="docs/screenshots/v1.0.1/mobile-connect.png" alt="添加本地音声文件夹、扫描电脑二维码和粘贴配对内容三个入口" width="265"> | <img src="docs/screenshots/v1.0.1/mobile-settings.png" alt="设置顶部切换本地存储或电脑局域网，下方选择主题与音声库布局" width="265"> |
+| <img src="docs/screenshots/v1.0.2/mobile-connect.png" alt="添加本地音声文件夹、扫描电脑二维码和粘贴配对内容三个入口" width="265"> | <img src="docs/screenshots/v1.0.2/mobile-settings.png" alt="设置顶部切换本地存储或电脑局域网，下方选择主题与音声库布局" width="265"> |
 
 **退出电脑主窗口后，手机仍可收听。** 服务开启后会在后台独立运行并随系统启动。电脑休眠或断网时播放会中断。希望控制连接时，可按以下范围选择操作。
 
@@ -264,7 +267,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 两端都可选择暗粉、夜蓝、墨绿、亮粉、雾蓝和米白六套主题。电脑在「偏好设置」的「聆听与外观」中切换，独立视频窗口也会跟随主题。手机在「设置」的「外观主题」里选择，音声库可用单栏、双栏、三栏或列表。标题太长时，手机播放器会滚动显示完整名称。
 
-![Windows 偏好设置选择雾蓝主题，下方是播放速度和睡眠定时](docs/screenshots/v1.0.1/desktop-settings.png)
+![Windows 偏好设置选择雾蓝主题，下方是播放速度和睡眠定时](docs/screenshots/v1.0.2/desktop-settings.png)
 
 ## 快捷键
 
@@ -287,7 +290,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 <details>
 <summary>在「偏好设置」底部的「关于音境」中查看版本和快捷键</summary>
 
-![音境 1.0.1 关于页面及内置快捷键说明](docs/screenshots/v1.0.1/desktop-keys.png)
+![音境 1.0.2 关于页面及内置快捷键说明](docs/screenshots/v1.0.2/desktop-keys.png)
 
 </details>
 
@@ -301,7 +304,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 | Windows 便携版 | Android 开发预览版 |
 | :---: | :---: |
-| ![Windows 当前版本 v1.0.1 便携版及检查更新按钮](docs/screenshots/v1.0.1/desktop-update.png) | ![Android 当前版本 v1.0.1 及自动检查更新开关](docs/screenshots/v1.0.1/mobile-update.png) |
+| ![Windows 当前版本 v1.0.2 便携版及检查更新按钮](docs/screenshots/v1.0.2/desktop-update.png) | ![Android 当前版本 v1.0.2 及自动检查更新开关](docs/screenshots/v1.0.2/mobile-update.png) |
 
 - **立即更新**　程序会下载对应文件并校验完整性。Windows 按安装版或便携版分别更新并重启。Android 会打开系统安装界面，首次可能需要允许音境安装应用，返回后按提示确认。取消后可在本次会话中点「继续安装」。
 - **稍后**　收起弹窗，还可以从设置查看新版。**忽略此版本**会停止该版本的自动提醒，手动检查仍可更新。
@@ -309,7 +312,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 ### 旧版下载后退出，没有自动重启
 
-先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.1)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
+先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.2)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
 
 - **安装版**　退出音境，直接运行新版安装程序覆盖安装。同版本可用于修复，旧版本不能覆盖新版本。**不要先卸载**，卸载会清除本机的收藏、播放进度和设置。
 - **便携版**　退出旧版，备份 `data`，把新版 ZIP 解压到新的空目录，再把备份的 `data` 放到新 `OnKyou.exe` 旁。使用 0.17.0 或更早版本时，请先移出程序目录中的个人文件，旧版更新器可能清除同目录的其他文件。

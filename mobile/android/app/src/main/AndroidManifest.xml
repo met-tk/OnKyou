@@ -29,6 +29,10 @@
         <activity
             android:name=".VideoActivity"
             android:exported="false"
+            android:launchMode="singleTask"
+            android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:screenOrientation="fullSensor"
             android:theme="@style/AppTheme.NoActionBar" />
 

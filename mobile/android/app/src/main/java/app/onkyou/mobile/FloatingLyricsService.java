@@ -47,6 +47,7 @@ import android.widget.Toast;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
+import androidx.appcompat.widget.AppCompatTextView;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.MediaItem;
@@ -979,7 +980,8 @@ public final class FloatingLyricsService extends Service {
             return;
         }
         MediaItem item = mediaController.getCurrentMediaItem();
-        if (item == null || item.mediaId.isEmpty()) {
+        if (item == null || item.mediaId.isEmpty() || VideoSource.fromMediaId(item.mediaId) != null) {
+            if (currentWorkId != null) subtitleLoadEpoch.incrementAndGet();
             currentWorkId = null;
             currentEntryId = null;
             currentTrackTitle = "";
@@ -1280,7 +1282,7 @@ public final class FloatingLyricsService extends Service {
         return value * getResources().getDisplayMetrics().density;
     }
 
-    private static final class StrokedLyricsTextView extends TextView {
+    private static final class StrokedLyricsTextView extends AppCompatTextView {
         private float strokeWidthPx;
         private int strokeColor = STROKE_DARK;
         private int fillColor = Color.WHITE;

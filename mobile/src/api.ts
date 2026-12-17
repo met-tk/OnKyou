@@ -76,6 +76,7 @@ export interface QueueItemSummary {
 export interface PlaybackState {
   workId: string | null;
   entryId: string | null;
+  video?: boolean;
   source?: LibrarySource;
   title: string;
   artist: string;
@@ -208,7 +209,7 @@ interface NativeApi {
   openCreatorProfile(): Promise<void>;
   openExternalUrl(options: { url: string }): Promise<void>;
   minimize(): Promise<void>;
-  control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump'; value?: number }): Promise<void>;
+  control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump' | 'showVideo' | 'closeVideo'; value?: number }): Promise<void>;
   setSleep(options: { mode: 'off' | 'timer' | 'track'; minutes?: number }): Promise<void>;
   getPlayback(): Promise<PlaybackState>;
   getFloatingLyricsState(): Promise<FloatingLyricsState>;

@@ -104,6 +104,8 @@ async function ready() {
         window.__floatingCalls = [];
         window.__minimized = false;
         window.__creatorOpened = false;
+        let video = null;
+        window.__videoSubtitleRequests = [];
         const floatingState = { enabled: false, locked: false, overlayGranted: true, ignoringBatteryOptimizations: true };
         const localLib = {
           revision: 1,
@@ -149,6 +151,7 @@ async function ready() {
             if (method === 'localBatchSyncMetadata') return { total: 2, synced: 1, failed: 0, skipped: 1, failures: [], library: localLib };
             if (method === 'localImage' || method === 'image') return { fileUri: data.tinyPng };
             if (method === 'request') {
+              if (video && options.path.includes(`/tracks/${video.entryId}/subtitles`)) window.__videoSubtitleRequests.push(options.path);
               if (options.path === '/v1/library') return { data: data.library };
               if (options.path === `/v1/works/${data.playback.workId}/entries`) return { data: { entries: data.entries } };
               if (options.path === `/v1/works/${data.playback.workId}/tracks/${data.playback.entryId}/subtitles`) return { data: { trackId: data.playback.entryId, subtitles: data.subtitles } };
@@ -156,11 +159,26 @@ async function ready() {
               if (subMatch && data.subtitleContents[subMatch[1]]) return { data: data.subtitleContents[subMatch[1]] };
               return { data: { entries: [] } };
             }
-            if (method === 'getPlayback') return data.__withLocalRoots ? { ...data.playback, source: 'local' } : data.playback;
-            if (method === 'openVideo') { window.__videoOpened = options.path; return {}; }
+            if (method === 'getPlayback') return video ?? (data.__withLocalRoots ? { ...data.playback, source: 'local' } : data.playback);
+            if (method === 'openVideo') {
+              window.__videoOpened = options.path;
+              video = { ...data.playback, ...options, video: true, queue: [], title: options.title + data.playback.title };
+              window.__onPlayback(video);
+              return {};
+            }
             if (method === 'openCreatorProfile') { window.__creatorOpened = true; return {}; }
             if (method === 'openExternalUrl') { window.__externalOpened = options.url; return {}; }
-            if (method === 'control') { window.__controls.push(options); return {}; }
+            if (method === 'control') {
+              window.__controls.push(options);
+              if (video && ['play', 'pause'].includes(options.action)) {
+                video = { ...video, playing: options.action === 'play' };
+                window.__onPlayback(video);
+              } else if (video && options.action === 'closeVideo') {
+                video = null;
+                window.__onPlayback({ ...data.playback, playing: false });
+              }
+              return {};
+            }
             if (method === 'setSleep') { window.__sleepCalls.push(options); return {}; }
             if (method === 'getFloatingLyricsState' || method === 'requestBatteryOptimizationExemption') return { ...floatingState };
             if (method === 'setFloatingLyrics') {
@@ -172,7 +190,10 @@ async function ready() {
             if (method === 'minimize') { window.__minimized = true; return {}; }
             return {};
           },
-          nativeCallback: async () => 'test-listener',
+          nativeCallback: async (_plugin, method, options, callback) => {
+            if (method === 'addListener' && options.eventName === 'playback') window.__onPlayback = callback;
+            return 'test-listener';
+          },
         };
       }, fixture);
       await page.goto(url, { waitUntil: 'networkidle' });
@@ -323,6 +344,27 @@ async function ready() {
       await page.screenshot({ path: path.join(output, `mobile-located-track-${width}.png`) });
       await page.locator('.video-row').click();
       assert.equal(await page.evaluate(() => window.__videoOpened), `/v1/works/${workId}/videos/${videoId}`);
+      const videoBar = page.getByRole('group', { name: '视频播放' });
+      await videoBar.getByText('0:15 / 1:00').waitFor();
+      await videoBar.locator('.marquee-box.is-scrolling').waitFor();
+      assert.equal(await videoBar.getByRole('button').count(), 3);
+      assert(await videoBar.getByRole('button').evaluateAll(buttons => buttons.every(button => !button.innerText && button.title && button.getAttribute('aria-label'))));
+      assert.equal(await page.locator('.video-row.active[aria-current="true"]').count(), 1);
+      assert.equal(await page.locator('.player-screen, .track-row.active:not(.video-row)').count(), 0);
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1));
+      if (width === 390) await page.screenshot({ path: path.join(output, 'mobile-video-mini-390.png') });
+      await videoBar.getByRole('button', { name: '暂停视频' }).click();
+      await videoBar.getByRole('button', { name: '继续播放视频' }).press('Enter');
+      await videoBar.getByRole('button', { name: '暂停视频' }).waitFor();
+      await videoBar.locator('.video-mini-source').click();
+      await page.locator('.video-row').click();
+      await videoBar.getByRole('button', { name: '返回视频画面' }).press('Space');
+      assert.deepEqual(await page.evaluate(() => window.__controls.slice(-5).map(c => c.action)), ['pause', 'play', 'showVideo', 'showVideo', 'showVideo']);
+      assert.equal(await page.locator('.player-screen').count(), 0);
+      assert.deepEqual(await page.evaluate(() => window.__videoSubtitleRequests), []);
+      await videoBar.getByRole('button', { name: '关闭视频' }).click();
+      await videoBar.waitFor({ state: 'detached' });
+      await page.locator(`[data-entry-id="${trackId}"].active`).waitFor();
       await page.getByRole('tab', { name: '图片 (2)' }).click();
       assert.equal(await page.locator('.work-image-card').count(), 2, 'work gallery tab must display all work images');
       await page.locator('.work-image-card').first().click();
@@ -364,7 +406,7 @@ async function ready() {
       assert(overflow <= 1, `horizontal overflow at ${width}px: ${overflow}`);
       assert.deepEqual(errors, []);
       await page.close();
-      console.log(`PASS mobile preview ${width}px: CV, tag, back navigation, repeat, track location, video entry, layout`);
+      console.log(`PASS mobile preview ${width}px: CV, tag, back navigation, repeat, track location, video mini-player, layout`);
     }
 
     // Smoke test local library mode at 390px: format filter, list view, multi-select, work edit/match, queue & shuffle.
@@ -376,6 +418,7 @@ async function ready() {
         window.androidBridge = {};
         window.__controls = [];
         window.__floatingCalls = [];
+        window.__localSubtitles = [];
         const floatingState = { enabled: false, locked: false, overlayGranted: true, ignoringBatteryOptimizations: true };
         const localLib = {
           revision: 1,
@@ -406,7 +449,10 @@ async function ready() {
             if (method === 'localGetSettings') return { scraperLocale: 'zh_cn', scraperSleepIntervalMs: 300 };
             if (method === 'localGetEntries') return { entries: data.entries };
             if (method === 'localGetText') return { text: '本地文本内容' };
-            if (method === 'localGetTrackSubtitles') return { trackId: data.playback.entryId, subtitles: data.subtitles };
+            if (method === 'localGetTrackSubtitles') {
+              window.__localSubtitles.push(options.trackId);
+              return { trackId: data.playback.entryId, subtitles: data.subtitles };
+            }
             if (method === 'localGetSubtitle') return data.subtitleContents[options.subtitleId];
             if (method === 'localUpdateWork') {
               const target = localLib.works.find(w => w.id === options.workId);
@@ -431,7 +477,10 @@ async function ready() {
             if (method === 'control') { window.__controls.push(options); return {}; }
             return {};
           },
-          nativeCallback: async () => 'test-listener',
+          nativeCallback: async (_plugin, method, options, callback) => {
+            if (method === 'addListener' && options.eventName === 'playback') window.__onPlayback = callback;
+            return 'test-listener';
+          },
         };
       }, fixture);
       await page.goto(url, { waitUntil: 'networkidle' });
@@ -461,6 +510,18 @@ async function ready() {
       await page.getByRole('dialog', { name: '播放队列' }).waitFor({ state: 'visible' });
       await page.locator('.queue-row').first().click();
       assert(await page.evaluate(() => window.__controls.some(c => c.action === 'jump' && c.value === 0)), 'queue jump action missing');
+      await page.getByRole('button', { name: '播放队列' }).click();
+      await page.getByRole('dialog', { name: '播放队列' }).waitFor();
+      await page.evaluate(state => window.__onPlayback(state), {
+        ...fixture.playback, source: 'local', video: true, title: '特典', entryId: videoId, playing: false, error: '本地视频无法读取', queue: [],
+      });
+      const videoBar = page.getByRole('group', { name: '视频播放' });
+      await videoBar.getByRole('alert').waitFor();
+      assert.equal(await page.locator('.player-screen, .queue-row').count(), 0);
+      assert.equal(await videoBar.getByRole('button').count(), 2);
+      await videoBar.getByRole('button', { name: '返回视频画面' }).click();
+      assert.equal(await page.evaluate(() => window.__controls.at(-1).action), 'showVideo');
+      assert(!await page.evaluate(id => window.__localSubtitles.includes(id), videoId), 'video should not request audio subtitles');
       assert(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth) <= 1, 'local mode overflows 390px');
       assert.deepEqual(errors, []);
       await page.close();

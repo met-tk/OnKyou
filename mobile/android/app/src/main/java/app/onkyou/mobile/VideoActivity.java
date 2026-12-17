@@ -1,235 +1,282 @@
 package app.onkyou.mobile;
 
 import android.app.Activity;
+import android.app.PictureInPictureParams;
+import android.content.ComponentName;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
-import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
+import android.util.Rational;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowManager;
-import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.OptIn;
+import androidx.appcompat.widget.TooltipCompat;
+import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
-import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
-import androidx.media3.datasource.DefaultDataSource;
-import androidx.media3.datasource.okhttp.OkHttpDataSource;
-import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.session.MediaController;
+import androidx.media3.session.SessionToken;
 import androidx.media3.ui.PlayerView;
 
-import org.json.JSONObject;
-
-import java.util.Collections;
+import com.google.common.util.concurrent.ListenableFuture;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class VideoActivity extends Activity {
-    public static final String EXTRA_PATH = "videoPath";
-    public static final String EXTRA_URI = "videoUri";
-    public static final String EXTRA_TITLE = "videoTitle";
-
     private PlayerView playerView;
-    private ExoPlayer player;
-    private LinearLayout errorPanel;
-    private TextView errorText;
-    private Button retryButton;
-    private long resumePosition;
-    private boolean resumePlaying = true;
+    private LinearLayout toolbar, errorPanel;
+    private TextView title, errorText;
+    private ImageButton listen, pip, rotate, retry;
+    private ListenableFuture<MediaController> connection;
+    private MediaController controller;
+    private String videoId, resumeId;
+    private boolean listening, wasInPip;
+    private final Player.Listener listener = new Player.Listener() {
+        @Override public void onEvents(Player player, Player.Events events) { refresh(); }
+    };
 
-    @Override public void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().setNavigationBarColor(Color.BLACK);
-        if (savedInstanceState != null) {
-            resumePosition = savedInstanceState.getLong("position", 0);
-            resumePlaying = savedInstanceState.getBoolean("playing", true);
-        }
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+        bars.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+        bars.hide(WindowInsetsCompat.Type.systemBars());
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         playerView = new PlayerView(this);
-        playerView.setUseController(true);
-        playerView.setControllerShowTimeoutMs(5000);
-        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS);
+        playerView.setControllerShowTimeoutMs(4000);
+        playerView.setShowNextButton(false);
+        playerView.setShowPreviousButton(false);
+        playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         root.addView(playerView, new FrameLayout.LayoutParams(-1, -1));
 
-        LinearLayout toolbar = new LinearLayout(this);
+        toolbar = new LinearLayout(this);
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setPadding(dp(12), 0, dp(12), 0);
-        toolbar.setBackgroundColor(0xCC000000);
-        FrameLayout.LayoutParams toolbarParams = new FrameLayout.LayoutParams(-1, dp(56), Gravity.TOP);
-        root.addView(toolbar, toolbarParams);
-
-        Button back = toolbarButton("返回");
-        back.setOnClickListener(view -> finish());
-        toolbar.addView(back, new LinearLayout.LayoutParams(dp(66), dp(48)));
-
-        TextView title = new TextView(this);
-        title.setText(getIntent().getStringExtra(EXTRA_TITLE));
+        toolbar.setPadding(dp(6), 0, dp(6), 0);
+        toolbar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xC0000000, 0x66000000, Color.TRANSPARENT}));
+        root.addView(toolbar, new FrameLayout.LayoutParams(-1, dp(60), Gravity.TOP));
+        addButton(toolbar, R.drawable.ic_video_back, "返回", view -> finish());
+        title = new TextView(this);
         title.setTextColor(Color.WHITE);
-        title.setTextSize(14);
+        title.setTextSize(15);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
+        title.setPadding(dp(4), 0, dp(4), 0);
         toolbar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-
-        Button rotate = toolbarButton(getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? "竖屏" : "横屏");
-        rotate.setOnClickListener(view -> setRequestedOrientation(
-                getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE
-                        ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        listen = addButton(toolbar, R.drawable.ic_video_listen, "后台听视频", view -> listenInBackground());
+        pip = addButton(toolbar, R.drawable.ic_video_pip, "小窗播放", view -> enterSmallWindow());
+        if (Build.VERSION.SDK_INT < 26 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            pip.setVisibility(View.GONE);
+        }
+        rotate = addButton(toolbar, R.drawable.ic_video_rotate, "切换横竖屏", view ->
+                setRequestedOrientation(landscape() ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                         : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE));
-        toolbar.addView(rotate, new LinearLayout.LayoutParams(dp(66), dp(48)));
+        updateRotationLabel();
+        enable(listen, false);
+        enable(pip, false);
 
         errorPanel = new LinearLayout(this);
         errorPanel.setOrientation(LinearLayout.VERTICAL);
         errorPanel.setGravity(Gravity.CENTER);
-        errorPanel.setPadding(dp(24), dp(22), dp(24), dp(22));
-        GradientDrawable panelBackground = new GradientDrawable();
-        panelBackground.setColor(0xFF18251D);
-        panelBackground.setCornerRadius(dp(12));
-        errorPanel.setBackground(panelBackground);
+        errorPanel.setPadding(dp(24), dp(12), dp(24), 0);
         errorText = new TextView(this);
-        errorText.setTextColor(0xFFEAF2E9);
+        errorText.setTextColor(Color.WHITE);
         errorText.setTextSize(14);
         errorText.setGravity(Gravity.CENTER);
+        errorText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         errorPanel.addView(errorText, new LinearLayout.LayoutParams(-1, -2));
-        retryButton = toolbarButton("重试");
-        retryButton.setTextColor(0xFFB9DCCC);
-        retryButton.setOnClickListener(view -> {
-            errorPanel.setVisibility(View.GONE);
-            if (player == null) startPlayer();
-            else { player.prepare(); player.play(); }
+        retry = addButton(errorPanel, R.drawable.ic_video_retry, "重试", view -> {
+            if (controller != null) { controller.prepare(); controller.play(); }
         });
-        LinearLayout.LayoutParams retryParams = new LinearLayout.LayoutParams(dp(96), dp(48));
-        retryParams.topMargin = dp(12);
-        errorPanel.addView(retryButton, retryParams);
-        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER);
-        panelParams.leftMargin = dp(24);
-        panelParams.rightMargin = dp(24);
-        root.addView(errorPanel, panelParams);
         errorPanel.setVisibility(View.GONE);
+        root.addView(errorPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        playerView.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility ->
+                toolbar.setVisibility(inPip() ? View.GONE : errorPanel.getVisibility() == View.VISIBLE ? View.VISIBLE : visibility));
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            Insets safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.systemBars());
+            v.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+            return insets;
+        });
         setContentView(root);
     }
 
     @Override protected void onStart() {
         super.onStart();
-        startPlayer();
+        PlaybackService service = PlaybackService.current();
+        videoId = service == null ? null : service.videoId();
+        if (videoId == null) { finish(); return; }
+        service.setListening(videoId, false);
+        SessionToken token = new SessionToken(this, new ComponentName(this, PlaybackService.class));
+        ListenableFuture<MediaController> pending = new MediaController.Builder(this, token).buildAsync();
+        connection = pending;
+        pending.addListener(() -> {
+            if (connection != pending || isFinishing()) return;
+            try {
+                controller = pending.get();
+            } catch (Exception failure) {
+                Toast.makeText(this, "播放器连接失败", Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+            controller.addListener(listener);
+            playerView.setPlayer(controller);
+            refresh();
+            if (isFinishing()) return;
+            if (videoId.equals(resumeId)) controller.play();
+            resumeId = null;
+            if (!inPip()) playerView.showController();
+        }, ContextCompat.getMainExecutor(this));
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        listening = false;
+        if (controller != null) refresh();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (!inPip()) wasInPip = false;
     }
 
     @Override protected void onStop() {
-        if (player != null) {
-            resumePosition = Math.max(0, player.getCurrentPosition());
-            resumePlaying = player.getPlayWhenReady();
-            playerView.setPlayer(null);
-            player.release();
-            player = null;
+        PlaybackService service = PlaybackService.current();
+        if (service != null && videoId != null && videoId.equals(service.videoId())) {
+            switch (VideoWindow.onStop(listening, isFinishing())) {
+                case KEEP_AUDIO: break;
+                case CLOSE: service.closeVideo(videoId, true); break;
+                case PAUSE:
+                    resumeId = service.pauseVideo(videoId) ? videoId : null;
+                    break;
+            }
         }
+        playerView.setPlayer(null);
+        if (controller != null) controller.removeListener(listener);
+        controller = null;
+        if (connection != null) MediaController.releaseFuture(connection);
+        connection = null;
         super.onStop();
     }
 
-    @Override protected void onSaveInstanceState(Bundle state) {
-        state.putLong("position", player == null ? resumePosition : Math.max(0, player.getCurrentPosition()));
-        state.putBoolean("playing", player == null ? resumePlaying : player.getPlayWhenReady());
-        super.onSaveInstanceState(state);
+    @Override protected void onDestroy() {
+        if (VideoWindow.dismissedPip(wasInPip, isChangingConfigurations(), listening)) {
+            PlaybackService service = PlaybackService.current();
+            if (service != null) service.closeVideo(videoId, true);
+        }
+        super.onDestroy();
     }
 
-    private void startPlayer() {
-        if (player != null) return;
-        String localUriStr = getIntent().getStringExtra(EXTRA_URI);
-        if (localUriStr != null && !localUriStr.isEmpty()) {
-            Uri uri = Uri.parse(localUriStr);
-            String scheme = uri.getScheme();
-            if (!"content".equals(scheme) && !"file".equals(scheme)) {
-                showError("本地视频地址无效，请返回作品页重试。", false);
-                return;
-            }
-            DefaultDataSource.Factory localFactory = new DefaultDataSource.Factory(this);
-            player = new ExoPlayer.Builder(this)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(localFactory))
-                    .build();
-            player.addListener(new Player.Listener() {
-                @Override public void onPlaybackStateChanged(int state) {
-                    if (state == Player.STATE_READY) errorPanel.setVisibility(View.GONE);
-                }
-                @Override public void onPlayerError(PlaybackException error) {
-                    boolean codec = error.errorCode >= 4000 && error.errorCode < 5000;
-                    showError(codec
-                            ? "本手机不支持这段视频的编码。请在电脑端播放，或转换为 H.264/AAC MP4。"
-                            : "无法读取本地视频文件，请返回重试。", !codec);
-                }
-            });
-            playerView.setPlayer(player);
-            player.setMediaItem(MediaItem.fromUri(uri));
-            if (resumePosition > 0) player.seekTo(resumePosition);
-            player.prepare();
-            if (resumePlaying) player.play();
-            return;
+    private void refresh() {
+        MediaItem item = controller.getCurrentMediaItem();
+        VideoSource video = item == null ? null : VideoSource.fromMediaId(item.mediaId);
+        if (video == null) { finish(); return; }
+        videoId = item.mediaId;
+        title.setText(item.mediaMetadata.title);
+        boolean small = inPip();
+        PlaybackException failure = controller.getPlayerError();
+        boolean ready = controller.getPlaybackState() == Player.STATE_READY;
+        enable(listen, ready && controller.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_AUDIO));
+        enable(pip, ready && controller.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_VIDEO));
+        playerView.setKeepScreenOn(!small && controller.getPlayWhenReady() && failure == null
+                && controller.getPlaybackState() != Player.STATE_ENDED);
+        playerView.setUseController(!small && failure == null);
+        errorPanel.setVisibility(!small && failure != null ? View.VISIBLE : View.GONE);
+        if (small) toolbar.setVisibility(View.GONE);
+        else if (failure != null) {
+            boolean codec = failure.errorCode >= 4000 && failure.errorCode < 5000;
+            errorText.setText(codec ? "手机不支持这段视频的编码。"
+                    : "local".equals(video.source) ? "无法读取视频，请检查文件权限。"
+                    : "无法加载视频，请检查电脑和 Wi-Fi 连接。");
+            retry.setVisibility(codec ? View.GONE : View.VISIBLE);
+            toolbar.setVisibility(View.VISIBLE);
         }
+    }
 
-        String path = getIntent().getStringExtra(EXTRA_PATH);
-        if (path == null || !path.matches("/v1/works/[A-Za-z0-9_-]+/videos/[A-Za-z0-9_-]+")) {
-            showError("视频地址无效，请返回作品页重试。", false);
-            return;
-        }
+    private void listenInBackground() {
+        PlaybackService service = PlaybackService.current();
+        if (service == null || videoId == null || !videoId.equals(service.videoId())) return;
+        listening = true;
+        service.setListening(videoId, true);
+        finish();
+    }
+
+    private void enterSmallWindow() {
+        if (Build.VERSION.SDK_INT < 26 || controller == null || inPip()) return;
+        VideoSize size = controller.getVideoSize();
+        int ratio = VideoWindow.aspectThousandths(size.width, size.height, size.pixelWidthHeightRatio);
+        PictureInPictureParams.Builder params = new PictureInPictureParams.Builder().setAspectRatio(new Rational(ratio, 1000));
+        Rect bounds = new Rect();
+        View surface = playerView.getVideoSurfaceView();
+        if (surface != null && surface.getGlobalVisibleRect(bounds)) params.setSourceRectHint(bounds);
         try {
-            JSONObject pairing = new PairingStore(this).load();
-            if (pairing == null) { showError("手机未配对，请返回并重新连接电脑。", false); return; }
-            LanClient client = new LanClient(pairing);
-            OkHttpDataSource.Factory source = new OkHttpDataSource.Factory(client.mediaClient())
-                    .setDefaultRequestProperties(Collections.singletonMap("Authorization", "Bearer " + client.token()));
-            player = new ExoPlayer.Builder(this)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(source))
-                    .build();
-            player.addListener(new Player.Listener() {
-                @Override public void onPlaybackStateChanged(int state) {
-                    if (state == Player.STATE_READY) errorPanel.setVisibility(View.GONE);
-                }
-                @Override public void onPlayerError(PlaybackException error) {
-                    boolean codec = error.errorCode >= 4000 && error.errorCode < 5000;
-                    showError(codec
-                            ? "本手机不支持这段视频的编码。请在电脑端播放，或转换为 H.264/AAC MP4。"
-                            : "视频加载失败。请检查电脑和 Wi-Fi 连接，然后重试。", !codec);
-                }
-            });
-            playerView.setPlayer(player);
-            player.setMediaItem(new MediaItem.Builder()
-                    .setUri(client.url(path))
-                    .setMimeType(MimeTypes.VIDEO_MP4)
-                    .build());
-            if (resumePosition > 0) player.seekTo(resumePosition);
-            player.prepare();
-            if (resumePlaying) player.play();
-        } catch (Exception failure) {
-            showError("无法连接电脑的视频服务。请检查配对和网络后重试。", true);
+            playerView.hideController();
+            if (enterPictureInPictureMode(params.build())) return;
+        } catch (IllegalStateException | IllegalArgumentException | SecurityException ignored) {
+            // Some Android variants report support even when the user has disabled PiP.
         }
+        playerView.showController();
+        Toast.makeText(this, "无法开启小窗，请检查系统的画中画权限。", Toast.LENGTH_SHORT).show();
     }
 
-    private void showError(String message, boolean retry) {
-        errorText.setText(message);
-        retryButton.setVisibility(retry ? View.VISIBLE : View.GONE);
-        errorPanel.setVisibility(View.VISIBLE);
+    @Override public void onPictureInPictureModeChanged(boolean small, Configuration config) {
+        super.onPictureInPictureModeChanged(small, config);
+        if (small) wasInPip = true;
+        if (controller != null) refresh();
+        if (!small && !isFinishing()) playerView.showController();
     }
 
-    private Button toolbarButton(String label) {
-        Button button = new Button(this);
-        button.setAllCaps(false);
-        button.setText(label);
-        button.setTextColor(Color.WHITE);
-        button.setTextSize(14);
-        button.setBackgroundColor(Color.TRANSPARENT);
-        button.setMinWidth(dp(48));
-        button.setMinHeight(dp(48));
+    @Override public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        updateRotationLabel();
+    }
+
+    private boolean inPip() { return Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode(); }
+    private boolean landscape() { return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE; }
+    private void updateRotationLabel() { label(rotate, landscape() ? "切换至竖屏" : "切换至横屏"); }
+
+    private ImageButton addButton(LinearLayout parent, int icon, String description, View.OnClickListener action) {
+        ImageButton button = new ImageButton(this);
+        button.setImageResource(icon);
+        button.setBackgroundResource(R.drawable.video_control_background);
+        button.setFocusable(true);
+        label(button, description);
+        button.setOnClickListener(action);
+        parent.addView(button, new LinearLayout.LayoutParams(dp(48), dp(48)));
         return button;
+    }
+
+    private void label(ImageButton button, String description) {
+        button.setContentDescription(description);
+        TooltipCompat.setTooltipText(button, description);
+    }
+
+    private void enable(ImageButton button, boolean enabled) {
+        button.setEnabled(enabled);
+        button.setAlpha(enabled ? 1f : .38f);
     }
 
     private int dp(int value) { return Math.round(value * getResources().getDisplayMetrics().density); }

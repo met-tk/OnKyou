@@ -559,8 +559,17 @@ function App() {
     : (pairing ? 'lan' : 'local');
 
   useEffect(() => {
-    if (screen !== 'player' || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
-      if (!playback.workId || !playback.entryId) {
+    if (!playback.video || screen !== 'player') return;
+    setQueueSheetOpen(false);
+    setSleepSheetOpen(false);
+    setSubtitleOpen(false);
+    setSeekPosition(null);
+    setScreen(playerReturnScreen);
+  }, [playback.video, screen, playerReturnScreen]);
+
+  useEffect(() => {
+    if (screen !== 'player' || playback.video || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
+      if (playback.video || !playback.workId || !playback.entryId) {
         subtitleOwnerRef.current = null;
         setTrackSubtitles([]);
         setSelectedSubtitleId(null);
@@ -613,10 +622,10 @@ function App() {
         setSubtitleListLoading(false);
       });
     return () => { active = false; };
-  }, [screen, activePlaybackSource, pairing, playback.workId, playback.entryId, subtitleReloadKey]);
+  }, [screen, activePlaybackSource, pairing, playback.video, playback.workId, playback.entryId, subtitleReloadKey]);
 
   useEffect(() => {
-    if (screen !== 'player' || !subtitleOpen || !playback.workId || !selectedSubtitleId || (activePlaybackSource === 'lan' && !pairing)) {
+    if (screen !== 'player' || playback.video || !subtitleOpen || !playback.workId || !selectedSubtitleId || (activePlaybackSource === 'lan' && !pairing)) {
       if (!selectedSubtitleId) { setSubtitleContent(null); setSubtitleContentLoading(false); }
       return;
     }
@@ -646,17 +655,17 @@ function App() {
         setSubtitleContentLoading(false);
       });
     return () => { active = false; };
-  }, [screen, subtitleOpen, activePlaybackSource, pairing, playback.workId, selectedSubtitleId, subtitleReloadKey]);
+  }, [screen, subtitleOpen, activePlaybackSource, pairing, playback.video, playback.workId, selectedSubtitleId, subtitleReloadKey]);
 
   useEffect(() => {
-    if (!Capacitor.isNativePlatform() || !playback.workId || !playback.entryId) return;
+    if (!Capacitor.isNativePlatform() || playback.video || !playback.workId || !playback.entryId) return;
     if (subtitleOwnerRef.current !== `${playback.workId}:${playback.entryId}`) return;
     void native.setFloatingLyricsSubtitle({
       workId: playback.workId,
       trackId: playback.entryId,
       subtitleId: selectedSubtitleId,
     }).catch(() => {});
-  }, [playback.workId, playback.entryId, selectedSubtitleId]);
+  }, [playback.video, playback.workId, playback.entryId, selectedSubtitleId]);
 
   const switchSource = (next: LibrarySource) => {
     if (next === librarySource) return;
@@ -942,7 +951,7 @@ function App() {
   };
 
   const control = async (
-    action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump',
+    action: Parameters<typeof native.control>[0]['action'],
     value?: number,
   ) => {
     try {
@@ -1190,13 +1199,18 @@ function App() {
         {expanded.has(entry.path) && <div className="folder-children">{renderTree(entry.path, depth + 1)}</div>}
       </div>
     );
-    if (entry.type === 'video') return (
-      <button key={entry.id} className="track-row video-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => openVideo(entry)}>
-        <span className="track-icon"><Video size={17} /></span>
-        <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
-        <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'VIDEO'}</span>
-      </button>
-    );
+    const current = activePlaybackSource === librarySource && playback.workId === work?.id && playback.entryId === entry.id;
+    if (entry.type === 'video') {
+      const active = current && playback.video;
+      return (
+        <button key={entry.id} data-entry-id={entry.id} className={`track-row video-row${active ? ' active' : ''}`} aria-current={active || undefined}
+          style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => active ? control('showVideo') : openVideo(entry)}>
+          <span className="track-icon"><Video size={17} /></span>
+          <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
+          <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'VIDEO'}</span>
+        </button>
+      );
+    }
     if (entry.type === 'image' && entry.url) {
       const imageIndex = imageEntries.findIndex(item => item.id === entry.id);
       return (
@@ -1224,7 +1238,7 @@ function App() {
         <span className="track-extension">WMA</span>
       </div>
     );
-    const active = playback.workId === work?.id && playback.entryId === entry.id;
+    const active = current && !playback.video;
     const trackTitle = entry.name.replace(/\.[^.]+$/, '');
     return (
       <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => playTrack(entry)}>
@@ -2041,7 +2055,30 @@ function App() {
         </div>
       )}
 
-      {screen !== 'connection' && playback.entryId && screen !== 'player' && !selectMode && (
+      {screen !== 'connection' && playback.entryId && screen !== 'player' && !selectMode && (playback.video ? (
+        <div className={`mini-player video-mini${screen === 'work' ? ' in-work' : ''}`} role="group" aria-label="视频播放">
+          <div className="video-mini-source">
+            <button className="mini-control" aria-label="返回视频画面" title="返回视频画面" onClick={() => control('showVideo')}>
+              <Video size={23} aria-hidden="true" />
+            </button>
+            <div className="mini-info">
+              <MarqueeText as="strong" text={playback.title} />
+              {playback.error ? <small role="alert">{playback.error}</small> : (
+                <small>{formatTime(playback.positionMs)}{playback.durationMs > 0 && ` / ${formatTime(playback.durationMs)}`}</small>
+              )}
+            </div>
+          </div>
+          {!playback.error && (
+            <button className="mini-control" aria-label={playback.playing ? '暂停视频' : '继续播放视频'} title={playback.playing ? '暂停视频' : '继续播放视频'}
+              onClick={() => control(playback.playing ? 'pause' : 'play')}>
+              {playback.playing ? <Pause size={21} fill="currentColor" aria-hidden="true" /> : <Play size={21} fill="currentColor" aria-hidden="true" />}
+            </button>
+          )}
+          <button className="mini-control" aria-label="关闭视频" title="关闭视频" onClick={() => control('closeVideo')}>
+            <X size={21} aria-hidden="true" />
+          </button>
+        </div>
+      ) : (
         <button className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} onClick={openPlayer}>
           <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
           <span className="mini-info"><MarqueeText as="strong" text={playback.title} /><small>{playback.artist}</small></span>
@@ -2049,7 +2086,7 @@ function App() {
             {playback.playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
           </span>
         </button>
-      )}
+      ))}
 
       {(screen === 'library' || screen === 'sources' || (screen === 'settings' && canReturnLibrary)) && !selectMode && (
         <nav className="bottom-nav" aria-label="主导航">

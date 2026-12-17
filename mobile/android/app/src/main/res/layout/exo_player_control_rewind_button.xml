@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<merge xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
+    tools:override="true">
+    <ImageButton
+        android:id="@id/exo_rew"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:background="@drawable/video_control_background"
+        android:contentDescription="@string/video_seek_back" />
+</merge>

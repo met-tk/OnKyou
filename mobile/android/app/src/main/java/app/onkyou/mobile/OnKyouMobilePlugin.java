@@ -22,6 +22,7 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.session.MediaController;
@@ -198,7 +199,10 @@ public final class OnKyouMobilePlugin extends Plugin {
                     activeClientKey = null;
                     new PairingStore(getContext()).save(pairing);
                 }
-                handler.post(() -> call.resolve(publicPairing(pairing)));
+                handler.post(() -> {
+                    dropLanPlayback();
+                    call.resolve(publicPairing(pairing));
+                });
             } catch (Exception failure) { call.reject(failure.getMessage()); }
         });
     }
@@ -208,15 +212,15 @@ public final class OnKyouMobilePlugin extends Plugin {
         call.resolve(new JSObject().put("pairing", pairing == null ? JSONObject.NULL : publicPairing(pairing)));
     }
 
+    private void dropLanPlayback() {
+        playEpoch.incrementAndGet();
+        PlaybackService service = PlaybackService.current();
+        if (service != null) service.disconnectLan();
+    }
+
     @PluginMethod public void disconnect(PluginCall call) {
         handler.post(() -> {
-            String currentSource = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE)
-                    .getString("playSource", "local");
-            if ("lan".equals(currentSource)) {
-                playEpoch.incrementAndGet();
-                PlaybackService.clearSleep();
-                if (controller != null) { controller.stop(); controller.clearMediaItems(); }
-            }
+            dropLanPlayback();
             synchronized (this) {
                 pairingEpoch++;
                 activeClient = null;
@@ -389,6 +393,8 @@ public final class OnKyouMobilePlugin extends Plugin {
 
                 withController(call, media -> {
                     if (playEpoch.get() != requestPlayEpoch) { call.resolve(); return; }
+                    PlaybackService service = PlaybackService.current();
+                    if (service != null) service.closeVideo(service.videoId(), false);
                     prefs.edit()
                             .putString("coverPath", finalCoverPath)
                             .putString("playSource", isLocal ? "local" : "lan")
@@ -404,61 +410,53 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     @PluginMethod public void openVideo(PluginCall call) {
-        String source = call.getString("source", "");
         String path = call.getString("path", "");
-        String workId = call.getString("workId", "");
-        String entryId = call.getString("entryId", "");
         String title = call.getString("title", "视频");
-        if (title.length() > 200) title = title.substring(0, 200);
-        final String videoTitle = title;
-
-        boolean isLocal = "local".equals(source) || path.startsWith("local://video/");
-        if (isLocal) {
-            if ((workId.isEmpty() || entryId.isEmpty()) && path.startsWith("local://video/")) {
-                String rest = path.substring("local://video/".length());
-                int slash = rest.indexOf('/');
-                if (slash > 0 && slash < rest.length() - 1) {
-                    workId = rest.substring(0, slash);
-                    entryId = rest.substring(slash + 1);
-                }
-            }
-            final String wid = workId;
-            final String eid = entryId;
-            io.execute(() -> {
-                try {
-                    LocalLibraryStore.MediaResolution res = localStore.resolveVideo(wid, eid);
-                    localStore.recordWorkPlayed(wid);
-                    handler.post(() -> {
-                        try {
-                            if (controller != null) controller.pause();
-                            Intent intent = new Intent(getContext(), VideoActivity.class);
-                            intent.putExtra(VideoActivity.EXTRA_URI, res.uri.toString());
-                            intent.putExtra(VideoActivity.EXTRA_TITLE, videoTitle);
-                            getActivity().startActivity(intent);
-                            call.resolve();
-                        } catch (Exception failure) { call.reject("无法打开视频播放器：" + failure.getMessage()); }
-                    });
-                } catch (Exception failure) {
-                    call.reject(failure.getMessage());
-                }
-            });
+        final VideoSource source;
+        try {
+            source = VideoSource.fromRequest(path, call.getString("source", ""),
+                    call.getString("workId", ""), call.getString("entryId", ""));
+        } catch (IllegalArgumentException error) {
+            call.reject(error.getMessage());
             return;
         }
-
-        if (!path.matches("/v1/works/[A-Za-z0-9_-]+/videos/[A-Za-z0-9_-]+")) {
-            call.reject("视频地址无效"); return;
-        }
-        if (new PairingStore(getContext()).load() == null) { call.reject("请先与电脑配对"); return; }
-        handler.post(() -> {
+        long request = playEpoch.incrementAndGet();
+        io.execute(() -> {
             try {
-                if (controller != null) controller.pause();
-                Intent intent = new Intent(getContext(), VideoActivity.class);
-                intent.putExtra(VideoActivity.EXTRA_PATH, path);
-                intent.putExtra(VideoActivity.EXTRA_TITLE, videoTitle);
-                getActivity().startActivity(intent);
-                call.resolve();
-            } catch (Exception failure) { call.reject("无法打开视频播放器：" + failure.getMessage()); }
+                MediaItem.Builder item = new MediaItem.Builder().setMediaId(source.mediaId())
+                        .setMediaMetadata(new MediaMetadata.Builder()
+                                .setTitle(title.substring(0, Math.min(title.length(), 200)))
+                                .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO).build());
+                if ("local".equals(source.source)) {
+                    Uri uri = localStore.resolveVideo(source.workId, source.entryId).uri;
+                    if (!"content".equals(uri.getScheme()) && !"file".equals(uri.getScheme())) {
+                        throw new IllegalArgumentException("本地视频地址无效");
+                    }
+                    item.setUri(uri);
+                    localStore.recordWorkPlayed(source.workId);
+                } else {
+                    item.setUri(pairedClient().url(path)).setMimeType(MimeTypes.VIDEO_MP4);
+                }
+                withController(call, media -> {
+                    if (request != playEpoch.get()) { call.resolve(); return; }
+                    PlaybackService service = PlaybackService.current();
+                    if (service == null) { call.reject("播放器未连接"); return; }
+                    service.openVideo(item.build());
+                    showVideo(call, service);
+                });
+            } catch (Exception failure) { call.reject(failure.getMessage()); }
         });
+    }
+
+    private void showVideo(PluginCall call, PlaybackService service) {
+        if (service == null || service.videoId() == null) { call.reject("视频已关闭"); return; }
+        try {
+            getActivity().startActivity(new Intent(getActivity(), VideoActivity.class));
+            call.resolve();
+        } catch (Exception failure) {
+            service.closeVideo(service.videoId(), true);
+            call.reject("无法打开视频播放器");
+        }
     }
 
     @PluginMethod public void control(PluginCall call) {
@@ -466,7 +464,18 @@ public final class OnKyouMobilePlugin extends Plugin {
         Double value = call.getDouble("value");
         withController(call, media -> {
             switch (action) {
-                case "play": media.play(); break;
+                case "showVideo":
+                    showVideo(call, PlaybackService.current());
+                    return;
+                case "closeVideo":
+                    PlaybackService service = PlaybackService.current();
+                    MediaItem current = media.getCurrentMediaItem();
+                    if (service != null && current != null) service.closeVideo(current.mediaId, true);
+                    break;
+                case "play":
+                    if (media.getPlaybackState() == Player.STATE_ENDED) media.seekToDefaultPosition();
+                    media.play();
+                    break;
                 case "pause": media.pause(); break;
                 case "next": media.seekToNextMediaItem(); break;
                 case "previous": media.seekToPreviousMediaItem(); break;
@@ -1245,10 +1254,13 @@ public final class OnKyouMobilePlugin extends Plugin {
         SharedPreferences prefs = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
         String source = prefs.getString("playSource", "local");
         MediaItem item = media.getCurrentMediaItem();
-        String[] ids = item == null ? new String[0] : item.mediaId.split(":", 2);
+        VideoSource video = item == null ? null : VideoSource.fromMediaId(item.mediaId);
+        if (video != null) source = video.source;
+        String[] ids = video != null ? new String[]{video.workId, video.entryId}
+                : item == null ? new String[0] : item.mediaId.split(":", 2);
 
         JSArray queue = new JSArray();
-        int count = Math.min(media.getMediaItemCount(), 1000);
+        int count = video == null ? Math.min(media.getMediaItemCount(), 1000) : 0;
         for (int i = 0; i < count; i++) {
             MediaItem mi = media.getMediaItemAt(i);
             String[] qIds = mi.mediaId.split(":", 2);
@@ -1261,7 +1273,7 @@ public final class OnKyouMobilePlugin extends Plugin {
 
         String errorMsg = null;
         if (media.getPlayerError() != null) {
-            errorMsg = "local".equals(source)
+            errorMsg = video != null ? "视频播放中断，请打开画面重试。" : "local".equals(source)
                     ? "本地音频读取失败，请检查文件权限后重试。"
                     : "播放中断。请确认电脑仍在运行、手机连接同一 Wi-Fi，然后重试。";
         }
@@ -1272,8 +1284,10 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("source", source)
                 .put("title", item == null || item.mediaMetadata.title == null ? "" : item.mediaMetadata.title.toString())
                 .put("artist", item == null || item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist.toString())
-                .put("coverPath", prefs.getString("coverPath", null))
-                .put("playing", media.isPlaying())
+                .put("video", video != null)
+                .put("coverPath", video == null ? prefs.getString("coverPath", null) : JSONObject.NULL)
+                .put("playing", video == null ? media.isPlaying() : media.getPlayWhenReady()
+                        && media.getPlaybackState() != Player.STATE_ENDED && media.getPlayerError() == null)
                 .put("error", errorMsg == null ? JSONObject.NULL : errorMsg)
                 .put("positionMs", Math.max(0, media.getCurrentPosition()))
                 .put("durationMs", Math.max(0, media.getDuration()))

@@ -198,6 +198,14 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .mini-info strong { font-size: 12px; font-weight: 600; }
 .mini-info small { font-size: 11px; color: var(--muted); }
 .mini-control { padding: 10px; display: grid; place-items: center; }
+.video-mini { gap: 2px; }
+.video-mini .mini-control { flex: none; width: 46px; height: 48px; border: 0; border-radius: 6px; background: none; color: inherit; }
+.video-mini .mini-control:active { background: var(--panel); }
+.video-mini-source { position: relative; display: flex; flex: 1; min-width: 0; align-items: center; gap: 8px; }
+.video-mini-source .mini-control { color: var(--accent); background: var(--panel); }
+.video-mini-source .mini-control::after { content: ""; position: absolute; inset: 0; z-index: 1; }
+.video-mini-source small { font-variant-numeric: tabular-nums; }
+.video-mini-source [role="alert"] { color: var(--error-text); }
 .subbar { display: flex; align-items: center; justify-content: space-between; height: calc(59px + var(--safe-area-inset-top, env(safe-area-inset-top))); padding: var(--safe-area-inset-top, env(safe-area-inset-top)) 20px 0; font-size: 12px; color: var(--muted); }
 .icon-button { border: 0; background: none; color: var(--accent); padding: 5px; }
 .subbar-spacer { width: 33px; }
@@ -232,7 +240,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .folder-children { border-left: 1px solid var(--border); margin-left: 22px; }
 .track-row { gap: 10px; color: var(--text); font-size: 12px; }
 .track-row.active { color: var(--accent); background: var(--raised-strong); }
-.track-row.video-row { color: var(--text); }
 .track-row.video-row .track-icon, .track-row.image-row .track-icon { color: var(--accent); }
 .track-row.unsupported { color: var(--subtle); }
 .track-icon { flex: none; color: var(--subtle); width: 18px; display: grid; place-items: center; }

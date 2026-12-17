@@ -1,5 +1,6 @@
 package app.onkyou.mobile;
 
+import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -13,7 +14,9 @@ import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
+import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.BaseDataSource;
 import androidx.media3.datasource.DataSource;
@@ -28,7 +31,9 @@ import androidx.media3.session.MediaSessionService;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class PlaybackService extends MediaSessionService {
@@ -121,6 +126,113 @@ public final class PlaybackService extends MediaSessionService {
 
     private MediaSession mediaSession;
     private ExoPlayer player;
+    private AudioQueue suspendedAudio;
+
+    // Only the service owns the player. The two activities and Capacitor callbacks run on its main looper.
+    static PlaybackService current() { return activeInstance; }
+
+    private static final class AudioQueue {
+        final List<MediaItem> items = new ArrayList<>();
+        final int index;
+        final long position;
+        final PlaybackParameters parameters;
+        final TrackSelectionParameters trackSelection;
+        final int repeat;
+        final boolean shuffle;
+
+        AudioQueue(Player player) {
+            for (int i = 0; i < player.getMediaItemCount(); i++) items.add(player.getMediaItemAt(i));
+            index = player.getCurrentMediaItemIndex();
+            position = player.getPlaybackState() == Player.STATE_ENDED ? 0 : Math.max(0, player.getCurrentPosition());
+            parameters = player.getPlaybackParameters();
+            trackSelection = player.getTrackSelectionParameters();
+            repeat = player.getRepeatMode();
+            shuffle = player.getShuffleModeEnabled();
+        }
+    }
+
+    private PendingIntent sessionActivity(Class<?> activity) {
+        Intent intent = new Intent(this, activity).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        return PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    String videoId() {
+        MediaItem item = player.getCurrentMediaItem();
+        return item != null && VideoSource.fromMediaId(item.mediaId) != null ? item.mediaId : null;
+    }
+
+    void openVideo(MediaItem item) {
+        if (item.mediaId.equals(videoId())) {
+            setListening(item.mediaId, false);
+            return;
+        }
+        persistPosition();
+        if (suspendedAudio == null) suspendedAudio = new AudioQueue(player);
+        player.pause();
+        player.setRepeatMode(Player.REPEAT_MODE_OFF);
+        player.setShuffleModeEnabled(false);
+        player.setPlaybackParameters(PlaybackParameters.DEFAULT);
+        player.setTrackSelectionParameters(suspendedAudio.trackSelection.buildUpon().clearOverrides().build());
+        long position = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("position:" + item.mediaId, 0);
+        player.setMediaItem(item, position);
+        setListening(item.mediaId, false);
+        mediaSession.setSessionActivity(sessionActivity(VideoActivity.class));
+        player.prepare();
+        player.play();
+    }
+
+    void setListening(String id, boolean listen) {
+        if (id == null || !id.equals(videoId())) return;
+        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen).build());
+    }
+
+    boolean pauseVideo(String id) {
+        if (id == null || !id.equals(videoId())) return false;
+        boolean resume = player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED
+                && player.getPlayerError() == null;
+        player.pause();
+        persistPosition();
+        return resume;
+    }
+
+    // A closing window must never stop a newer selection or resume the old audio by itself.
+    void closeVideo(String id, boolean restoreAudio) {
+        if (id == null || !id.equals(videoId())) return;
+        persistPosition();
+        AudioQueue queue = suspendedAudio;
+        suspendedAudio = null;
+        player.pause();
+        player.stop();
+        setListening(id, false);
+        player.clearMediaItems();
+        mediaSession.setSessionActivity(sessionActivity(MainActivity.class));
+        if (queue == null) return;
+        player.setRepeatMode(queue.repeat);
+        player.setShuffleModeEnabled(queue.shuffle);
+        player.setPlaybackParameters(queue.parameters);
+        player.setTrackSelectionParameters(queue.trackSelection);
+        if (restoreAudio && !queue.items.isEmpty()) {
+            player.setMediaItems(queue.items, queue.index, queue.position);
+            player.prepare();
+        }
+    }
+
+    void disconnectLan() {
+        boolean lanQueue = "lan".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("playSource", "local"));
+        VideoSource video = VideoSource.fromMediaId(videoId());
+        if (video != null) {
+            if (lanQueue && suspendedAudio != null) suspendedAudio.items.clear();
+            if ("local".equals(video.source)) return;
+            closeVideo(video.mediaId(), true);
+        } else if (lanQueue) {
+            persistPosition();
+            player.stop();
+            player.clearMediaItems();
+        } else return;
+        clearSleep();
+    }
+
     private String previousMediaId;
     private final Object lanLock = new Object();
     private LanClient cachedLanClient;
@@ -151,6 +263,7 @@ public final class PlaybackService extends MediaSessionService {
             DefaultDataSource.Factory sourceFactory = new DefaultDataSource.Factory(this, lanHttpFactory);
 
             player = new ExoPlayer.Builder(this)
+                    .setHandleAudioBecomingNoisy(true)
                     .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(sourceFactory))
                     .build();
             player.setWakeMode(C.WAKE_MODE_NETWORK);
@@ -186,7 +299,8 @@ public final class PlaybackService extends MediaSessionService {
                     }
                 }
             });
-            mediaSession = new MediaSession.Builder(this, player).build();
+            mediaSession = new MediaSession.Builder(this, player)
+                    .setSessionActivity(sessionActivity(MainActivity.class)).build();
             handler.postDelayed(saveProgress, 5000);
         } catch (Exception failure) {
             stopSelf();

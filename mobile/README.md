@@ -1,10 +1,10 @@
 # 音境 OnKyou（おんきょう）Android 版
 
-[下载 Android 1.0.1 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.1/OnKyou-1.0.1-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
+[下载 Android 1.0.2 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.2/OnKyou-1.0.2-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
 
 Android 7.0 及以上可用。手机既能单独管理本地文件，也能通过局域网播放电脑上的收藏。先按音声所在的位置选择入口，之后在「设置」的「音声数据源」中随时切换。
 
-> 下图使用 1.0.1 发布 APK 内的界面资源，在手机尺寸下渲染。作品、封面、字幕和原生播放状态使用示例数据。截图来源见[版本验证记录](../docs/VALIDATION.md)。
+> 下图使用 1.0.2 发布 APK 内的界面资源，在手机尺寸下渲染。作品、封面、字幕和原生播放状态使用示例数据。截图来源见[版本验证记录](../docs/VALIDATION.md)。
 
 ## 第一次打开
 
@@ -15,7 +15,7 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 | 添加文件夹或扫码 | 切换来源与外观 | 浏览音声库 |
 | :---: | :---: | :---: |
-| ![本机文件夹、扫描或粘贴配对内容](../docs/screenshots/v1.0.1/mobile-connect.png) | ![音声数据源、主题和音声库视图](../docs/screenshots/v1.0.1/mobile-settings.png) | ![音声库搜索、筛选与继续收听](../docs/screenshots/v1.0.1/mobile-library.png) |
+| ![本机文件夹、扫描或粘贴配对内容](../docs/screenshots/v1.0.2/mobile-connect.png) | ![音声数据源、主题和音声库视图](../docs/screenshots/v1.0.2/mobile-settings.png) | ![音声库搜索、筛选与继续收听](../docs/screenshots/v1.0.2/mobile-library.png) |
 
 电脑音声库是只读的。切换到本地存储会保留配对。要重新连接或清除配对，请在「设置」的「电脑连接」中选择「刷新电脑音声库」「重新扫码」或「断开这台电脑」。如果电脑休眠、断网或关闭同步服务，手机将无法继续读取电脑文件。
 
@@ -25,17 +25,29 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 | 播放列表 | 作品详情 |
 | :---: | :---: |
-| <img src="../docs/screenshots/v1.0.1/mobile-playlists.png" alt="右侧抽屉可查看最近收听、收藏、本地目录和自建列表" width="265"> | <img src="../docs/screenshots/v1.0.1/mobile-detail.png" alt="作品详情中的爱心、加入列表、编辑、换封面和音轨入口" width="265"> |
+| <img src="../docs/screenshots/v1.0.2/mobile-playlists.png" alt="右侧抽屉可查看最近收听、收藏、本地目录和自建列表" width="265"> | <img src="../docs/screenshots/v1.0.2/mobile-detail.png" alt="作品详情中的爱心、加入列表、编辑、换封面和音轨入口" width="265"> |
 
 - **查找与归类**　点右上角打开播放列表，查看全部作品、最近收听、收藏和自建列表。在本地库可以新建、重命名、删除列表，多选作品后批量收藏或加入列表。
 - **编辑和匹配**　本地作品详情右上角的铅笔可修改标题、编号、社团、声优、标签和简介，也能从 DLsite 匹配资料。点封面右下角更换图片。在音声库可批量匹配，在「本地音声库」设置资料语言、抓取间隔或清空元数据缓存。
 - **浏览附属文件**　从「音轨与文件夹」选择分支或音轨。带插画的作品有「图片」页，可全屏查看、缩放和滑动切换。点视频打开独立播放器，可切换横竖屏。普通文本预览仅适用于本地库。
 
+## 视频后台听与小窗播放
+
+打开作品中的本地视频或电脑共享的 MP4，轻点画面可显示顶部工具栏。
+
+- **后台听**　播放时点耳机图标收起画面。切换应用或锁屏后仍可听声音，可从系统媒体控件暂停或继续。没有可播放音轨的视频无法开启此功能。
+- **小窗播放**　点小窗图标进入系统画中画。拖动小窗可调整位置，轻点后可暂停、恢复全屏或关闭。需要 Android 8.0 及以上且设备支持画中画。如果系统禁止进入小窗，请在系统设置中允许音境使用画中画。
+- **回到画面**　点底部迷你播放条的视频图标或片名，回到当前进度。点关闭图标或从全屏播放器返回，会结束视频，之前的音频队列保留在暂停位置。
+
+<img src="../docs/screenshots/v1.0.2/mobile-video-mini.png" alt="Android 视频后台听，底部迷你播放条可以返回画面、暂停或关闭视频" width="300">
+
+播放电脑共享视频时，电脑需保持开机、同步服务运行，手机需保持局域网连接。
+
 ## 收听和跟读
 
 | 正在播放 | 滚动字幕 | 睡眠定时 |
 | :---: | :---: | :---: |
-| ![封面两侧后退与前进 15 秒，底部可变速、看队列或定时](../docs/screenshots/v1.0.1/mobile-player.png) | ![当前台词高亮，点带时间的台词可以跳转](../docs/screenshots/v1.0.1/mobile-player-subtitle.png) | ![预设分钟、播完当前音轨后暂停和自定义定时](../docs/screenshots/v1.0.1/mobile-timer.png) |
+| ![封面两侧后退与前进 15 秒，底部可变速、看队列或定时](../docs/screenshots/v1.0.2/mobile-player.png) | ![当前台词高亮，点带时间的台词可以跳转](../docs/screenshots/v1.0.2/mobile-player-subtitle.png) | ![预设分钟、播完当前音轨后暂停和自定义定时](../docs/screenshots/v1.0.2/mobile-timer.png) |
 
 1. 点音轨播放，再点底部迷你播放器展开「正在播放」。封面两侧按钮可后退或前进 15 秒，也能拖动进度条、从队列选轨或用「查看所属作品」定位当前音轨。重新打开同一音轨时会尝试恢复上次进度。
 2. 点倍速数字选择 0.5 至 2 倍之间的七档速度。支持顺序播放、单曲循环、列表循环和随机播放。点击社团或声优标签可找到同类作品。
@@ -47,7 +59,7 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 在「设置」中找到「应用更新」，点「检查更新」。有新版时，点「立即更新」下载并校验 APK，再按系统提示安装。首次可能需要允许音境安装应用，授权后返回即可。取消安装后，可在本次会话中点「继续安装」复用已校验的文件。
 
-<img src="../docs/screenshots/v1.0.1/mobile-update.png" alt="Android 当前版本 v1.0.1、检查更新与自动检查开关" width="370">
+<img src="../docs/screenshots/v1.0.2/mobile-update.png" alt="Android 当前版本 v1.0.2、检查更新与自动检查开关" width="370">
 
 默认在启动时和前台使用期间每 6 小时检查一次。关掉自动检查后仍可手动检查。只发布 Windows 安装包的版本不会触发 Android 更新提醒。
 
@@ -57,4 +69,4 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 在项目根目录运行 `node scripts/setup-android-toolchain.cjs`，使用便携 ZIP 准备项目 `.tools/` 内的 JDK 和 Android 命令行工具。再用项目内 `sdkmanager.bat` 安装 `platforms;android-36`、`build-tools;36.0.0`、`platform-tools` 并接受 SDK 许可证。完成后在 `mobile/` 运行 `npm ci` 与 `npm run android:debug`。构建脚本只使用项目内的 JDK、SDK 与 Gradle 缓存，不修改系统 PATH、注册表或全局安装。
 
-构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.1-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.1/OnKyou-1.0.1-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。
+构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.2-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.2/OnKyou-1.0.2-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。
