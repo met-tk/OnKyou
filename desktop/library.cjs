@@ -33,6 +33,77 @@ const DEFAULT_DESKTOP_LYRICS = {
 const RENAME_RETRY_DELAYS_MS = [15, 30, 60, 100, 160, 240, 360];
 const RENAME_LOCK_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
+async function readJsonWithRetry(file, attempts = 4, delayMs = 45) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      return { found: true, data: JSON.parse(await fsp.readFile(file, 'utf8')) };
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return { found: false, data: null };
+      if (attempt < attempts - 1) await new Promise(resolve => setTimeout(resolve, delayMs * (attempt + 1)));
+      else throw error;
+    }
+  }
+  return { found: false, data: null };
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== 'ESRCH';
+  }
+}
+
+async function withFileLock(lockPath, fn, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  const nonce = crypto.randomBytes(12).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
+  while (true) {
+    let handle = null;
+    try {
+      handle = await fsp.open(lockPath, 'wx');
+      await handle.writeFile(payload, 'utf8');
+      await handle.close();
+      handle = null;
+      try {
+        return await fn();
+      } finally {
+        try {
+          const current = JSON.parse(await fsp.readFile(lockPath, 'utf8'));
+          if (current?.nonce === nonce) await fsp.rm(lockPath, { force: true });
+        } catch { /* lock already gone or replaced */ }
+      }
+    } catch (error) {
+      if (handle) await handle.close().catch(() => {});
+      if (!error || error.code !== 'EEXIST') throw error;
+      try {
+        const stat = await fsp.stat(lockPath);
+        const age = Date.now() - stat.mtimeMs;
+        let stale = age > 10_000;
+        if (!stale && age > 500) {
+          const raw = await fsp.readFile(lockPath, 'utf8').catch(() => '');
+          try {
+            const parsed = JSON.parse(raw);
+            if (!isProcessAlive(parsed?.pid)) stale = true;
+          } catch { /* unreadable lock, wait for timeout */ }
+        }
+        if (stale) {
+          await fsp.rm(lockPath, { force: true }).catch(() => {});
+          continue;
+        }
+      } catch { /* lock disappeared, retry immediately */ continue; }
+      if (Date.now() >= deadline) {
+        const err = new Error('音声库正忙，请稍后重试。');
+        err.status = 503;
+        throw err;
+      }
+      await new Promise(resolve => setTimeout(resolve, 20 + Math.floor(Math.random() * 25)));
+    }
+  }
+}
+
 async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
   let lastError = null;
   for (let attempt = 0; attempt <= RENAME_RETRY_DELAYS_MS.length; attempt++) {
@@ -263,6 +334,7 @@ class LibraryStore {
   constructor(dataDir, options = {}) {
     this.dataDir = path.resolve(dataDir);
     this.stateFile = path.join(this.dataDir, 'library.json');
+    this.lockFile = path.join(this.dataDir, 'library.json.lock');
     this.metadataCacheFile = path.join(this.dataDir, 'metadata-cache.json');
     this.metadataLogFile = path.join(this.dataDir, 'logs', 'metadata-sync.log');
     this.fetch = options.fetch || globalThis.fetch;
@@ -271,6 +343,8 @@ class LibraryStore {
     this.createSquareIconPng = options.createSquareIconPng;
     this.setWinAttributes = options.setWinAttributes;
     this.trashItem = typeof options.trashItem === 'function' ? options.trashItem : null;
+    this.onStateWritten = typeof options.onStateWritten === 'function' ? options.onStateWritten : null;
+    this.onExternalPlaylists = typeof options.onExternalPlaylists === 'function' ? options.onExternalPlaylists : null;
     this.readOnly = Boolean(options.readOnly);
     this.thumbnailJobs = new Map();
     this.thumbnailQueue = Promise.resolve();
@@ -280,6 +354,8 @@ class LibraryStore {
     this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
     this.entries = new Map();
     this.hasScanned = false;
+    this.stateVersion = 0;
+    this.lastSyncedPlaylistsJson = '[]';
     this.writeQueue = Promise.resolve();
     this.scanQueue = Promise.resolve();
   }
@@ -311,6 +387,7 @@ class LibraryStore {
       },
       warnings: [],
     };
+    this.lastSyncedPlaylistsJson = JSON.stringify(this.state.playlists);
   }
 
   async init() {
@@ -332,16 +409,37 @@ class LibraryStore {
 
   async persist() {
     if (this.readOnly) throw new Error('只读音声库不允许写入。');
-    const content = JSON.stringify(this.state, null, 2);
     const write = async () => {
       await fsp.mkdir(this.dataDir, { recursive: true });
-      const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-      try {
-        await fsp.writeFile(temporary, content, 'utf8');
-        await atomicReplaceFile(temporary, this.stateFile);
-      } finally {
-        await fsp.rm(temporary, { force: true }).catch(() => {});
-      }
+      let mergedExternalPlaylists = false;
+      await withFileLock(this.lockFile, async () => {
+        const currentPlaylistsJson = JSON.stringify(this.state.playlists);
+        if (currentPlaylistsJson === this.lastSyncedPlaylistsJson) {
+          try {
+            const existing = await readJsonWithRetry(this.stateFile, 3, 35);
+            if (existing.found && existing.data && Array.isArray(existing.data.playlists)) {
+              const diskPlaylists = savedPlaylists(existing.data.playlists);
+              const diskPlaylistsJson = JSON.stringify(diskPlaylists);
+              if (diskPlaylistsJson !== this.lastSyncedPlaylistsJson) {
+                this.state.playlists = diskPlaylists;
+                mergedExternalPlaylists = true;
+              }
+            }
+          } catch { /* ignore unreadable prior file during write */ }
+        }
+        const content = JSON.stringify(this.state, null, 2);
+        const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+        try {
+          await fsp.writeFile(temporary, content, 'utf8');
+          await atomicReplaceFile(temporary, this.stateFile);
+        } finally {
+          await fsp.rm(temporary, { force: true }).catch(() => {});
+        }
+        this.lastSyncedPlaylistsJson = JSON.stringify(this.state.playlists);
+        this.stateVersion += 1;
+        this.onStateWritten?.();
+      });
+      if (mergedExternalPlaylists) this.onExternalPlaylists?.();
     };
     this.writeQueue = this.writeQueue.catch(() => {}).then(write);
     return this.writeQueue;
@@ -446,6 +544,134 @@ class LibraryStore {
       await this.persist();
     }
     return this.getLibrary();
+  }
+
+  async playlistMutate(operation) {
+    if (!operation || typeof operation !== 'object') {
+      const err = new Error('播放列表操作无效。'); err.status = 400; throw err;
+    }
+    const run = async () => {
+      await fsp.mkdir(this.dataDir, { recursive: true });
+      return withFileLock(this.lockFile, async () => {
+        let loaded;
+        try {
+          loaded = await readJsonWithRetry(this.stateFile, 4, 45);
+        } catch {
+          const err = new Error('音声库数据暂不可读，请稍后重试。'); err.status = 500; throw err;
+        }
+        const diskState = loaded.found ? loaded.data : null;
+        if (!diskState || !Array.isArray(diskState.roots) || !Array.isArray(diskState.works)) {
+          const err = new Error('音声库数据无效。'); err.status = 500; throw err;
+        }
+        const playlists = savedPlaylists(diskState.playlists);
+        const validWorkIds = new Set(diskState.works.map(item => typeof item?.id === 'string' ? item.id.toLowerCase() : '').filter(Boolean));
+        const findPlaylist = id => {
+          if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+            const err = new Error('播放列表无效。'); err.status = 400; throw err;
+          }
+          const found = playlists.find(item => item.id === id);
+          if (!found) {
+            const err = new Error('播放列表不存在。'); err.status = 404; throw err;
+          }
+          return found;
+        };
+        const now = new Date().toISOString();
+        let changed = false;
+
+        if (operation.type === 'create') {
+          let name;
+          try { name = playlistName(operation.name); }
+          catch (e) { e.status = 400; throw e; }
+          if (playlists.length >= MAX_PLAYLISTS) {
+            const err = new Error(`最多创建 ${MAX_PLAYLISTS} 个播放列表。`); err.status = 400; throw err;
+          }
+          if (playlists.some(item => item.name.toLocaleLowerCase('zh-CN') === name.toLocaleLowerCase('zh-CN'))) {
+            const err = new Error('已有同名播放列表。'); err.status = 409; throw err;
+          }
+          playlists.push({ id: crypto.randomUUID(), name, workIds: [], createdAt: now, updatedAt: now });
+          changed = true;
+        } else if (operation.type === 'rename') {
+          const playlist = findPlaylist(operation.id);
+          let name;
+          try { name = playlistName(operation.name); }
+          catch (e) { e.status = 400; throw e; }
+          if (playlists.some(item => item.id !== playlist.id && item.name.toLocaleLowerCase('zh-CN') === name.toLocaleLowerCase('zh-CN'))) {
+            const err = new Error('已有同名播放列表。'); err.status = 409; throw err;
+          }
+          if (playlist.name !== name) {
+            playlist.name = name;
+            playlist.updatedAt = now;
+            changed = true;
+          }
+        } else if (operation.type === 'delete') {
+          const playlist = findPlaylist(operation.id);
+          const index = playlists.indexOf(playlist);
+          playlists.splice(index, 1);
+          changed = true;
+        } else if (operation.type === 'addWorks') {
+          const playlist = findPlaylist(operation.id);
+          const ids = Array.isArray(operation.workIds) ? operation.workIds : [];
+          if (!ids.length || ids.length > MAX_PLAYLIST_WORKS) {
+            const err = new Error('作品索引无效。'); err.status = 400; throw err;
+          }
+          const seen = new Set(playlist.workIds.map(item => item.toLowerCase()));
+          const additions = [];
+          for (const rawWorkId of ids) {
+            if (typeof rawWorkId !== 'string' || !/^[0-9a-f]{24}$/i.test(rawWorkId)) {
+              const err = new Error('作品索引无效。'); err.status = 400; throw err;
+            }
+            const workId = rawWorkId.toLowerCase();
+            if (!validWorkIds.has(workId)) {
+              const err = new Error('作品不在音声库中，请刷新后重试。'); err.status = 404; throw err;
+            }
+            if (!seen.has(workId)) {
+              seen.add(workId);
+              additions.push(workId);
+            }
+          }
+          if (additions.length) {
+            if (playlist.workIds.length + additions.length > MAX_PLAYLIST_WORKS) {
+              const err = new Error(`单个播放列表最多收录 ${MAX_PLAYLIST_WORKS} 部作品。`); err.status = 400; throw err;
+            }
+            playlist.workIds.push(...additions);
+            playlist.updatedAt = now;
+            changed = true;
+          }
+        } else if (operation.type === 'removeWork') {
+          const playlist = findPlaylist(operation.id);
+          if (typeof operation.workId !== 'string' || !/^[0-9a-f]{24}$/i.test(operation.workId)) {
+            const err = new Error('作品索引无效。'); err.status = 400; throw err;
+          }
+          const workId = operation.workId.toLowerCase();
+          if (playlist.workIds.some(item => item.toLowerCase() === workId)) {
+            playlist.workIds = playlist.workIds.filter(item => item.toLowerCase() !== workId);
+            playlist.updatedAt = now;
+            changed = true;
+          }
+        } else {
+          const err = new Error('不支持的播放列表操作。'); err.status = 400; throw err;
+        }
+
+        if (changed) {
+          diskState.playlists = playlists;
+          const content = JSON.stringify(diskState, null, 2);
+          const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+          try {
+            await fsp.writeFile(temporary, content, 'utf8');
+            await atomicReplaceFile(temporary, this.stateFile);
+          } finally {
+            await fsp.rm(temporary, { force: true }).catch(() => {});
+          }
+        }
+        this.state.playlists = playlists;
+        this.lastSyncedPlaylistsJson = JSON.stringify(playlists);
+        this.stateVersion += 1;
+        if (changed) this.onStateWritten?.();
+        return this.getLibrary();
+      });
+    };
+    this.writeQueue = this.writeQueue.catch(() => {}).then(run);
+    return this.writeQueue;
   }
 
   async addRoot(folder) {
@@ -569,28 +795,26 @@ class LibraryStore {
 
   reloadFromDisk() {
     const reload = async () => {
+      const startVersion = this.stateVersion;
       const prevRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
       const prevScanId = this.state.scanId || '';
       const prevWorkIds = new Set(this.state.works.map(work => work.id));
       const prevWarnings = this.state.warnings;
-      let loaded = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const saved = JSON.parse(await fsp.readFile(this.stateFile, 'utf8'));
-          this._applySavedState(saved);
-          loaded = true;
-          break;
-        } catch (error) {
-          if (error.code === 'ENOENT') {
-            this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
-            this.entries = new Map();
-            this.hasScanned = false;
-            return this.getLibrary();
-          }
-          if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 80));
-        }
+      let loaded;
+      try {
+        loaded = await readJsonWithRetry(this.stateFile, 3, 80);
+      } catch {
+        return this.getLibrary();
       }
-      if (!loaded) return this.getLibrary();
+      if (this.stateVersion !== startVersion) return this.getLibrary();
+      if (!loaded.found) {
+        this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
+        this.lastSyncedPlaylistsJson = '[]';
+        this.entries = new Map();
+        this.hasScanned = false;
+        return this.getLibrary();
+      }
+      this._applySavedState(loaded.data);
       const nextRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
       const nextScanId = this.state.scanId || '';
       const hasNewMissingWork = this.state.works.some(work => !this.entries.has(work.id) && !prevWorkIds.has(work.id));

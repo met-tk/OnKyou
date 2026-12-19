@@ -55,7 +55,7 @@ final class LanClient {
     private static final int DISCOVERY_PORT = 38272;
     private static final Pattern IPV4 = Pattern.compile("(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}");
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
-    private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
+    private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
     private final JSONObject pairing;
     private final OkHttpClient client;
     private final String baseUrl;
@@ -158,6 +158,39 @@ final class LanClient {
             int status = response.code();
             response.close();
             throw new HttpStatusException(status, "电脑请求失败（" + status + "）");
+        }
+        return response;
+    }
+
+    Response requestJson(String method, String path, JSONObject body) throws IOException {
+        if (!validPath(path)) throw new IllegalArgumentException("Invalid library path");
+        RequestBody requestBody = body == null
+                ? null
+                : RequestBody.create(body.toString(), MediaType.get("application/json; charset=utf-8"));
+        Request.Builder builder = new Request.Builder().url(baseUrl + path)
+                .header("Authorization", "Bearer " + token());
+        if ("POST".equals(method)) {
+            builder.post(requestBody != null ? requestBody : RequestBody.create("", MediaType.get("application/json; charset=utf-8")));
+        } else if ("PATCH".equals(method)) {
+            builder.patch(requestBody != null ? requestBody : RequestBody.create("", MediaType.get("application/json; charset=utf-8")));
+        } else if ("DELETE".equals(method)) {
+            builder.delete(requestBody);
+        } else {
+            throw new IllegalArgumentException("Unsupported method: " + method);
+        }
+        Response response = client.newCall(builder.build()).execute();
+        if (!response.isSuccessful()) {
+            int status = response.code();
+            String message = "电脑请求失败（" + status + "）";
+            try {
+                if (response.body() != null) {
+                    String errRaw = response.peekBody(4096).string();
+                    String parsed = new JSONObject(errRaw).optString("error", "");
+                    if (!parsed.isEmpty()) message = parsed;
+                }
+            } catch (Exception ignored) { }
+            response.close();
+            throw new HttpStatusException(status, message);
         }
         return response;
     }

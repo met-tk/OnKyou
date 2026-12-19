@@ -66,7 +66,19 @@ async function main() {
   const token = crypto.randomBytes(32).toString('hex');
   const startedAt = new Date().toISOString();
 
-  const library = new LibraryStore(dataDir, { readOnly: true });
+  let lastFileSignature = '';
+  const readFileSignatureSync = () => {
+    try {
+      const stat = fs.statSync(path.join(dataDir, 'library.json'));
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino || 0}`;
+    } catch {
+      return '';
+    }
+  };
+  const library = new LibraryStore(dataDir, {
+    readOnly: true,
+    onStateWritten: () => { lastFileSignature = readFileSignatureSync(); },
+  });
   const lanServer = new LanServer(library, dataDir);
   let preferredHost = 'auto';
   let lastError = '';
@@ -74,7 +86,6 @@ async function main() {
   let watchDebounce = null;
   let pollTimer = null;
   let watcher = null;
-  let lastFileSignature = '';
   let shuttingDown = false;
   const controlSockets = new Set();
 
@@ -126,7 +137,7 @@ async function main() {
   const readFileSignature = async () => {
     try {
       const stat = await fsp.stat(library.stateFile);
-      return `${stat.mtimeMs}:${stat.size}`;
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino || 0}`;
     } catch {
       return '';
     }

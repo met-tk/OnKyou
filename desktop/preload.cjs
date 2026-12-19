@@ -80,6 +80,12 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
     ipcRenderer.on('onkyou:navigate', listener);
     return () => ipcRenderer.removeListener('onkyou:navigate', listener);
   },
+  onLibraryChanged: callback => {
+    if (typeof callback !== 'function') throw new TypeError('音声库刷新回调无效。');
+    const listener = () => callback();
+    ipcRenderer.on('onkyou:libraryChanged', listener);
+    return () => ipcRenderer.removeListener('onkyou:libraryChanged', listener);
+  },
   windowControl: action => ipcRenderer.send('onkyou:windowControl', action),
   getDesktopLyricsState: invoke('getDesktopLyricsState'),
   updateDesktopLyricsSettings: invoke('updateDesktopLyricsSettings'),

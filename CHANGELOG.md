@@ -1,3 +1,17 @@
+# 音境 OnKyou 1.0.8
+
+## 手机端长按交互、双端长按复制与局域网播放列表双向同步
+
+- 修复 Android 端长按选择文字时弹出启动加载图遮挡屏幕的问题（配置 `postSplashScreenTheme`、`windowActionModeOverlay` 并在 `MainActivity` 启动前切换主题）。
+- Windows 端与 Android 端作品详情页新增**长按复制**：长按标签、CV 或社团即可自动复制清理后的纯文本（自动剔除 `#` / `＃`、`CV` 与 `社团` / `サークル` 前缀）。
+- Android 端开放**本地库与局域网连接模式**双模式播放列表操作：在音声库（网格/列表）长按作品封面或在详情页点击纯图标操作栏中的「播放列表」按钮，即可创建、删除播放列表并增删分类作品；`PlaylistSheet` 内置行内二次确认删除。
+- 局域网服务端（`sync-daemon` / `lan-server`）新增经令牌鉴权、防跨域来源的 `/v1/playlists` 写接口，仅允许读写 `playlists`；引入跨进程独占文件锁（`library.json.lock`）、`persist` 合并与 `stateVersion` 防回退机制，避免双端并发写盘丢失更新，桌面端实时感知并同步刷新（当前播放列表被手机端删除时自动回到全部作品）。
+- Android 端 `LanClient` 与 `OnKyouMobilePlugin` 补齐 `POST`/`PATCH`/`DELETE` 请求支持、错误体体积上限与非幂等创建请求防重发保护。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.8-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.7
 
 ## 多关键词搜索与权重排序（支持音轨名）

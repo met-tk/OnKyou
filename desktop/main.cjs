@@ -542,6 +542,9 @@ function startMainProcess() {
       return method(...args);
     });
     let daemonNotifyTimer = null;
+    let externalWatch = null;
+    let externalWatchTimer = null;
+    let watchReady = false;
     const scheduleDaemonNotify = () => {
       if (daemonNotifyTimer) clearTimeout(daemonNotifyTimer);
       daemonNotifyTimer = setTimeout(() => {
@@ -551,13 +554,46 @@ function startMainProcess() {
     };
     const notifyDaemonAfter = fn => async (...args) => {
       const result = await fn(...args);
+      markLibraryWritten();
       if (result !== null && result !== undefined) scheduleDaemonNotify();
       return result;
     };
+    void initialized.then(() => {
+      watchReady = true;
+      markLibraryWritten();
+    }).catch(() => {});
+    try {
+      externalWatch = fs.watch(dataDir, { persistent: false }, (_eventType, filename) => {
+        if (!watchReady) return;
+        if (filename && String(filename) !== 'library.json') return;
+        if (externalWatchTimer) clearTimeout(externalWatchTimer);
+        externalWatchTimer = setTimeout(() => {
+          externalWatchTimer = null;
+          const nextSig = readLibrarySig();
+          if (!nextSig || nextSig === lastExternalSig) return;
+          lastExternalSig = nextSig;
+          const prevPlaylists = JSON.stringify(library.getLibrary().playlists);
+          void library.reloadFromDisk().then(updated => {
+            if (JSON.stringify(updated.playlists) !== prevPlaylists && mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('onkyou:libraryChanged');
+            }
+          }).catch(() => {});
+        }, 300);
+      });
+      externalWatch.on('error', () => {});
+    } catch { /* ignore watch unsupported */ }
     app.once('before-quit', () => {
       if (daemonNotifyTimer) {
         clearTimeout(daemonNotifyTimer);
         daemonNotifyTimer = null;
+      }
+      if (externalWatchTimer) {
+        clearTimeout(externalWatchTimer);
+        externalWatchTimer = null;
+      }
+      if (externalWatch) {
+        try { externalWatch.close(); } catch { /* ignore */ }
+        externalWatch = null;
       }
     });
 
@@ -897,10 +933,29 @@ function startMainProcess() {
       logError: message => console.error(message),
     });
 
+    let lastExternalSig = '';
+    const readLibrarySig = () => {
+      try {
+        const stat = fs.statSync(path.join(dataDir, 'library.json'));
+        return `${stat.mtimeMs}:${stat.size}:${stat.ino || 0}`;
+      } catch {
+        return '';
+      }
+    };
+    const markLibraryWritten = () => {
+      lastExternalSig = readLibrarySig();
+    };
+    const notifyExternalPlaylists = () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('onkyou:libraryChanged');
+      }
+    };
     library = new LibraryStore(dataDir, {
       fetch: electronFetch,
       logError: message => console.error(message),
       trashItem: target => shell.trashItem(target),
+      onStateWritten: markLibraryWritten,
+      onExternalPlaylists: notifyExternalPlaylists,
       createThumbnail: async file => {
         // Windows Shell 在后台生成限宽缩略图，避免主进程同步解码大尺寸封面。
         const image = await nativeImage.createThumbnailFromPath(file, { width: 768, height: 768 });

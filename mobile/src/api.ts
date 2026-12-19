@@ -232,6 +232,11 @@ interface NativeApi {
   localDeletePlaylist(options: { playlistId: string }): Promise<LibraryResponse>;
   localAddWorkToPlaylist(options: { playlistId: string; workId?: string; workIds?: string[] }): Promise<LibraryResponse>;
   localRemoveWorkFromPlaylist(options: { playlistId: string; workId: string }): Promise<LibraryResponse>;
+  lanCreatePlaylist(options: { name: string }): Promise<LibraryResponse>;
+  lanRenamePlaylist(options: { playlistId: string; name: string }): Promise<LibraryResponse>;
+  lanDeletePlaylist(options: { playlistId: string }): Promise<LibraryResponse>;
+  lanAddWorkToPlaylist(options: { playlistId: string; workId?: string; workIds?: string[] }): Promise<LibraryResponse>;
+  lanRemoveWorkFromPlaylist(options: { playlistId: string; workId: string }): Promise<LibraryResponse>;
   localSyncMetadata(options: { workId: string; force?: boolean }): Promise<{ work: MobileWork; library: LibraryResponse }>;
   localBatchSyncMetadata(options: { workIds?: string[]; force?: boolean }): Promise<BatchSyncResult>;
   localClearMetadataCache(): Promise<void>;

@@ -1064,6 +1064,60 @@ public final class OnKyouMobilePlugin extends Plugin {
         });
     }
 
+    private void executeLanPlaylistMutation(PluginCall call, String method, String path, JSONObject body) {
+        if (!LanClient.validPath(path)) { call.reject("无效的播放列表地址"); return; }
+        io.execute(() -> {
+            try (Response response = executeJsonWithReconnect(method, path, body)) {
+                if (response.body() == null) throw new IOException("电脑没有返回内容");
+                call.resolve(toJsObject(new JSONObject(response.body().string())));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void lanCreatePlaylist(PluginCall call) {
+        String name = call.getString("name", "");
+        try {
+            executeLanPlaylistMutation(call, "POST", "/v1/playlists", new JSONObject().put("name", name));
+        } catch (Exception err) { call.reject(err.getMessage()); }
+    }
+
+    @PluginMethod public void lanRenamePlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        String name = call.getString("name", "");
+        try {
+            executeLanPlaylistMutation(call, "PATCH", "/v1/playlists/" + playlistId, new JSONObject().put("name", name));
+        } catch (Exception err) { call.reject(err.getMessage()); }
+    }
+
+    @PluginMethod public void lanDeletePlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        executeLanPlaylistMutation(call, "DELETE", "/v1/playlists/" + playlistId, null);
+    }
+
+    @PluginMethod public void lanAddWorkToPlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        String workId = call.getString("workId", "");
+        JSArray workIds = call.getArray("workIds");
+        try {
+            JSONArray ids = new JSONArray();
+            if (workIds != null && workIds.length() > 0) {
+                for (int i = 0; i < workIds.length(); i++) {
+                    String wid = workIds.optString(i, "");
+                    if (!wid.isEmpty()) ids.put(wid);
+                }
+            } else if (!workId.isEmpty()) {
+                ids.put(workId);
+            }
+            executeLanPlaylistMutation(call, "POST", "/v1/playlists/" + playlistId + "/works", new JSONObject().put("workIds", ids));
+        } catch (Exception err) { call.reject(err.getMessage()); }
+    }
+
+    @PluginMethod public void lanRemoveWorkFromPlaylist(PluginCall call) {
+        String playlistId = call.getString("playlistId", "");
+        String workId = call.getString("workId", "");
+        executeLanPlaylistMutation(call, "DELETE", "/v1/playlists/" + playlistId + "/works/" + workId, null);
+    }
+
     @PluginMethod public void localSyncMetadata(PluginCall call) {
         String workId = call.getString("workId", "");
         boolean force = Boolean.TRUE.equals(call.getBoolean("force", true));
@@ -1168,6 +1222,31 @@ public final class OnKyouMobilePlugin extends Plugin {
         } catch (IOException networkFailure) {
             if (tryRediscoverComputer(client, requestEpoch)) {
                 return pairedClient().get(path);
+            }
+            throw networkFailure;
+        }
+    }
+
+    private Response executeJsonWithReconnect(String method, String path, JSONObject body) throws Exception {
+        final LanClient client;
+        final long requestEpoch;
+        synchronized (this) {
+            client = pairedClient();
+            requestEpoch = pairingEpoch;
+        }
+        try {
+            return client.requestJson(method, path, body);
+        } catch (LanClient.HttpStatusException statusFailure) {
+            throw statusFailure;
+        } catch (IOException networkFailure) {
+            boolean isNonIdempotentCreate = "POST".equals(method) && "/v1/playlists".equals(path);
+            if (!isNonIdempotentCreate && tryRediscoverComputer(client, requestEpoch)) {
+                final LanClient retryClient;
+                synchronized (this) {
+                    if (pairingEpoch != requestEpoch) throw networkFailure;
+                    retryClient = pairedClient();
+                }
+                return retryClient.requestJson(method, path, body);
             }
             throw networkFailure;
         }

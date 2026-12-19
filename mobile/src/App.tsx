@@ -25,6 +25,7 @@ import UpdateSheet, { UpdateSettings } from './UpdateSheet';
 import { isUpdating, updateError } from '../../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../../shared/recentSearches';
 import { scoreWorkSearch, tokenizeSearchQuery } from '../../shared/search';
+import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../../shared/copyText';
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'recent' | 'favorites' | string;
@@ -163,9 +164,70 @@ function Cover({ path, title, className = '', revision = 0, fallback = 'disc' }:
   return (
     <div className={`cover ${className}`} ref={element}>
       {source
-        ? <img src={source} alt={fallback === 'image' ? title : `${title}封面`} />
+        ? <img src={source} alt={fallback === 'image' ? title : `${title}封面`} draggable={false} />
         : <div className="cover-fallback">{fallback === 'image' ? <ImageIcon size={28} strokeWidth={1.25} /> : <Disc3 size={38} strokeWidth={1.25} />}</div>}
     </div>
+  );
+}
+
+function LongPressButton({
+  onLongPress,
+  onClick,
+  delayMs = 450,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { onLongPress: () => void; delayMs?: number }) {
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+  const firedRef = useRef(false);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startRef.current = null;
+  };
+
+  useEffect(() => clearTimer, []);
+
+  return (
+    <button
+      {...props}
+      onContextMenu={event => { event.preventDefault(); props.onContextMenu?.(event); }}
+      onPointerDown={event => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        firedRef.current = false;
+        clearTimer();
+        startRef.current = { x: event.clientX, y: event.clientY };
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          firedRef.current = true;
+          try { navigator.vibrate?.(15); } catch { /* ignore */ }
+          onLongPress();
+        }, delayMs);
+        props.onPointerDown?.(event);
+      }}
+      onPointerMove={event => {
+        if (startRef.current) {
+          const dx = event.clientX - startRef.current.x;
+          const dy = event.clientY - startRef.current.y;
+          if (Math.hypot(dx, dy) > 10) clearTimer();
+        }
+        props.onPointerMove?.(event);
+      }}
+      onPointerUp={event => { clearTimer(); props.onPointerUp?.(event); }}
+      onPointerCancel={event => { clearTimer(); firedRef.current = false; props.onPointerCancel?.(event); }}
+      onPointerLeave={event => { clearTimer(); props.onPointerLeave?.(event); }}
+      onClick={event => {
+        if (firedRef.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          firedRef.current = false;
+          return;
+        }
+        onClick?.(event);
+      }}
+    />
   );
 }
 
@@ -1158,60 +1220,103 @@ function App() {
     finally { setBusy(false); }
   };
 
+  const [toastMessage, setToastMessage] = useState('');
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastMessage(''), 2200);
+  }, []);
+  useEffect(() => () => { if (toastTimerRef.current) clearTimeout(toastTimerRef.current); }, []);
+  const copyCredit = useCallback((kind: CopyFieldKind, raw: string) => {
+    const clean = cleanCopyValue(kind, raw);
+    if (!clean) return;
+    void copyTextToClipboard(clean).then(ok => {
+      if (ok) showToast(`已复制：${clean}`);
+      else showToast('复制失败，请手动复制');
+    });
+  }, [showToast]);
+
+  const applyPlaylistLibrary = (next: LibraryResponse) => {
+    if (librarySource === 'local') setLocalLibrary(next);
+    else setLanLibrary(next);
+  };
+
   const handlePlaylistSheetToggle = async (playlistId: string, included: boolean) => {
-    if (!playlistSheetTarget || librarySource !== 'local') return;
+    if (!playlistSheetTarget) return;
     setBusy(true);
     try {
-      const next = included && playlistSheetTarget.length === 1
-        ? await native.localRemoveWorkFromPlaylist({ playlistId, workId: playlistSheetTarget[0] })
-        : await native.localAddWorkToPlaylist({ playlistId, workIds: playlistSheetTarget });
-      setLocalLibrary(next);
+      const next = librarySource === 'local'
+        ? (included && playlistSheetTarget.length === 1
+          ? await native.localRemoveWorkFromPlaylist({ playlistId, workId: playlistSheetTarget[0] })
+          : await native.localAddWorkToPlaylist({ playlistId, workIds: playlistSheetTarget }))
+        : (included && playlistSheetTarget.length === 1
+          ? await native.lanRemoveWorkFromPlaylist({ playlistId, workId: playlistSheetTarget[0] })
+          : await native.lanAddWorkToPlaylist({ playlistId, workIds: playlistSheetTarget }));
+      applyPlaylistLibrary(next);
     } catch (failure) { setError(errorMessage(failure)); }
     finally { setBusy(false); }
   };
 
-  const handlePlaylistSheetCreate = async (name: string) => {
-    if (!playlistSheetTarget || librarySource !== 'local') return;
+  const handlePlaylistSheetCreate = async (name: string): Promise<boolean> => {
+    if (!playlistSheetTarget) return false;
     setBusy(true);
     try {
-      const created = await native.localCreatePlaylist({ name });
-      const newList = created.playlists.find(p => p.name.toLowerCase() === name.trim().toLowerCase());
+      const prevIds = new Set((library?.playlists ?? []).map(p => p.id));
+      const normalized = name.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('zh-CN');
+      const createFn = librarySource === 'local' ? native.localCreatePlaylist : native.lanCreatePlaylist;
+      const addFn = librarySource === 'local' ? native.localAddWorkToPlaylist : native.lanAddWorkToPlaylist;
+      const created = await createFn({ name });
+      applyPlaylistLibrary(created);
+      const newList = created.playlists.find(p => !prevIds.has(p.id))
+        ?? created.playlists.find(p => p.name.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('zh-CN') === normalized);
       if (newList) {
-        const updated = await native.localAddWorkToPlaylist({ playlistId: newList.id, workIds: playlistSheetTarget });
-        setLocalLibrary(updated);
+        const updated = await addFn({ playlistId: newList.id, workIds: playlistSheetTarget });
+        applyPlaylistLibrary(updated);
+        showToast(`已创建并加入：${newList.name}`);
       } else {
-        setLocalLibrary(created);
+        showToast(`已创建：${name.trim()}`);
       }
-    } catch (failure) { setError(errorMessage(failure)); }
-    finally { setBusy(false); }
+      return true;
+    } catch (failure) {
+      setError(errorMessage(failure));
+      return false;
+    } finally { setBusy(false); }
   };
 
   const createDrawerPlaylist = async () => {
     const trimmed = newPlaylistName.trim();
-    if (!trimmed || librarySource !== 'local') return;
+    if (!trimmed) return;
     try {
-      const next = await native.localCreatePlaylist({ name: trimmed });
-      setLocalLibrary(next);
+      const next = librarySource === 'local'
+        ? await native.localCreatePlaylist({ name: trimmed })
+        : await native.lanCreatePlaylist({ name: trimmed });
+      applyPlaylistLibrary(next);
       setNewPlaylistName('');
+      showToast(`已创建：${trimmed}`);
     } catch (failure) { setError(errorMessage(failure)); }
   };
 
   const commitRenamePlaylist = async () => {
     const trimmed = renamingPlaylistValue.trim();
-    if (!renamingPlaylistId || !trimmed || librarySource !== 'local') return;
+    if (!renamingPlaylistId || !trimmed) return;
     try {
-      const next = await native.localRenamePlaylist({ playlistId: renamingPlaylistId, name: trimmed });
-      setLocalLibrary(next);
+      const next = librarySource === 'local'
+        ? await native.localRenamePlaylist({ playlistId: renamingPlaylistId, name: trimmed })
+        : await native.lanRenamePlaylist({ playlistId: renamingPlaylistId, name: trimmed });
+      applyPlaylistLibrary(next);
       setRenamingPlaylistId(null);
       setRenamingPlaylistValue('');
     } catch (failure) { setError(errorMessage(failure)); }
   };
 
   const deleteDrawerPlaylist = async (playlistId: string) => {
-    if (librarySource !== 'local') return;
     try {
-      const next = await native.localDeletePlaylist({ playlistId });
-      setLocalLibrary(next);
+      const next = librarySource === 'local'
+        ? await native.localDeletePlaylist({ playlistId })
+        : await native.lanDeletePlaylist({ playlistId });
+      applyPlaylistLibrary(next);
+      showToast('已删除播放列表');
     } catch (failure) { setError(errorMessage(failure)); }
   };
 
@@ -1613,7 +1718,7 @@ function App() {
               <Disc3 size={39} strokeWidth={1.2} />
               <h2>{libraryFilter || query || formatFilter !== 'all' ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>
               {!libraryFilter && !query && formatFilter === 'all' && (
-                <p>{librarySource === 'local' ? '点击上方文件夹图标添加手机内的音声目录。' : shelf === 'all' ? '请在电脑端添加文件夹。' : '请在电脑端整理收藏和播放列表。'}</p>
+                <p>{librarySource === 'local' ? '点击上方文件夹图标添加手机内的音声目录。' : shelf === 'all' ? '请在电脑端添加文件夹。' : '长按作品封面或进入详情页整理播放列表。'}</p>
               )}
               {librarySource === 'local' && shelf === 'all' && !hasLocalRoots && (
                 <button type="button" className="icon-pill-action" aria-label="添加本地文件夹" onClick={() => void pickLocalFolder()}>
@@ -1628,9 +1733,10 @@ function App() {
               {filteredWorks.map(item => {
                 const picked = selectedWorkIds.has(item.id);
                 return (
-                  <button
+                  <LongPressButton
                     className={`work-card ${selectMode && picked ? 'selected' : ''}`}
                     key={item.id}
+                    onLongPress={() => { if (!selectMode) setPlaylistSheetTarget([item.id]); }}
                     onClick={() => {
                       if (selectMode) { toggleWorkSelection(item.id); return; }
                       if (query.trim()) recordRecentSearch(query);
@@ -1646,7 +1752,7 @@ function App() {
                     <span className="work-title">{item.title}</span>
                     <span className="work-circle">{item.circle || item.rjId || `${item.audioCount} 条音轨`}</span>
                     {item.cvs?.length > 0 && <span className="work-cvs">{item.cvs.join('、')}</span>}
-                  </button>
+                  </LongPressButton>
                 );
               })}
             </div>
@@ -1657,9 +1763,10 @@ function App() {
               {filteredWorks.map(item => {
                 const picked = selectedWorkIds.has(item.id);
                 return (
-                  <button
+                  <LongPressButton
                     key={item.id}
                     className={`work-list-row ${selectMode && picked ? 'selected' : ''}`}
+                    onLongPress={() => { if (!selectMode) setPlaylistSheetTarget([item.id]); }}
                     onClick={() => {
                       if (selectMode) { toggleWorkSelection(item.id); return; }
                       if (query.trim()) recordRecentSearch(query);
@@ -1675,7 +1782,7 @@ function App() {
                     {selectMode
                       ? <span className={`card-select-mark static ${picked ? 'checked' : ''}`}>{picked && <Check size={14} />}</span>
                       : item.favorite && <Heart size={15} fill="currentColor" className="list-fav-icon" />}
-                  </button>
+                  </LongPressButton>
                 );
               })}
             </div>
@@ -1921,37 +2028,7 @@ function App() {
           <header className="subbar">
             <button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button>
             <span>作品详情</span>
-            <div className="subbar-actions">
-              {work && librarySource === 'local' && (
-                <>
-                  <button type="button" className="icon-button" aria-label={work.favorite ? '取消收藏' : '收藏'} title={work.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(work)}>
-                    <Heart size={20} fill={work.favorite ? 'currentColor' : 'none'} />
-                  </button>
-                  <button type="button" className="icon-button" aria-label="加入播放列表" title="加入播放列表" onClick={() => setPlaylistSheetTarget([work.id])}>
-                    <ListPlus size={20} />
-                  </button>
-                  <button type="button" className="icon-button" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
-                    <Pencil size={19} />
-                  </button>
-                </>
-              )}
-              {work?.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label={`在 DLsite 打开 ${work.rjId}`}
-                  title="打开 DLsite 页面"
-                  onClick={() => {
-                    const code = work.rjId!.trim().toUpperCase();
-                    const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
-                    if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setError(errorMessage(e)));
-                    else window.open(url, '_blank', 'noopener,noreferrer');
-                  }}
-                >
-                  <ExternalLink size={19} />
-                </button>
-              )}
-            </div>
+            <div className="subbar-spacer" />
           </header>
           {work && (
             <>
@@ -1964,13 +2041,44 @@ function App() {
                     </button>
                   )}
                 </div>
+                <div className="work-action-bar" role="toolbar" aria-label="作品操作">
+                  {librarySource === 'local' && (
+                    <button type="button" className={`work-action-btn ${work.favorite ? 'active' : ''}`} aria-label={work.favorite ? '取消收藏' : '收藏'} title={work.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(work)}>
+                      <Heart size={19} fill={work.favorite ? 'currentColor' : 'none'} />
+                    </button>
+                  )}
+                  <button type="button" className="work-action-btn" aria-label="加入播放列表" title="加入播放列表" onClick={() => setPlaylistSheetTarget([work.id])}>
+                    <ListPlus size={19} />
+                  </button>
+                  {librarySource === 'local' && (
+                    <button type="button" className="work-action-btn" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
+                      <Pencil size={18} />
+                    </button>
+                  )}
+                  {work.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
+                    <button
+                      type="button"
+                      className="work-action-btn"
+                      aria-label={`在 DLsite 打开 ${work.rjId}`}
+                      title="打开 DLsite 页面"
+                      onClick={() => {
+                        const code = work.rjId!.trim().toUpperCase();
+                        const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
+                        if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setError(errorMessage(e)));
+                        else window.open(url, '_blank', 'noopener,noreferrer');
+                      }}
+                    >
+                      <ExternalLink size={18} />
+                    </button>
+                  )}
+                </div>
                 <h1>{work.title}</h1>
                 <div className="work-credits" aria-label="作品社团与声优">
                   {work.circle
-                    ? <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></button>
+                    ? <LongPressButton type="button" className="credit-chip circle" onLongPress={() => copyCredit('circle', work.circle)} onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}（长按复制）`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></LongPressButton>
                     : <span className="credit-fallback">{work.rjId || '未知社团'}</span>}
                   {work.cvs?.map(cv => (
-                    <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>
+                    <LongPressButton key={cv} type="button" className="credit-chip cv" onLongPress={() => copyCredit('cv', cv)} onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}（长按复制）`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></LongPressButton>
                   ))}
                 </div>
                 <div className="work-meta">
@@ -1986,7 +2094,7 @@ function App() {
                 {work.description && <p className="work-desc">{work.description}</p>}
                 {work.tags?.length > 0 && (
                   <div className="work-tags" aria-label="ジャンル标签">
-                    {work.tags.map(tag => <button key={tag} onClick={() => filterLibrary('tag', tag)}>#{tag}</button>)}
+                    {work.tags.map(tag => <LongPressButton key={tag} type="button" onLongPress={() => copyCredit('tag', tag)} onClick={() => filterLibrary('tag', tag)} aria-label={`按标签筛选：${tag}（长按复制）`}>#{tag}</LongPressButton>)}
                   </div>
                 )}
 
@@ -2272,12 +2380,10 @@ function App() {
               )}
 
               <h3>我的播放列表</h3>
-              {librarySource === 'local' && (
-                <div className="drawer-playlist-create">
-                  <input type="text" value={newPlaylistName} onChange={e => setNewPlaylistName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void createDrawerPlaylist(); }} placeholder="新建列表" maxLength={64} />
-                  <button type="button" aria-label="创建播放列表" disabled={!newPlaylistName.trim()} onClick={() => void createDrawerPlaylist()}><Plus size={17} /></button>
-                </div>
-              )}
+              <div className="drawer-playlist-create">
+                <input type="text" value={newPlaylistName} onChange={e => setNewPlaylistName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void createDrawerPlaylist(); }} placeholder="新建列表" maxLength={64} />
+                <button type="button" aria-label="创建播放列表" disabled={!newPlaylistName.trim()} onClick={() => void createDrawerPlaylist()}><Plus size={17} /></button>
+              </div>
 
               {library?.playlists.length ? library.playlists.map(list => (
                 <div key={list.id} className="drawer-playlist-row">
@@ -2292,20 +2398,18 @@ function App() {
                       <button className={`playlist-item ${shelf === list.id ? 'selected' : ''}`} onClick={() => selectShelf(list.id)}>
                         <ListMusic size={19} /><span>{list.name}</span><small>{list.workIds.length}</small>{shelf === list.id && <Check size={17} />}
                       </button>
-                      {librarySource === 'local' && (
-                        <div className="drawer-playlist-ops">
-                          <button type="button" className="icon-button" aria-label={`重命名 ${list.name}`} onClick={() => { setRenamingPlaylistId(list.id); setRenamingPlaylistValue(list.name); }}>
-                            <Pencil size={15} />
-                          </button>
-                          <button type="button" className="icon-button" aria-label={`删除 ${list.name}`} onClick={() => void deleteDrawerPlaylist(list.id)}>
-                            <Trash2 size={15} />
-                          </button>
-                        </div>
-                      )}
+                      <div className="drawer-playlist-ops">
+                        <button type="button" className="icon-button" aria-label={`重命名 ${list.name}`} onClick={() => { setRenamingPlaylistId(list.id); setRenamingPlaylistValue(list.name); }}>
+                          <Pencil size={15} />
+                        </button>
+                        <button type="button" className="icon-button" aria-label={`删除 ${list.name}`} onClick={() => void deleteDrawerPlaylist(list.id)}>
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
                     </>
                   )}
                 </div>
-              )) : <p className="playlist-empty">{librarySource === 'local' ? '上方可新建播放列表。' : '还没有播放列表，可在电脑端创建。'}</p>}
+              )) : <p className="playlist-empty">上方可新建播放列表。</p>}
             </div>
           </aside>
         </div>
@@ -2324,13 +2428,16 @@ function App() {
 
       <PlaylistSheet
         open={playlistSheetTarget !== null}
-        playlists={localLibrary?.playlists ?? []}
+        playlists={library?.playlists ?? []}
         targetWorkIds={playlistSheetTarget ?? []}
         busy={busy}
         onTogglePlaylist={(pid, inc) => void handlePlaylistSheetToggle(pid, inc)}
-        onCreatePlaylist={name => void handlePlaylistSheetCreate(name)}
+        onCreatePlaylist={name => handlePlaylistSheetCreate(name)}
+        onDeletePlaylist={pid => void deleteDrawerPlaylist(pid)}
         onClose={() => setPlaylistSheetTarget(null)}
       />
+
+      {toastMessage && <div className="mobile-toast" role="status" aria-live="polite">{toastMessage}</div>}
 
       <QueueSheet
         open={queueSheetOpen}

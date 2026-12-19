@@ -15,6 +15,7 @@ import UpdateDialog, { UpdateSettings } from './UpdateDialog';
 import { isUpdating, updateError } from '../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../shared/recentSearches';
 import { scoreWorkSearch, tokenizeSearchQuery } from '../shared/search';
+import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../shared/copyText';
 import SelectMenu from './SelectMenu';
 import SleepPopover from './SleepPopover';
 import ThemePicker from './ThemePicker';
@@ -44,6 +45,65 @@ function IconButton({ label, children, active, ...props }: React.ButtonHTMLAttri
 function CoverImage({ src, alt }: { src: string; alt: string }) {
   const [broken, setBroken] = useState(false), [loaded, setLoaded] = useState(false);
   return broken ? null : <img className={loaded ? 'is-loaded' : ''} src={src} alt={alt} onLoad={() => setLoaded(true)} onError={() => setBroken(true)} loading="lazy" decoding="async" />;
+}
+function LongPressButton({
+  onLongPress,
+  onClick,
+  delayMs = 450,
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { onLongPress: () => void; delayMs?: number }) {
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+  const firedRef = useRef(false);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    startRef.current = null;
+  };
+
+  useEffect(() => clearTimer, []);
+
+  return (
+    <button
+      {...props}
+      onContextMenu={event => { event.preventDefault(); props.onContextMenu?.(event); }}
+      onPointerDown={event => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        firedRef.current = false;
+        clearTimer();
+        startRef.current = { x: event.clientX, y: event.clientY };
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          firedRef.current = true;
+          onLongPress();
+        }, delayMs);
+        props.onPointerDown?.(event);
+      }}
+      onPointerMove={event => {
+        if (startRef.current) {
+          const dx = event.clientX - startRef.current.x;
+          const dy = event.clientY - startRef.current.y;
+          if (Math.hypot(dx, dy) > 10) clearTimer();
+        }
+        props.onPointerMove?.(event);
+      }}
+      onPointerUp={event => { clearTimer(); props.onPointerUp?.(event); }}
+      onPointerCancel={event => { clearTimer(); firedRef.current = false; props.onPointerCancel?.(event); }}
+      onPointerLeave={event => { clearTimer(); props.onPointerLeave?.(event); }}
+      onClick={event => {
+        if (firedRef.current) {
+          event.preventDefault();
+          event.stopPropagation();
+          firedRef.current = false;
+          return;
+        }
+        onClick?.(event);
+      }}
+    />
+  );
 }
 function Cover({ work, className = '' }: { work: Work; className?: string }) {
   return <div className={`cover ${className}`}>
@@ -288,6 +348,14 @@ export default function App() {
   }, [inLibraryCollection, applyLibraryZoom]);
   useEffect(() => api?.onBatchSyncProgress(progress => setBatchProgress({ processed: progress.processed, total: progress.total })), [api]);
   useEffect(() => api?.onBatchOrganizeProgress?.(progress => setBatchProgress({ processed: progress.processed, total: progress.total })), [api]);
+  useEffect(() => api?.onLibraryChanged?.(() => {
+    void api.getLibrary().then(setLibrary).catch(() => {});
+  }), [api]);
+  useEffect(() => {
+    if (view === 'playlist' && playlistId && !library.playlists.some(item => item.id === playlistId)) {
+      openPage({ view: 'all', selected: null, playlistId: null });
+    }
+  }, [library.playlists, view, playlistId, openPage]);
   const modalOpen = Boolean(playlistDialog) || organizeWorkIds !== undefined || duplicateModal.open || updateDialogOpen;
   useEffect(() => api?.onNavigate(direction => { if (!modalOpen) goSideHistory(direction); }), [api, goSideHistory, modalOpen]);
   useEffect(() => {
@@ -889,8 +957,16 @@ function WorkDetail({ detailView, onViewChange, subtitlePanel, work, api, player
     if (entry.type === 'text') { try { const text = await api?.getText(work.id, entry.path); setPreview({ title: entry.name, text }); } catch (err) { notify(err); } return; }
     try { await api?.showInFolder(work.id, entry.path); } catch (err) { notify(err); }
   };
+  const copyCredit = (kind: CopyFieldKind, raw: string) => {
+    const clean = cleanCopyValue(kind, raw);
+    if (!clean) return;
+    void copyTextToClipboard(clean).then(ok => {
+      if (ok) notify(`已复制：${clean}`);
+      else notify('复制失败，请手动复制');
+    });
+  };
   const ageLabel = work.ageCategory === 'GEN' ? '全年龄' : work.ageCategory === 'R15' ? 'R15' : work.ageCategory === 'R18' ? 'R18' : '';
-  return <section className="detail-page"><div className="detail-hero"><div className="detail-cover-wrap"><Cover work={work} className="detail-cover" /><button className="cover-edit" onClick={() => void run('正在更新封面…', async () => { const updated = await api?.pickCover(work.id); if (updated) onUpdate(updated); })} disabled={!!busy}><FileImage size={15} />更换封面</button></div><div className="detail-info"><div className="detail-id"><span>{work.rjId || '本地作品'}</span>{duplicateCount >= 2 && work.rjId && <button type="button" className="duplicate-chip" aria-label={`发现 ${duplicateCount} 份重复作品`} title="发现重复编号，点击对比" onClick={() => onOpenDuplicates(work.rjId!.toUpperCase())}><Copy size={11} /><span>{duplicateCount}</span></button>}<span className="small-badge">{work.metadataStatus === 'synced' ? '资料已匹配' : '本地收藏'}</span>{ageLabel && <span className="small-badge">{ageLabel}</span>}{work.seriesName && <span className="small-badge">{work.seriesName}</span>}</div><h1>{work.title}</h1><p className="detail-circle">{work.circle || '未标注社团'}{work.makerId && ` (${work.makerId})`}{work.cvs.length > 0 && <span>声优 · {work.cvs.join(' / ')}</span>}</p><div className="work-tags">{work.tags.map(tag => <button type="button" key={tag} title={`筛选标签：${tag}`} aria-label={`筛选标签：${tag}`} onClick={() => onTag(tag)}>{tag}</button>)}</div><p className="detail-summary">{[work.audioCount > 0 ? `${work.audioCount} 条音轨` : "", work.videoCount > 0 ? `${work.videoCount} 个视频` : ""].filter(Boolean).join(" · ")} <span>·</span> {work.formats.join(' / ') || '音频文件'} <span>·</span> {work.releaseDate ? `${work.releaseDate} 发售` : `${new Date(work.addedAt).toLocaleDateString('zh-CN')} 加入`}</p><div className="detail-actions"><button className="button button-primary" disabled={!tracks.length} onClick={() => play()}><Play size={17} fill="currentColor" />播放作品</button><button className={`button ${work.favorite ? 'favorited' : ''}`} onClick={() => void favorite(work)}><Heart size={17} fill={work.favorite ? 'currentColor' : 'none'} />{work.favorite ? '已收藏' : '收藏作品'}</button><button className="button" onClick={onPlaylist}><ListMusic size={17} />加入播放列表</button><IconButton label="在资源管理器中打开"  onClick={() => void api?.showInFolder(work.id).catch(err => notify(err))}><FolderOpen size={20} /></IconButton><IconButton label="匹配 DLsite 资料" disabled={!!busy} onClick={() => setMatch(!match)}><RefreshCw size={18} /></IconButton>{api?.previewOrganize && <IconButton label="整理文件夹与封面" disabled={!!busy || !work.rjId} onClick={onOrganize}><FolderSync size={18} /></IconButton>}{work.rjId && /^(?:RJ|BJ|VJ)/i.test(work.rjId) && <IconButton label="打开 DLsite 作品页" onClick={() => void api?.openDLsite(work.rjId!).catch(err => notify(err))}><ArrowUpRight size={20} /></IconButton>}</div>{match && <form className="match-form" onSubmit={event => { event.preventDefault(); void run('正在匹配 DLsite 资料…', async () => { if (!api) return; const id = rj.trim().toUpperCase(); if (!/^(?:RJ|BJ|VJ)\d{6,10}$/.test(id)) throw new Error('请输入有效的 RJ / BJ / VJ 编号，例如 RJ123456。'); if (player.work?.id === work.id) player.stop(); onUpdate(await api.updateWork(work.id, { rjId: id })); const synced = await api.syncMetadata(work.id, { forceRefresh: true }); if (synced.id !== work.id) await onReloadLibrary(synced.id); else onUpdate(synced); const dupes = await onRefreshDuplicates(); setMatch(false); if (dupes.groups.some(g => g.rjId === id)) { onOpenDuplicates(id); notify(`已匹配，发现 ${id} 存在重复作品`); } else { notify('作品资料与封面已更新'); } }); }}><label>DLsite 编号<input aria-label="DLsite 作品编号" value={rj} onChange={event => setRj(event.target.value)} placeholder="RJ123456 / BJ / VJ" /></label><button className="button" disabled={!!busy}>匹配资料</button></form>}</div></div>
+  return <section className="detail-page"><div className="detail-hero"><div className="detail-cover-wrap"><Cover work={work} className="detail-cover" /><button className="cover-edit" onClick={() => void run('正在更新封面…', async () => { const updated = await api?.pickCover(work.id); if (updated) onUpdate(updated); })} disabled={!!busy}><FileImage size={15} />更换封面</button></div><div className="detail-info"><div className="detail-id"><span>{work.rjId || '本地作品'}</span>{duplicateCount >= 2 && work.rjId && <button type="button" className="duplicate-chip" aria-label={`发现 ${duplicateCount} 份重复作品`} title="发现重复编号，点击对比" onClick={() => onOpenDuplicates(work.rjId!.toUpperCase())}><Copy size={11} /><span>{duplicateCount}</span></button>}<span className="small-badge">{work.metadataStatus === 'synced' ? '资料已匹配' : '本地收藏'}</span>{ageLabel && <span className="small-badge">{ageLabel}</span>}{work.seriesName && <span className="small-badge">{work.seriesName}</span>}</div><h1>{work.title}</h1><p className="detail-circle">{work.circle ? <LongPressButton type="button" className="detail-credit-btn" title="长按复制社团名" aria-label={`社团：${work.circle}（长按复制）`} onLongPress={() => copyCredit('circle', work.circle)}>{work.circle}{work.makerId ? ` (${work.makerId})` : ''}</LongPressButton> : '未标注社团'}{work.cvs.length > 0 && <span>声优{work.cvs.map(cv => <LongPressButton key={cv} type="button" className="detail-credit-btn" title="长按复制声优名" aria-label={`声优：${cv}（长按复制）`} onLongPress={() => copyCredit('cv', cv)}>{cv}</LongPressButton>)}</span>}</p><div className="work-tags">{work.tags.map(tag => <LongPressButton type="button" key={tag} title={`点击筛选，长按复制：${tag}`} aria-label={`筛选标签：${tag}（长按复制）`} onLongPress={() => copyCredit('tag', tag)} onClick={() => onTag(tag)}>{tag}</LongPressButton>)}</div><p className="detail-summary">{[work.audioCount > 0 ? `${work.audioCount} 条音轨` : "", work.videoCount > 0 ? `${work.videoCount} 个视频` : ""].filter(Boolean).join(" · ")} <span>·</span> {work.formats.join(' / ') || '音频文件'} <span>·</span> {work.releaseDate ? `${work.releaseDate} 发售` : `${new Date(work.addedAt).toLocaleDateString('zh-CN')} 加入`}</p><div className="detail-actions"><button className="button button-primary" disabled={!tracks.length} onClick={() => play()}><Play size={17} fill="currentColor" />播放作品</button><button className={`button ${work.favorite ? 'favorited' : ''}`} onClick={() => void favorite(work)}><Heart size={17} fill={work.favorite ? 'currentColor' : 'none'} />{work.favorite ? '已收藏' : '收藏作品'}</button><button className="button" onClick={onPlaylist}><ListMusic size={17} />加入播放列表</button><IconButton label="在资源管理器中打开"  onClick={() => void api?.showInFolder(work.id).catch(err => notify(err))}><FolderOpen size={20} /></IconButton><IconButton label="匹配 DLsite 资料" disabled={!!busy} onClick={() => setMatch(!match)}><RefreshCw size={18} /></IconButton>{api?.previewOrganize && <IconButton label="整理文件夹与封面" disabled={!!busy || !work.rjId} onClick={onOrganize}><FolderSync size={18} /></IconButton>}{work.rjId && /^(?:RJ|BJ|VJ)/i.test(work.rjId) && <IconButton label="打开 DLsite 作品页" onClick={() => void api?.openDLsite(work.rjId!).catch(err => notify(err))}><ArrowUpRight size={20} /></IconButton>}</div>{match && <form className="match-form" onSubmit={event => { event.preventDefault(); void run('正在匹配 DLsite 资料…', async () => { if (!api) return; const id = rj.trim().toUpperCase(); if (!/^(?:RJ|BJ|VJ)\d{6,10}$/.test(id)) throw new Error('请输入有效的 RJ / BJ / VJ 编号，例如 RJ123456。'); if (player.work?.id === work.id) player.stop(); onUpdate(await api.updateWork(work.id, { rjId: id })); const synced = await api.syncMetadata(work.id, { forceRefresh: true }); if (synced.id !== work.id) await onReloadLibrary(synced.id); else onUpdate(synced); const dupes = await onRefreshDuplicates(); setMatch(false); if (dupes.groups.some(g => g.rjId === id)) { onOpenDuplicates(id); notify(`已匹配，发现 ${id} 存在重复作品`); } else { notify('作品资料与封面已更新'); } }); }}><label>DLsite 编号<input aria-label="DLsite 作品编号" value={rj} onChange={event => setRj(event.target.value)} placeholder="RJ123456 / BJ / VJ" /></label><button className="button" disabled={!!busy}>匹配资料</button></form>}</div></div>
     <div className="detail-tabs">
       {work.audioCount > 0 && <button className={tab === 'audio' ? 'selected' : ''} onClick={() => onViewChange({ tab: 'audio' })}>音轨 <span>{tracks.length}</span></button>}
       {subtitlePanel && <button className={tab === 'subtitles' ? 'selected' : ''} onClick={() => onViewChange({ tab: 'subtitles' })}>字幕</button>}

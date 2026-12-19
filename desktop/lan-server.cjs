@@ -13,6 +13,8 @@ const { mediaUrl, atomicReplaceFile } = require('./library.cjs');
 const { isSubtitleExtension } = require('./subtitles.cjs');
 
 const WORK_ID = /^[0-9a-f]{24}$/;
+const WORK_ID_ANY = /^[0-9a-f]{24}$/i;
+const PLAYLIST_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const DEVICE_LIMIT = 16;
 const PAIR_LIFETIME_MS = 5 * 60 * 1000;
 const DEFAULT_PORT = 38271;
@@ -87,13 +89,17 @@ function json(res, status, value, extra = {}) {
   res.end(body);
 }
 
-async function bodyJson(req) {
+async function bodyJson(req, maxBytes = 4096) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw new Error('请求内容必须是 JSON。');
   let size = 0;
   const chunks = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 4096) throw new Error('请求内容过大。');
+    if (size > maxBytes) {
+      const err = new Error('请求内容过大。');
+      err.status = 413;
+      throw err;
+    }
     chunks.push(chunk);
   }
   const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -391,6 +397,67 @@ class LanServer {
     return hostIp === '127.0.0.1' || getHosts().some(item => item.address === hostIp);
   }
 
+  buildLibraryPayload() {
+    const state = this.library.getLibrary();
+    const works = state.works.map(work => ({ ...Object.fromEntries(PUBLIC_WORK_FIELDS.filter(key => key in work).map(key => [key, work[key]])), coverUrl: work.coverUrl ? `/v1/works/${work.id}/cover` : null }));
+    const playlists = state.playlists.map(({ id, name, workIds, createdAt, updatedAt }) => ({ id, name, workIds, createdAt, updatedAt }));
+    const revisionHash = crypto.createHash('sha256').update(JSON.stringify({ works, playlists }));
+    for (const [id, entries] of this.library.entries) {
+      revisionHash.update(id);
+      for (const entry of entries) revisionHash.update(`${entry.path}\0${entry.type}\0${entry.size}\n`);
+    }
+    const revision = revisionHash.digest('hex').slice(0, 24);
+    return { revision, works, playlists };
+  }
+
+  async handlePlaylistRoute(req, res, parts) {
+    const run = async operation => {
+      try {
+        await this.library.playlistMutate(operation);
+        const payload = this.buildLibraryPayload();
+        json(res, 200, payload, { ETag: `"${payload.revision}"`, 'Cache-Control': 'private, no-cache' });
+      } catch (error) {
+        const status = Number.isInteger(error?.status) ? error.status : 500;
+        json(res, status, { error: status >= 500 ? '无法保存播放列表。' : (error?.message || '播放列表操作失败。') });
+      }
+    };
+    const replyBodyError = e => {
+      const status = Number.isInteger(e?.status) ? e.status : 400;
+      const extra = status === 413 ? { Connection: 'close' } : {};
+      json(res, status, { error: e?.message || '请求无效。' }, extra);
+    };
+    if (parts.length === 2 && req.method === 'POST') {
+      let body;
+      try { body = await bodyJson(req); } catch (e) { replyBodyError(e); return; }
+      await run({ type: 'create', name: body.name });
+      return;
+    }
+    if (parts.length === 3 && PLAYLIST_ID.test(parts[2])) {
+      if (req.method === 'PATCH') {
+        let body;
+        try { body = await bodyJson(req); } catch (e) { replyBodyError(e); return; }
+        await run({ type: 'rename', id: parts[2], name: body.name });
+        return;
+      }
+      if (req.method === 'DELETE') {
+        await run({ type: 'delete', id: parts[2] });
+        return;
+      }
+    }
+    if (parts.length === 4 && PLAYLIST_ID.test(parts[2]) && parts[3] === 'works' && req.method === 'POST') {
+      let body;
+      try { body = await bodyJson(req, 160 * 1024); } catch (e) { replyBodyError(e); return; }
+      const workIds = Array.isArray(body.workIds) ? body.workIds : (typeof body.workId === 'string' ? [body.workId] : []);
+      await run({ type: 'addWorks', id: parts[2], workIds });
+      return;
+    }
+    if (parts.length === 5 && PLAYLIST_ID.test(parts[2]) && parts[3] === 'works' && WORK_ID_ANY.test(parts[4]) && req.method === 'DELETE') {
+      await run({ type: 'removeWork', id: parts[2], workId: parts[4].toLowerCase() });
+      return;
+    }
+    json(res, 405, { error: '不支持的播放列表请求。' });
+  }
+
   async handle(req, res) {
     if (!this.validRequestHost(req.headers.host, req.socket.remoteAddress) || 'origin' in req.headers) { json(res, 421, { error: '请求来源无效。' }); return; }
     let url;
@@ -421,24 +488,20 @@ class LanServer {
       return;
     }
     if (!this.authenticated(req)) { json(res, 401, { error: '设备未配对或授权已撤销。' }); return; }
+    const parts = pathname.split('/').filter(Boolean);
+    if (parts[0] === 'v1' && parts[1] === 'playlists') {
+      await this.handlePlaylistRoute(req, res, parts);
+      return;
+    }
     if (!['GET', 'HEAD'].includes(req.method)) { json(res, 405, { error: '首版仅支持浏览和收听。' }); return; }
     if (pathname === '/v1/library') {
       if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
-      const state = this.library.getLibrary();
-      const works = state.works.map(work => ({ ...Object.fromEntries(PUBLIC_WORK_FIELDS.filter(key => key in work).map(key => [key, work[key]])), coverUrl: work.coverUrl ? `/v1/works/${work.id}/cover` : null }));
-      const playlists = state.playlists.map(({ id, name, workIds, createdAt, updatedAt }) => ({ id, name, workIds, createdAt, updatedAt }));
-      const revisionHash = crypto.createHash('sha256').update(JSON.stringify({ works, playlists }));
-      for (const [id, entries] of this.library.entries) {
-        revisionHash.update(id);
-        for (const entry of entries) revisionHash.update(`${entry.path}\0${entry.type}\0${entry.size}\n`);
-      }
-      const revision = revisionHash.digest('hex').slice(0, 24);
-      const etag = `"${revision}"`;
+      const payload = this.buildLibraryPayload();
+      const etag = `"${payload.revision}"`;
       if (req.headers['if-none-match'] === etag) { res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, no-cache' }); res.end(); return; }
-      json(res, 200, { revision, works, playlists }, { ETag: etag, 'Cache-Control': 'private, no-cache' });
+      json(res, 200, payload, { ETag: etag, 'Cache-Control': 'private, no-cache' });
       return;
     }
-    const parts = pathname.split('/').filter(Boolean);
     if (parts.length < 4 || parts[0] !== 'v1' || parts[1] !== 'works' || !WORK_ID.test(parts[2])) { json(res, 404, { error: '内容不存在。' }); return; }
     const workId = parts[2];
     if (parts.length === 4 && parts[3] === 'entries') {

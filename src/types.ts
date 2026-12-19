@@ -314,6 +314,7 @@ export interface LibraryAPI {
   openDLsite(rjId: string): Promise<void>;
   openCreatorProfile(): Promise<void>;
   onNavigate(callback: (direction: 'back' | 'forward') => void): () => void;
+  onLibraryChanged?(callback: () => void): () => void;
   windowControl(action: 'minimize' | 'maximize' | 'close'): void;
   getDesktopLyricsState?(): Promise<DesktopLyricsPayload>;
   updateDesktopLyricsSettings?(patch: Partial<DesktopLyricsSettings>): Promise<DesktopLyricsSettings>;
