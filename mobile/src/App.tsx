@@ -23,6 +23,7 @@ import SubtitleView from './SubtitleView';
 import TextPreviewModal from './TextPreviewModal';
 import UpdateSheet, { UpdateSettings } from './UpdateSheet';
 import { isUpdating, updateError } from '../../shared/updates';
+import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../../shared/recentSearches';
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'recent' | 'favorites' | string;
@@ -183,6 +184,17 @@ function App() {
   const [theme, setTheme] = useState<ThemeId>(readTheme);
   const [shelf, setShelf] = useState<Shelf>('all');
   const [query, setQuery] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [recentSearches, setRecentSearches] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('onkyou.mobile.recentSearches');
+      return raw ? sanitizeRecentSearches(JSON.parse(raw)) : [];
+    } catch {
+      return [];
+    }
+  });
+  const searchWrapRef = useRef<HTMLFormElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [formatFilter, setFormatFilter] = useState<FormatFilter>('all');
   const [sortMode, setSortMode] = useState<SortMode>('added');
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>(null);
@@ -304,6 +316,32 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('onkyou.mobile.ignoredUpdateVersion', ignoredUpdateVersion); } catch {}
   }, [ignoredUpdateVersion]);
+
+  useEffect(() => {
+    try { localStorage.setItem('onkyou.mobile.recentSearches', JSON.stringify(recentSearches)); } catch {}
+  }, [recentSearches]);
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (searchWrapRef.current && !searchWrapRef.current.contains(event.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [searchOpen]);
+
+  const recordRecentSearch = useCallback((rawTerm: string) => {
+    const trimmed = rawTerm.trim();
+    if (!trimmed) return;
+    setRecentSearches(prev => (prev[0] === trimmed ? prev : pushRecentSearch(prev, trimmed)));
+  }, []);
+
+  const searchSuggestions = useMemo(
+    () => filterRecentSearches(recentSearches, query),
+    [recentSearches, query],
+  );
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
@@ -1381,11 +1419,90 @@ function App() {
       {screen === 'library' && (
         <main className="library-screen">
           <header className="library-toolbar">
-            <label className="search-field">
-              <Search size={19} />
-              <input value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索作品、社团、声优或 RJ 号" />
-              <span className="sr-only">搜索音声库</span>
-            </label>
+            <form
+              ref={searchWrapRef}
+              className="search-wrap"
+              onSubmit={event => {
+                event.preventDefault();
+                recordRecentSearch(query);
+                setSearchOpen(false);
+                searchInputRef.current?.blur();
+              }}
+            >
+              <label className="search-field">
+                <Search size={19} />
+                <input
+                  ref={searchInputRef}
+                  type="search"
+                  enterKeyHint="search"
+                  value={query}
+                  aria-expanded={searchOpen && searchSuggestions.length > 0}
+                  aria-controls="mobile-recent-searches"
+                  onFocus={() => setSearchOpen(true)}
+                  onChange={event => { setQuery(event.target.value); setSearchOpen(true); }}
+                  placeholder="搜索作品、社团、声优或 RJ 号"
+                />
+                <span className="sr-only">搜索音声库</span>
+                {query && (
+                  <button
+                    type="button"
+                    className="search-clear-btn"
+                    aria-label="清除搜索"
+                    onMouseDown={event => event.preventDefault()}
+                    onClick={() => { setQuery(''); setSearchOpen(true); searchInputRef.current?.focus(); }}
+                  >
+                    <X size={16} />
+                  </button>
+                )}
+              </label>
+              {searchOpen && searchSuggestions.length > 0 && (
+                <div id="mobile-recent-searches" className="search-history-menu" role="listbox" aria-label="最近搜索">
+                  <div className="search-history-head">
+                    <Clock3 size={14} />
+                    <button
+                      type="button"
+                      className="search-history-icon"
+                      aria-label="清空搜索记录"
+                      title="清空搜索记录"
+                      onMouseDown={event => event.preventDefault()}
+                      onClick={() => setRecentSearches([])}
+                    >
+                      <Trash2 size={15} />
+                    </button>
+                  </div>
+                  <div className="search-history-list">
+                    {searchSuggestions.map(term => (
+                      <div key={term} className="search-history-row" role="option" aria-selected={false}>
+                        <button
+                          type="button"
+                          className="search-history-pick"
+                          onMouseDown={event => event.preventDefault()}
+                          onClick={() => {
+                            setQuery(term);
+                            recordRecentSearch(term);
+                            setSearchOpen(false);
+                            searchInputRef.current?.blur();
+                          }}
+                        >
+                          <Clock3 size={14} />
+                          <span>{term}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="search-history-icon"
+                          aria-label={`删除搜索记录 ${term}`}
+                          title="删除"
+                          onMouseDown={event => event.preventDefault()}
+                          onClick={() => setRecentSearches(prev => removeRecentSearch(prev, term))}
+                        >
+                          <X size={15} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </form>
             <button ref={playlistTrigger} className="playlist-trigger" aria-label="浏览播放列表" title="浏览播放列表" aria-expanded={playlistDrawerOpen} onClick={() => setPlaylistDrawerOpen(true)}>
               <ListMusic size={22} />
             </button>
@@ -1500,7 +1617,12 @@ function App() {
                   <button
                     className={`work-card ${selectMode && picked ? 'selected' : ''}`}
                     key={item.id}
-                    onClick={() => selectMode ? toggleWorkSelection(item.id) : void openWork(item)}
+                    onClick={() => {
+                      if (selectMode) { toggleWorkSelection(item.id); return; }
+                      if (query.trim()) recordRecentSearch(query);
+                      setSearchOpen(false);
+                      void openWork(item);
+                    }}
                   >
                     <div className="work-cover-box">
                       <Cover path={item.coverUrl} title={item.title} revision={library?.revision} />
@@ -1524,7 +1646,12 @@ function App() {
                   <button
                     key={item.id}
                     className={`work-list-row ${selectMode && picked ? 'selected' : ''}`}
-                    onClick={() => selectMode ? toggleWorkSelection(item.id) : void openWork(item)}
+                    onClick={() => {
+                      if (selectMode) { toggleWorkSelection(item.id); return; }
+                      if (query.trim()) recordRecentSearch(query);
+                      setSearchOpen(false);
+                      void openWork(item);
+                    }}
                   >
                     <Cover path={item.coverUrl} title={item.title} revision={library?.revision} />
                     <div className="work-list-info">

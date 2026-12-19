@@ -13,6 +13,7 @@ import OrganizeModal from './OrganizeModal';
 import DuplicateModal from './DuplicateModal';
 import UpdateDialog, { UpdateSettings } from './UpdateDialog';
 import { isUpdating, updateError } from '../shared/updates';
+import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../shared/recentSearches';
 import SelectMenu from './SelectMenu';
 import SleepPopover from './SleepPopover';
 import ThemePicker from './ThemePicker';
@@ -109,6 +110,8 @@ export default function App() {
   const [subtitleContent, setSubtitleContent] = useState<SubtitleContent | null>(null), [subtitleListLoading, setSubtitleListLoading] = useState(false), [subtitleContentLoading, setSubtitleContentLoading] = useState(false), [subtitleError, setSubtitleError] = useState('');
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
   const [desktopLyrics, setDesktopLyrics] = useState<DesktopLyricsSettings>(defaultDesktopLyrics);
+  const [searchOpen, setSearchOpen] = useState(false), [searchActiveIndex, setSearchActiveIndex] = useState(-1);
+  const searchWrapRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null), toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const zoomSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), zoomHudTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const libraryZoomRef = useRef(1);
@@ -307,7 +310,7 @@ export default function App() {
       const tag = target.tagName;
       if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); goHistory(event.key === 'ArrowLeft' ? 'back' : 'forward'); }
       if (event.key === 'BrowserBack' || event.key === 'BrowserForward') { event.preventDefault(); if (!modalOpen) goSideHistory(event.key === 'BrowserBack' ? 'back' : 'forward'); }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPage({ view: 'all', selected: null, playlistId: null }); searchRef.current?.focus(); }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPage({ view: 'all', selected: null, playlistId: null }); setSearchOpen(true); searchRef.current?.focus(); }
       if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') && inLibraryCollection) { event.preventDefault(); applyLibraryZoom(1); }
       if (event.key === 'Escape') {
         if (detailView?.tab === 'subtitles' && !queueOpen && !sleepOpen) setDetailView(null);
@@ -378,8 +381,43 @@ export default function App() {
     if (target.workIds.includes(workId)) { notify(`已在「${target.name}」中`); return; }
     void run('正在加入播放列表…', async () => { setLibrary(await api.addWorkToPlaylist(targetId, workId)); notify(`已加入「${target.name}」`); });
   };
+  const recentSearches = sanitizeRecentSearches(library.settings.recentSearches);
+  const searchSuggestions = filterRecentSearches(recentSearches, query);
+  const saveRecentSearches = useCallback((next: string[]) => {
+    setLibrary(current => ({ ...current, settings: { ...current.settings, recentSearches: next } }));
+    void api?.saveSettings({ recentSearches: next }).catch(() => {});
+  }, [api]);
+  const recordRecentSearch = useCallback((rawTerm: string) => {
+    const trimmed = rawTerm.trim();
+    if (!trimmed) return;
+    const current = sanitizeRecentSearches(library.settings.recentSearches);
+    if (current[0] === trimmed) return;
+    saveRecentSearches(pushRecentSearch(current, trimmed));
+  }, [library.settings.recentSearches, saveRecentSearches]);
+  const applyRecentSearch = (term: string) => {
+    setQuery(term);
+    recordRecentSearch(term);
+    setSearchOpen(false);
+    setSearchActiveIndex(-1);
+    if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null });
+  };
+  useEffect(() => {
+    if (!searchOpen) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (searchWrapRef.current && !searchWrapRef.current.contains(event.target as Node)) {
+        setSearchOpen(false);
+        setSearchActiveIndex(-1);
+      }
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    return () => window.removeEventListener('mousedown', onPointerDown);
+  }, [searchOpen]);
   const navigate = (nextView: View, nextPlaylistId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : 'added'); };
-  const openWork = (workId: string) => openPage({ view, selected: workId, playlistId, tag: tagFilter });
+  const openWork = (workId: string) => {
+    if (query.trim()) recordRecentSearch(query);
+    setSearchOpen(false);
+    openPage({ view, selected: workId, playlistId, tag: tagFilter });
+  };
   const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, tag }); };
   const activeWork = library.works.find(work => work.id === selected);
   const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
@@ -640,7 +678,15 @@ export default function App() {
       </div>
     </aside>
     <main className="main">
-      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" placeholder="搜索作品、社团、声优…" value={query} onChange={e => { setQuery(e.target.value); if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null }); }} /><kbd>Ctrl K</kbd>{query && <button onClick={() => setQuery('')} aria-label="清除搜索"><X size={14} /></button>}</label><IconButton className="toolbar-refresh" label="刷新音声库" disabled={!api || !library.roots.length || !!busy} onClick={refreshLibrary}><RotateCw size={17} className={busy === '正在重新扫描…' ? 'spinning' : ''} /></IconButton><button className="button button-primary import-button" onClick={addFolder} disabled={!!busy}><FolderPlus size={17} />添加文件夹</button></div></header>
+      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={searchOpen && searchSuggestions.length > 0} aria-controls="desktop-recent-searches" placeholder="搜索作品、社团、声优…" value={query} onFocus={() => { setSearchOpen(true); setSearchActiveIndex(-1); }} onChange={e => { setQuery(e.target.value); setSearchOpen(true); setSearchActiveIndex(-1); if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null }); }} onKeyDown={e => {
+        if (e.key === 'ArrowDown' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev + 1) % searchSuggestions.length); }
+        else if (e.key === 'ArrowUp' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev <= 0 ? searchSuggestions.length - 1 : prev - 1)); }
+        else if (e.key === 'Enter') {
+          e.preventDefault();
+          if (searchOpen && searchActiveIndex >= 0 && searchSuggestions[searchActiveIndex]) applyRecentSearch(searchSuggestions[searchActiveIndex]);
+          else if (query.trim()) { recordRecentSearch(query); setSearchOpen(false); setSearchActiveIndex(-1); }
+        } else if (e.key === 'Escape' && searchOpen) { e.stopPropagation(); setSearchOpen(false); setSearchActiveIndex(-1); }
+      }} /><kbd>Ctrl K</kbd>{query && <button type="button" onClick={() => { setQuery(''); setSearchActiveIndex(-1); setSearchOpen(true); searchRef.current?.focus(); }} aria-label="清除搜索"><X size={14} /></button>}</label>{searchOpen && searchSuggestions.length > 0 && <div id="desktop-recent-searches" className="recent-search-menu" role="listbox" aria-label="最近搜索"><div className="recent-search-head"><Clock3 size={12} /><button type="button" className="icon-button recent-search-clear" aria-label="清空搜索记录" title="清空搜索记录" onMouseDown={e => e.preventDefault()} onClick={() => { saveRecentSearches([]); setSearchActiveIndex(-1); }}><Trash2 size={13} /></button></div><div className="recent-search-list">{searchSuggestions.map((term, i) => <div key={term} className={`recent-search-row${i === searchActiveIndex ? ' is-active' : ''}`} role="option" aria-selected={i === searchActiveIndex}><button type="button" className="recent-search-pick" onMouseDown={e => e.preventDefault()} onClick={() => applyRecentSearch(term)}><Clock3 size={13} /><span title={term}>{term}</span></button><button type="button" className="icon-button recent-search-remove" aria-label={`删除搜索记录 ${term}`} title="删除" onMouseDown={e => e.preventDefault()} onClick={() => { saveRecentSearches(removeRecentSearch(recentSearches, term)); setSearchActiveIndex(-1); }}><X size={12} /></button></div>)}</div></div>}</div><IconButton className="toolbar-refresh" label="刷新音声库" disabled={!api || !library.roots.length || !!busy} onClick={refreshLibrary}><RotateCw size={17} className={busy === '正在重新扫描…' ? 'spinning' : ''} /></IconButton><button className="button button-primary import-button" onClick={addFolder} disabled={!!busy}><FolderPlus size={17} />添加文件夹</button></div></header>
       <div className="scroll-content" ref={contentRef}>
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}

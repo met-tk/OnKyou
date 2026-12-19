@@ -788,3 +788,20 @@ test('reloadFromDisk 仅在扫描代次、根目录或新增未知作品变化�
   assert.equal(legacyAfter.works.length, legacyRoot.works.length);
   assert.equal(legacyAfter.works[0].favorite, true);
 });
+
+test('recentSearches 校验去重、长度与 50 条上限并跨重启保存', async t => {
+  const { directory, store } = await fixture(t);
+  await assert.rejects(store.saveSettings({ recentSearches: 'not-array' }), /最近搜索/);
+
+  const longTerm = 'a'.repeat(160);
+  const raw = ['  RJ123456  ', 'rj123456', '', '   ', 42, longTerm, ...Array.from({ length: 60 }, (_, i) => `关键词-${i}`)];
+  const saved = await store.saveSettings({ recentSearches: raw });
+  assert.equal(saved.recentSearches.length, 50);
+  assert.equal(saved.recentSearches[0], 'RJ123456');
+  assert.equal(saved.recentSearches[1].length, 120);
+  assert.equal(saved.recentSearches[2], '关键词-0');
+
+  const reloaded = new LibraryStore(path.join(directory, 'data'));
+  const state = await reloaded.init();
+  assert.deepEqual(state.settings.recentSearches, saved.recentSearches);
+});

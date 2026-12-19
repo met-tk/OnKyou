@@ -54,13 +54,31 @@ async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
   }
 }
 
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], recentSearches: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
 const savedIgnoredVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value.trim()) ? value.trim() : '';
 const savedIgnoredRjIds = value => Array.isArray(value)
   ? [...new Set(value.map(item => typeof item === 'string' ? item.trim().toUpperCase() : '').filter(item => WORKNO_RE.test(item)))].slice(0, 5000)
   : [];
+const MAX_RECENT_SEARCHES = 50;
+const MAX_SEARCH_TERM_LENGTH = 120;
+const savedRecentSearches = value => {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim().slice(0, MAX_SEARCH_TERM_LENGTH);
+    if (!trimmed) continue;
+    const key = trimmed.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(trimmed);
+    if (result.length >= MAX_RECENT_SEARCHES) break;
+  }
+  return result;
+};
 function sanitizeDesktopLyricsBounds(raw, fallback = null) {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -287,6 +305,7 @@ class LibraryStore {
         autoCheckUpdates: saved.settings?.autoCheckUpdates !== false,
         ignoredUpdateVersion: savedIgnoredVersion(saved.settings?.ignoredUpdateVersion),
         ignoredDuplicateRjIds: savedIgnoredRjIds(saved.settings?.ignoredDuplicateRjIds),
+        recentSearches: savedRecentSearches(saved.settings?.recentSearches),
         organizer,
         desktopLyrics: sanitizeDesktopLyrics(saved.settings?.desktopLyrics, DEFAULT_DESKTOP_LYRICS),
       },
@@ -657,6 +676,10 @@ class LibraryStore {
     if ('ignoredDuplicateRjIds' in patch) {
       if (!Array.isArray(patch.ignoredDuplicateRjIds)) throw new Error('忽略重复作品列表无效。');
       updated.ignoredDuplicateRjIds = savedIgnoredRjIds(patch.ignoredDuplicateRjIds);
+    }
+    if ('recentSearches' in patch) {
+      if (!Array.isArray(patch.recentSearches)) throw new Error('最近搜索记录无效。');
+      updated.recentSearches = savedRecentSearches(patch.recentSearches);
     }
     if ('organizer' in patch) {
       updated.organizer = sanitizeOrganizerConfig(patch.organizer, updated.organizer);

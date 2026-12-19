@@ -53,6 +53,7 @@ export const defaultSettings: Settings = {
   autoCheckUpdates: true,
   ignoredUpdateVersion: '',
   ignoredDuplicateRjIds: [],
+  recentSearches: [],
   organizer: defaultOrganizer,
   desktopLyrics: defaultDesktopLyrics,
 };

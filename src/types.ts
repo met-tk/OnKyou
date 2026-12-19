@@ -110,6 +110,7 @@ export interface Settings {
   autoCheckUpdates?: boolean;
   ignoredUpdateVersion?: string;
   ignoredDuplicateRjIds?: string[];
+  recentSearches?: string[];
   organizer?: OrganizerSettings;
   desktopLyrics?: DesktopLyricsSettings;
 }
