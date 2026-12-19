@@ -24,6 +24,7 @@ import TextPreviewModal from './TextPreviewModal';
 import UpdateSheet, { UpdateSettings } from './UpdateSheet';
 import { isUpdating, updateError } from '../../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../../shared/recentSearches';
+import { scoreWorkSearch, tokenizeSearchQuery } from '../../shared/search';
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'recent' | 'favorites' | string;
@@ -1312,27 +1313,40 @@ function App() {
       base = library?.works ?? [];
     }
 
-    const normalized = query.trim().toLocaleLowerCase();
-    const matched = base.filter(item => {
+    const tokens = tokenizeSearchQuery(query);
+    const scored: Array<{ item: MobileWork; score: number }> = [];
+    for (const item of base) {
       const matchesFilter = !libraryFilter
         || (libraryFilter.kind === 'tag' && item.tags?.includes(libraryFilter.value))
         || (libraryFilter.kind === 'circle' && item.circle === libraryFilter.value)
         || (libraryFilter.kind === 'cv' && item.cvs?.includes(libraryFilter.value));
       const matchesFormat = formatFilter === 'all'
         || (formatFilter === 'MP4' ? (item.videoCount > 0 || item.formats?.includes('MP4')) : item.formats?.includes(formatFilter));
-      const matchesQuery = !normalized || [item.title, item.circle, item.rjId, item.seriesName, ...(item.cvs ?? []), ...(item.tags ?? [])]
-        .some(value => value?.toLocaleLowerCase().includes(normalized));
-      return matchesFilter && matchesFormat && matchesQuery;
-    });
+      if (!matchesFilter || !matchesFormat) continue;
+      if (tokens.length > 0) {
+        const score = scoreWorkSearch(item, tokens);
+        if (score === 0) continue;
+        scored.push({ item, score });
+      } else {
+        scored.push({ item, score: 0 });
+      }
+    }
 
-    if (sortMode === 'title') {
-      return matched.slice().sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    const compareBase = (a: MobileWork, b: MobileWork) => {
+      if (sortMode === 'title') return a.title.localeCompare(b.title, 'zh-CN');
+      if (sortMode === 'recent') return String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || ''));
+      if (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist) return String(b.addedAt || '').localeCompare(String(a.addedAt || ''));
+      return 0;
+    };
+
+    if (tokens.length > 0) {
+      return scored
+        .sort((a, b) => (b.score - a.score) || compareBase(a.item, b.item))
+        .map(entry => entry.item);
     }
-    if (sortMode === 'recent') {
-      return matched.slice().sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
-    }
-    if (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist) {
-      return matched.slice().sort((a, b) => String(b.addedAt || '').localeCompare(String(a.addedAt || '')));
+    const matched = scored.map(entry => entry.item);
+    if (sortMode === 'title' || sortMode === 'recent' || (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist)) {
+      return matched.slice().sort(compareBase);
     }
     return matched;
   }, [library, shelf, currentPlaylist, query, libraryFilter, formatFilter, sortMode]);
@@ -1440,7 +1454,7 @@ function App() {
                   aria-controls="mobile-recent-searches"
                   onFocus={() => setSearchOpen(true)}
                   onChange={event => { setQuery(event.target.value); setSearchOpen(true); }}
-                  placeholder="搜索作品、社团、声优或 RJ 号"
+                  placeholder="搜索标签、作品、音轨或 RJ 号"
                 />
                 <span className="sr-only">搜索音声库</span>
                 {query && (

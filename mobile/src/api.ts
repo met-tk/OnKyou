@@ -12,6 +12,7 @@ export interface MobileWork {
   circle: string;
   cvs: string[];
   tags: string[];
+  trackNames?: string[];
   description: string;
   makerId?: string;
   seriesId?: string;

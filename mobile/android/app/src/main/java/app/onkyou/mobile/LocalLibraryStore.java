@@ -1320,6 +1320,22 @@ final class LocalLibraryStore {
         out.put("coverUrl", hasCover ? ("local://cover/" + id) : JSONObject.NULL);
         out.put("audioCount", w.optInt("audioCount", 0));
         out.put("videoCount", w.optInt("videoCount", 0));
+        JSONArray trackNames = new JSONArray();
+        JSONArray rawEntries = w.optJSONArray("entries");
+        if (rawEntries != null) {
+            java.util.Set<String> seenTracks = new java.util.HashSet<>();
+            for (int i = 0; i < rawEntries.length(); i++) {
+                JSONObject e = rawEntries.optJSONObject(i);
+                if (e == null || !"audio".equals(e.optString("type"))) continue;
+                String rawName = e.optString("name", "");
+                int dot = rawName.lastIndexOf('.');
+                String clean = (dot > 0 ? rawName.substring(0, dot) : rawName).trim();
+                if (clean.isEmpty()) continue;
+                String key = clean.toLowerCase(Locale.ROOT);
+                if (seenTracks.add(key)) trackNames.put(clean);
+            }
+        }
+        out.put("trackNames", trackNames);
         out.put("formats", w.optJSONArray("formats") != null ? w.optJSONArray("formats") : new JSONArray());
         out.put("addedAt", w.optString("addedAt", ""));
         out.put("modifiedAt", w.optString("modifiedAt", ""));

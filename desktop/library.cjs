@@ -350,6 +350,23 @@ class LibraryStore {
   publicWork(work) {
     const copy = Object.fromEntries(Object.entries(work).filter(([key]) => !key.startsWith('_')));
     copy.coverUrl = work._coverOverride || work._remoteCover ? `onkyou-media://cover/${work.id}?v=${work._coverVersion || 0}&thumb=1` : work._localCover ? `${mediaUrl(work.id, work._localCover)}?thumb=1` : null;
+    const entries = this.entries.get(work.id);
+    if (entries) {
+      const seen = new Set();
+      const trackNames = [];
+      for (const entry of entries) {
+        if (entry.type !== 'audio' || typeof entry.name !== 'string') continue;
+        const name = entry.name.replace(/\.[a-z0-9]+$/i, '').trim();
+        if (!name) continue;
+        const key = name.toLocaleLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        trackNames.push(name);
+      }
+      copy.trackNames = trackNames;
+    } else {
+      copy.trackNames = [];
+    }
     return copy;
   }
 

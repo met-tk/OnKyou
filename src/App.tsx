@@ -14,6 +14,7 @@ import DuplicateModal from './DuplicateModal';
 import UpdateDialog, { UpdateSettings } from './UpdateDialog';
 import { isUpdating, updateError } from '../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../shared/recentSearches';
+import { scoreWorkSearch, tokenizeSearchQuery } from '../shared/search';
 import SelectMenu from './SelectMenu';
 import SleepPopover from './SleepPopover';
 import ThemePicker from './ThemePicker';
@@ -427,13 +428,22 @@ export default function App() {
   const checkPlaylistSources = <IconButton label="检查本地文件夹" onClick={() => navigate('sources')}><FolderOpen size={18} /></IconButton>;
   const featured = library.works.find(work => work.id === player.work?.id) || [...library.works].sort((a, b) => (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || ''))[0];
   const formats = [...new Set(library.works.flatMap(work => work.formats))].sort();
-  const filtered = library.works.filter(work => {
-    if (view === 'favorites' && !work.favorite || view === 'recent' && !work.lastPlayedAt) return false;
-    if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return false;
-    if (format !== 'all' && !work.formats.includes(format)) return false;
-    if (tagFilter && !work.tags.includes(tagFilter)) return false;
-    return `${work.title} ${work.circle} ${work.rjId || ''} ${work.cvs.join(' ')} ${work.tags.join(' ')}`.toLowerCase().includes(query.toLowerCase());
-  }).sort((a, b) => sort === 'playlist' && activePlaylist ? activePlaylist.workIds.indexOf(a.id) - activePlaylist.workIds.indexOf(b.id) : sort === 'title' ? a.title.localeCompare(b.title, 'zh-CN', { numeric: true }) : sort === 'recent' || view === 'recent' ? (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || '') : b.addedAt.localeCompare(a.addedAt));
+  const searchTokens = tokenizeSearchQuery(query);
+  const compareWorks = (a: Work, b: Work) => sort === 'playlist' && activePlaylist ? activePlaylist.workIds.indexOf(a.id) - activePlaylist.workIds.indexOf(b.id) : sort === 'title' ? a.title.localeCompare(b.title, 'zh-CN', { numeric: true }) : sort === 'recent' || view === 'recent' ? (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || '') : b.addedAt.localeCompare(a.addedAt);
+  const filtered = library.works.reduce<Array<{ work: Work; score: number }>>((acc, work) => {
+    if (view === 'favorites' && !work.favorite || view === 'recent' && !work.lastPlayedAt) return acc;
+    if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return acc;
+    if (format !== 'all' && !work.formats.includes(format)) return acc;
+    if (tagFilter && !work.tags.includes(tagFilter)) return acc;
+    if (searchTokens.length > 0) {
+      const score = scoreWorkSearch(work, searchTokens);
+      if (score === 0) return acc;
+      acc.push({ work, score });
+    } else {
+      acc.push({ work, score: 0 });
+    }
+    return acc;
+  }, []).sort((a, b) => (searchTokens.length > 0 ? b.score - a.score : 0) || compareWorks(a.work, b.work)).map(item => item.work);
   const selectedWorks = library.works.filter(work => selectedIds.has(work.id));
   useEffect(() => { setSelectedIds(new Set()); }, [view, playlistId, tagFilter, query, format]);
   const currentWork = library.works.find(work => work.id === player.work?.id) || player.work;
@@ -678,7 +688,7 @@ export default function App() {
       </div>
     </aside>
     <main className="main">
-      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={searchOpen && searchSuggestions.length > 0} aria-controls="desktop-recent-searches" placeholder="搜索作品、社团、声优…" value={query} onFocus={() => { setSearchOpen(true); setSearchActiveIndex(-1); }} onChange={e => { setQuery(e.target.value); setSearchOpen(true); setSearchActiveIndex(-1); if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null }); }} onKeyDown={e => {
+      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={searchOpen && searchSuggestions.length > 0} aria-controls="desktop-recent-searches" placeholder="搜索标签、作品、音轨…" value={query} onFocus={() => { setSearchOpen(true); setSearchActiveIndex(-1); }} onChange={e => { setQuery(e.target.value); setSearchOpen(true); setSearchActiveIndex(-1); if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null }); }} onKeyDown={e => {
         if (e.key === 'ArrowDown' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev + 1) % searchSuggestions.length); }
         else if (e.key === 'ArrowUp' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev <= 0 ? searchSuggestions.length - 1 : prev - 1)); }
         else if (e.key === 'Enter') {

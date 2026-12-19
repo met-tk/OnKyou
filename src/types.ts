@@ -38,6 +38,7 @@ export interface Work {
   circle: string; makerId?: string; seriesId?: string; seriesName?: string;
   releaseDate?: string; ageCategory?: 'GEN' | 'R15' | 'R18' | '';
   cvs: string[]; tags: string[]; description: string;
+  trackNames?: string[];
   coverUrl: string | null; audioCount: number; videoCount: number; formats: string[];
   addedAt: string; modifiedAt: string; favorite: boolean;
   lastPlayedAt?: string; metadataStatus?: 'local' | 'synced' | 'error';
