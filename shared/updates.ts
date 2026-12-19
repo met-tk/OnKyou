@@ -4,10 +4,10 @@ export function isUpdating(phase?: string) {
 }
 
 export function updateError(message: string) {
-  if (/fetch failed|failed to fetch|failed to connect|unable to resolve host|unknownhostexception|networkerror|enotfound|econnreset/i.test(message)) {
-    return '无法连接 GitHub，请检查网络后重试。';
+  if (/fetch failed|failed to fetch|failed to connect|unable to resolve host|unknownhostexception|networkerror|enotfound|econnreset|connection reset|sslhandshake|sslprotocol|software caused connection abort|unexpected end of stream|socketexception|connectexception|broken pipe|eofexception/i.test(message)) {
+    return '无法连接 GitHub，请检查网络或代理后重试。';
   }
-  if (/timed? ?out|timeout/i.test(message)) return '连接 GitHub 超时，请稍后重试。';
+  if (/timed? ?out|timeout/i.test(message)) return '连接 GitHub 超时，请检查网络或代理后重试。';
   return message || '更新失败，请稍后重试。';
 }
 

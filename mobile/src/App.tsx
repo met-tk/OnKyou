@@ -304,6 +304,9 @@ function App() {
   const [updateSheetError, setUpdateSheetError] = useState('');
   const autoUpdatePromptedRef = useRef('');
   const lastUpdateCheck = useRef(0);
+  const lastUpdateCheckSucceeded = useRef(false);
+  const lastUpdateCheckFailedAt = useRef(0);
+  const updateCheckEpoch = useRef(0);
 
   // Local multi-select & batch sync
   const [selectMode, setSelectMode] = useState(false);
@@ -431,24 +434,58 @@ function App() {
     if (!Capacitor.isNativePlatform() || !autoCheckUpdates || updateSheetOpen
         || updateState?.phase === 'checking' || isUpdating(updateState?.phase)) return;
     const interval = 6 * 60 * 60 * 1000;
+    const retryInterval = 5 * 60 * 1000;
+    const resumeCooldown = 15 * 1000;
+    let cancelled = false;
     let timer: number;
-    const schedule = () => {
+    const schedule = (fromResume = false) => {
       window.clearTimeout(timer);
-      if (document.hidden) return;
-      const elapsed = Date.now() - lastUpdateCheck.current;
-      const delay = lastUpdateCheck.current ? Math.max(0, interval - Math.max(0, elapsed)) : 2500;
+      if (cancelled || document.hidden) return;
+      let delay: number;
+      if (!lastUpdateCheck.current) {
+        delay = 2500;
+      } else if (lastUpdateCheckSucceeded.current) {
+        const elapsed = Date.now() - lastUpdateCheck.current;
+        delay = Math.max(0, interval - Math.max(0, elapsed));
+      } else {
+        const elapsed = Date.now() - (lastUpdateCheckFailedAt.current || lastUpdateCheck.current);
+        delay = Math.max(1500, (fromResume ? resumeCooldown : retryInterval) - Math.max(0, elapsed));
+      }
       timer = window.setTimeout(() => {
-        if (document.hidden) return;
+        if (cancelled || document.hidden) return;
+        const epoch = updateCheckEpoch.current;
         lastUpdateCheck.current = Date.now();
-        void native.checkForUpdates({ silent: true }).then(setUpdateState).catch(() => {});
-        schedule();
+        void native.checkForUpdates({ silent: true }).then(next => {
+          if (epoch === updateCheckEpoch.current && next.phase !== 'checking') {
+            const ok = next.phase === 'available' || next.phase === 'up-to-date';
+            const now = Date.now();
+            lastUpdateCheckSucceeded.current = ok;
+            lastUpdateCheck.current = now;
+            if (!ok) lastUpdateCheckFailedAt.current = now;
+          }
+          if (cancelled) return;
+          setUpdateState(next);
+          schedule(false);
+        }).catch(() => {
+          if (epoch === updateCheckEpoch.current) {
+            const now = Date.now();
+            lastUpdateCheckSucceeded.current = false;
+            lastUpdateCheckFailedAt.current = now;
+            lastUpdateCheck.current = now;
+          }
+          if (!cancelled) schedule(false);
+        });
       }, delay);
     };
-    schedule();
-    document.addEventListener('visibilitychange', schedule);
+    const onResume = () => schedule(true);
+    schedule(false);
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('online', onResume);
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', schedule);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('online', onResume);
     };
   }, [autoCheckUpdates, updateSheetOpen, updateState?.phase]);
 
@@ -470,15 +507,31 @@ function App() {
     if (!Capacitor.isNativePlatform() || updateState?.phase === 'checking' || isUpdating(updateState?.phase)) return;
     setUpdateCheckError('');
     setUpdateSheetError('');
+    const epoch = updateCheckEpoch.current;
     lastUpdateCheck.current = Date.now();
     try {
       const next = await native.checkForUpdates({ silent: false });
       setUpdateState(next);
+      if (epoch === updateCheckEpoch.current && next.phase !== 'checking') {
+        if (next.phase === 'available' || next.phase === 'up-to-date') {
+          lastUpdateCheckSucceeded.current = true;
+          lastUpdateCheck.current = Date.now();
+        } else {
+          lastUpdateCheckSucceeded.current = false;
+          lastUpdateCheckFailedAt.current = Date.now();
+          lastUpdateCheck.current = Date.now();
+        }
+      }
       if (next.phase === 'available' && next.update) {
         autoUpdatePromptedRef.current = next.update.latestVersion;
         setUpdateSheetOpen(true);
       }
     } catch (failure) {
+      if (epoch === updateCheckEpoch.current) {
+        lastUpdateCheckSucceeded.current = false;
+        lastUpdateCheckFailedAt.current = Date.now();
+        lastUpdateCheck.current = Date.now();
+      }
       setUpdateCheckError(updateError(errorMessage(failure)));
     }
   };
@@ -2001,7 +2054,10 @@ function App() {
               checkError={updateCheckError}
               autoCheck={autoCheckUpdates}
               onToggle={() => {
+                updateCheckEpoch.current += 1;
                 lastUpdateCheck.current = 0;
+                lastUpdateCheckSucceeded.current = false;
+                lastUpdateCheckFailedAt.current = 0;
                 setAutoCheckUpdates(prev => !prev);
               }}
               onCheck={() => void manualCheckUpdate()}

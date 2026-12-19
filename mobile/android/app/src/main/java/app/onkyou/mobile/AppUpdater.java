@@ -310,10 +310,15 @@ final class AppUpdater {
             if (apiError instanceof InvalidResponse || (activeCall != null && (request == null || request.isCanceled()))) {
                 throw apiError;
             }
+            client.connectionPool().evictAll();
             try {
                 JSONArray manifest = fetchReleases(client, RELEASES_FALLBACK_URL, currentVersion, activeCall);
                 return selectUpdate(currentVersion, manifest, true);
             } catch (Exception fallbackError) {
+                Call fallbackRequest = activeCall == null ? null : activeCall.get();
+                if (!(fallbackError instanceof InvalidResponse) && (activeCall == null || (fallbackRequest != null && !fallbackRequest.isCanceled()))) {
+                    client.connectionPool().evictAll();
+                }
                 apiError.addSuppressed(fallbackError);
                 throw apiError;
             }
@@ -496,6 +501,9 @@ final class AppUpdater {
         } finally {
             if (activeCall != null) activeCall.set(null);
             if (!success) {
+                if (cancelled == null || !cancelled.get()) {
+                    client.connectionPool().evictAll();
+                }
                 cleanupStaleUpdates(context);
             }
         }

@@ -98,6 +98,23 @@ function startMainProcess() {
   let markGuiReady;
   const guiReady = new Promise(resolve => { markGuiReady = resolve; });
   const videoWindows = new Set();
+  let lastExternalSig = '';
+  const readLibrarySig = () => {
+    try {
+      const stat = fs.statSync(path.join(dataDir, 'library.json'));
+      return `${stat.mtimeMs}:${stat.size}:${stat.ino || 0}`;
+    } catch {
+      return '';
+    }
+  };
+  const markLibraryWritten = () => {
+    lastExternalSig = readLibrarySig();
+  };
+  const notifyExternalPlaylists = () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+      mainWindow.webContents.send('onkyou:libraryChanged');
+    }
+  };
   const audioFocus = createAudioFocus({
     dataDir, packaged: app.isPackaged, testMode,
     onChange: state => {
@@ -574,8 +591,8 @@ function startMainProcess() {
           lastExternalSig = nextSig;
           const prevPlaylists = JSON.stringify(library.getLibrary().playlists);
           void library.reloadFromDisk().then(updated => {
-            if (JSON.stringify(updated.playlists) !== prevPlaylists && mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('onkyou:libraryChanged');
+            if (JSON.stringify(updated.playlists) !== prevPlaylists) {
+              notifyExternalPlaylists();
             }
           }).catch(() => {});
         }, 300);
@@ -933,23 +950,6 @@ function startMainProcess() {
       logError: message => console.error(message),
     });
 
-    let lastExternalSig = '';
-    const readLibrarySig = () => {
-      try {
-        const stat = fs.statSync(path.join(dataDir, 'library.json'));
-        return `${stat.mtimeMs}:${stat.size}:${stat.ino || 0}`;
-      } catch {
-        return '';
-      }
-    };
-    const markLibraryWritten = () => {
-      lastExternalSig = readLibrarySig();
-    };
-    const notifyExternalPlaylists = () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send('onkyou:libraryChanged');
-      }
-    };
     library = new LibraryStore(dataDir, {
       fetch: electronFetch,
       logError: message => console.error(message),

@@ -1,3 +1,16 @@
+# 音境 OnKyou 1.0.9
+
+## 修复电脑端主进程报错与手机端自动更新恢复
+
+- 修复 Windows 端 `1.0.8` 主进程报错 `ReferenceError: readLibrarySig is not defined`（将 `lastExternalSig`、`readLibrarySig`、`markLibraryWritten`、`notifyExternalPlaylists` 上移至 `startMainProcess()` 顶部作用域，并补齐 `webContents` 存活守卫）。
+- 修复 Android 端自动更新静默检查失败后被 6 小时冷却锁死的问题：仅在检查成功后间隔 6 小时，失败后前台 5 分钟重试，切回前台或恢复联网后冷却 15 秒自动重试；同时引入 `updateCheckEpoch` 避免开关切换与状态变化引起的高频重发。
+- Android 端 `AppUpdater` 在非取消的传输层异常后主动清理 OkHttp 空闲连接池（`evictAll()`），避免切换 VPN 或网络环境后复用旧连接。
+- 扩充双端更新器的网络异常匹配并优化提示文案为「请检查网络或代理后重试」。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.9-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.8
 
 ## 手机端长按交互、双端长按复制与局域网播放列表双向同步
