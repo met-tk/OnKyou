@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, FolderSync, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
+import { Check, Copy, FolderSync, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
 import type { BatchOrganizeResult, LibraryAPI, OrganizePreviewItem, OrganizeResult } from './types';
 import { formatIpcError } from './defaults';
 
@@ -11,9 +11,11 @@ interface Props {
   onClose: () => void;
   onDone: (idMap: Record<string, string>, message: string) => Promise<void>;
   onRefresh?: () => Promise<void>;
+  duplicateCount?: number;
+  onOpenDuplicates?: () => void;
 }
 
-export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopPlayback, onClose, onDone, onRefresh }: Props) {
+export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopPlayback, onClose, onDone, onRefresh, duplicateCount = 0, onOpenDuplicates }: Props) {
   const [items, setItems] = useState<OrganizePreviewItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [executing, setExecuting] = useState(false);
@@ -76,6 +78,18 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
             <h2 id="organize-dialog-title">{workIds?.length === 1 ? '整理文件夹与封面' : '批量整理文件夹与封面'}</h2>
             <p>可变更 {readyItems.length} 项 · 冲突 {conflictCount} · 跳过 {skipCount}</p>
           </div>
+          {conflictCount > 0 && duplicateCount > 0 && onOpenDuplicates && (
+            <button
+              type="button"
+              className="icon-button"
+              aria-label={`查看 ${duplicateCount} 组重复作品`}
+              title={`查看 ${duplicateCount} 组重复作品`}
+              onClick={() => { onClose(); onOpenDuplicates(); }}
+              disabled={executing}
+            >
+              <Copy size={17} />
+            </button>
+          )}
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose} disabled={executing}><X size={19} /></button>
         </header>
 

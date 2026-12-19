@@ -109,6 +109,7 @@ export interface Settings {
   lanHost?: string;
   autoCheckUpdates?: boolean;
   ignoredUpdateVersion?: string;
+  ignoredDuplicateRjIds?: string[];
   organizer?: OrganizerSettings;
   desktopLyrics?: DesktopLyricsSettings;
 }
@@ -165,7 +166,66 @@ export interface BackgroundSyncStatus { enabled: boolean; openAtLogin: boolean; 
 export interface LanPairing { url: string; code: string; expiresAt: string | number }
 export interface LanDevice { id: string; name: string; pairedAt: string }
 export interface BatchSyncProgress { processed: number; total: number; matched: number; skipped: number; failed: number }
-export interface BatchSyncResult extends Omit<BatchSyncProgress, 'processed'> { failures: string[] }
+export interface BatchSyncResult extends Omit<BatchSyncProgress, 'processed'> { failures: string[]; duplicateGroups?: number }
+export type DuplicateKind = 'exact' | 'mergeable' | 'conflict';
+export interface DuplicateWorkSummary {
+  id: string;
+  title: string;
+  rjId: string;
+  path: string;
+  rootId: string;
+  rootName: string;
+  coverUrl: string | null;
+  audioCount: number;
+  videoCount: number;
+  subtitleCount: number;
+  formats: string[];
+  totalBytes: number;
+  fileCount: number;
+  modifiedAt: string;
+  addedAt: string;
+  metadataStatus: 'local' | 'synced' | 'error';
+  favorite: boolean;
+  playlistNames: string[];
+  isPlaybackTarget: boolean;
+  offline: boolean;
+  isRoot: boolean;
+}
+export interface DuplicatePairPreview {
+  keepId: string;
+  sourceId: string;
+  kind: DuplicateKind;
+  addFiles: string[];
+  addBytes: number;
+  sharedCount: number;
+  conflictFiles: string[];
+  reason: string;
+}
+export interface DuplicateGroup {
+  rjId: string;
+  kind: DuplicateKind;
+  recommendedKeepId: string;
+  ignored: boolean;
+  works: DuplicateWorkSummary[];
+  pairs: DuplicatePairPreview[];
+}
+export interface DuplicateReport {
+  groups: DuplicateGroup[];
+  ignoredGroups: DuplicateGroup[];
+}
+export type ResolveDuplicatePayload =
+  | { action: 'ignore'; rjId: string; ignored?: boolean }
+  | { action: 'trash' | 'merge'; keepId: string; sourceId: string; migrateRefs?: boolean; expectedKind?: DuplicateKind };
+export interface ResolveDuplicateResult {
+  action: 'ignore' | 'trash' | 'merge';
+  rjId?: string;
+  ignored?: boolean;
+  keepId?: string;
+  sourceId?: string;
+  mergedCount?: number;
+  library: Library;
+  duplicates: DuplicateReport;
+}
 export interface OrganizePreviewItem {
   workId: string;
   title: string;
@@ -239,6 +299,9 @@ export interface LibraryAPI {
   previewOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean }): Promise<OrganizePreviewItem[]>;
   organizeWork?(id: string, options?: { rename?: boolean; folderIcon?: boolean }): Promise<OrganizeResult>;
   batchOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean }): Promise<BatchOrganizeResult>;
+  getDuplicates?(): Promise<DuplicateReport>;
+  previewDuplicateResolution?(keepId: string, sourceId: string): Promise<DuplicatePairPreview>;
+  resolveDuplicate?(payload: ResolveDuplicatePayload): Promise<ResolveDuplicateResult>;
   onBatchOrganizeProgress?(callback: (progress: BatchOrganizeProgress) => void): () => void;
   pickMoveRoot?(): Promise<string | null>;
   clearMetadataCache?(): Promise<{ cleared: boolean }>;

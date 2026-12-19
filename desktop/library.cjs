@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { Readable } = require('node:stream');
 const { SUBTITLE, isSubtitleExtension, decodeTextBuffer, parseSubtitle, matchSubtitles } = require('./subtitles.cjs');
-const { DEFAULT_ORGANIZER, LOCALES, sanitizeOrganizerConfig, compileWorkName, applyFolderOperation } = require('./renamer.cjs');
+const { DEFAULT_ORGANIZER, LOCALES, sanitizeOrganizerConfig, compileWorkName, applyFolderOperation, ensureDirectoryPlain, ensureExistingPrefixPlain } = require('./renamer.cjs');
 const { applyFolderIcon } = require('./folder-icon.cjs');
 
 const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
@@ -54,10 +54,13 @@ async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
   }
 }
 
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', autoCheckUpdates: true, ignoredUpdateVersion: '', organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
 const savedIgnoredVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value.trim()) ? value.trim() : '';
+const savedIgnoredRjIds = value => Array.isArray(value)
+  ? [...new Set(value.map(item => typeof item === 'string' ? item.trim().toUpperCase() : '').filter(item => WORKNO_RE.test(item)))].slice(0, 5000)
+  : [];
 function sanitizeDesktopLyricsBounds(raw, fallback = null) {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
@@ -249,6 +252,7 @@ class LibraryStore {
     this.createThumbnail = options.createThumbnail;
     this.createSquareIconPng = options.createSquareIconPng;
     this.setWinAttributes = options.setWinAttributes;
+    this.trashItem = typeof options.trashItem === 'function' ? options.trashItem : null;
     this.readOnly = Boolean(options.readOnly);
     this.thumbnailJobs = new Map();
     this.thumbnailQueue = Promise.resolve();
@@ -282,6 +286,7 @@ class LibraryStore {
         lanHost: savedLanHost(saved.settings?.lanHost),
         autoCheckUpdates: saved.settings?.autoCheckUpdates !== false,
         ignoredUpdateVersion: savedIgnoredVersion(saved.settings?.ignoredUpdateVersion),
+        ignoredDuplicateRjIds: savedIgnoredRjIds(saved.settings?.ignoredDuplicateRjIds),
         organizer,
         desktopLyrics: sanitizeDesktopLyrics(saved.settings?.desktopLyrics, DEFAULT_DESKTOP_LYRICS),
       },
@@ -649,6 +654,10 @@ class LibraryStore {
       }
       updated.ignoredUpdateVersion = patch.ignoredUpdateVersion;
     }
+    if ('ignoredDuplicateRjIds' in patch) {
+      if (!Array.isArray(patch.ignoredDuplicateRjIds)) throw new Error('忽略重复作品列表无效。');
+      updated.ignoredDuplicateRjIds = savedIgnoredRjIds(patch.ignoredDuplicateRjIds);
+    }
     if ('organizer' in patch) {
       updated.organizer = sanitizeOrganizerConfig(patch.organizer, updated.organizer);
     }
@@ -978,7 +987,7 @@ class LibraryStore {
         try { onProgress({ processed: result.matched + result.skipped + result.failed, total: result.total, matched: result.matched, skipped: result.skipped, failed: result.failed }); }
         catch { /* 进度订阅者离开不应中断匹配。 */ }
       }
-      return result;
+      return { ...result, duplicateGroups: this._getDuplicateGroupCount() };
     } finally { this.batchRunning = false; }
   }
 
@@ -993,10 +1002,27 @@ class LibraryStore {
     const locale = LOCALES.includes(options.locale) ? options.locale : (LOCALES.includes(org.scraperLocale) ? org.scraperLocale : 'ja_jp');
     const cacheKey = `${requestedId}:${locale}`;
     const cache = await this._loadMetadataCache();
+    const existingSynced = this.state.works.find(item => item.id !== id && item.rjId === requestedId && item.metadataStatus === 'synced') || null;
+    const allowReuseExisting = Boolean(existingSynced) && !existingSynced._titleOverride && options.forceRefresh !== true && !candidate;
     const allowCache = options.forceRefresh !== true && (options.useCache === true || work.metadataStatus !== 'synced');
     const unchanged = () => work.rjId === previousId && this.state.works.includes(work);
     try {
-      let parsedMeta = allowCache ? cache[cacheKey] || null : null;
+      let parsedMeta = allowReuseExisting
+        ? {
+          rjcode: requestedId,
+          workName: existingSynced.title,
+          circle: existingSynced.circle || '',
+          makerId: existingSynced.makerId || '',
+          seriesId: existingSynced.seriesId || '',
+          seriesName: existingSynced.seriesName || '',
+          releaseDate: existingSynced.releaseDate || '',
+          ageCategory: existingSynced.ageCategory || '',
+          cvs: Array.isArray(existingSynced.cvs) ? [...existingSynced.cvs] : [],
+          tags: Array.isArray(existingSynced.tags) ? [...existingSynced.tags] : [],
+          description: existingSynced.description || '',
+          imageUrl: cache[cacheKey]?.imageUrl || '',
+        }
+        : (allowCache ? cache[cacheKey] || null : null);
       if (!parsedMeta) {
         const product = await this._fetchDlsiteProduct(requestedId, locale);
         const origId = typeof product.translation_info?.original_workno === 'string'
@@ -1032,13 +1058,28 @@ class LibraryStore {
       }
       if (!unchanged()) throw new Error('作品关联在请求期间已更改');
 
-      cache[cacheKey] = parsedMeta;
-      await this._persistMetadataCache().catch(() => {});
+      if (!allowReuseExisting) {
+        cache[cacheKey] = parsedMeta;
+        await this._persistMetadataCache().catch(() => {});
+      }
 
       let remoteCover = null;
       let coverErrorReason = '';
+      if (allowReuseExisting && existingSynced._remoteCover && path.basename(existingSynced._remoteCover) === existingSynced._remoteCover) {
+        const existingCoverPath = path.join(this.dataDir, 'covers', existingSynced._remoteCover);
+        const ext = path.extname(existingSynced._remoteCover).toLowerCase();
+        if (IMAGE.has(ext) && fs.existsSync(existingCoverPath)) {
+          try {
+            await fsp.mkdir(path.join(this.dataDir, 'covers'), { recursive: true });
+            remoteCover = `${id}-${requestedId}-dlsite${ext}`;
+            await fsp.copyFile(existingCoverPath, path.join(this.dataDir, 'covers', remoteCover));
+          } catch {
+            remoteCover = null;
+          }
+        }
+      }
       const imageUrl = parsedMeta.imageUrl;
-      if (typeof imageUrl === 'string' && imageUrl) {
+      if (!remoteCover && typeof imageUrl === 'string' && imageUrl) {
         const resolvedImageUrl = imageUrl.startsWith('//') ? `https:${imageUrl}` : imageUrl;
         try {
           const bytes = await fetchBytes(this.fetch, resolvedImageUrl, 12 * 1024 * 1024);
@@ -1072,7 +1113,9 @@ class LibraryStore {
         work.metadataStatus = 'synced';
         await this.persist();
 
-        if (!options.skipAutoOrganize && (org.autoRenameOnMatch || org.autoFolderIconOnMatch)) {
+        const ignoredSet = new Set(savedIgnoredRjIds(this.state.settings.ignoredDuplicateRjIds));
+        const hasDuplicateSibling = !ignoredSet.has(requestedId) && this.state.works.some(item => item.id !== work.id && item.rjId === requestedId);
+        if (!options.skipAutoOrganize && !hasDuplicateSibling && (org.autoRenameOnMatch || org.autoFolderIconOnMatch)) {
           try {
             const organized = await this._organizeWorkUnlocked(work.id, {
               rename: Boolean(org.autoRenameOnMatch),
@@ -1143,6 +1186,7 @@ class LibraryStore {
       ? workIds.map(id => this.state.works.find(w => w.id === id)).filter(Boolean)
       : this.state.works;
     const items = [];
+    const plannedTargets = new Map();
     for (const work of targets) {
       if (!work.rjId || !WORKNO_RE.test(work.rjId)) {
         items.push({ workId: work.id, title: work.title, rjId: work.rjId, currentPath: work.path, targetPath: work.path, mode: org.mode, willRename: false, willWriteIcon: false, status: 'skip', reason: '缺少有效 RJ/BJ/VJ 编号' });
@@ -1156,7 +1200,9 @@ class LibraryStore {
         continue;
       }
       const displayTarget = org.mode === 'LINK' ? (plan.linkPath || work.path) : plan.targetPath;
+      const targetKey = canonical(displayTarget);
       let conflict = false;
+      let conflictReason = '目标路径已存在';
       if (doRename && plan.willRename) {
         try {
           await fsp.lstat(displayTarget);
@@ -1170,6 +1216,11 @@ class LibraryStore {
         } catch (err) {
           if (!err || err.code !== 'ENOENT') conflict = true;
         }
+        if (!conflict && plannedTargets.has(targetKey)) {
+          conflict = true;
+          conflictReason = '与本次整理中的另一部作品目标路径冲突';
+        }
+        if (!conflict) plannedTargets.set(targetKey, work.id);
       }
       const hasCover = Boolean(work._coverOverride || work._remoteCover || work._localCover);
       const willWriteIcon = doIcon && hasCover;
@@ -1184,10 +1235,366 @@ class LibraryStore {
         willRename: plan.willRename && !conflict,
         willWriteIcon: willWriteIcon && !conflict,
         status,
-        reason: conflict ? '目标路径已存在' : status === 'unchanged' ? '无需变更' : '',
+        reason: conflict ? conflictReason : status === 'unchanged' ? '无需变更' : '',
       });
     }
     return items;
+  }
+
+  _fileMapForWork(workId) {
+    const entries = this.entries.get(workId);
+    if (!entries) return null;
+    const files = new Map();
+    for (const entry of entries) {
+      if (entry.type === 'folder') continue;
+      if (!entry.parent && entry.name.toLowerCase() === 'cover.jpg') continue;
+      files.set(entry.path.toLowerCase(), entry);
+    }
+    return files;
+  }
+
+  _audioFormatSignature(fileMap) {
+    return [...new Set([...fileMap.values()].filter(item => item.type === 'audio').map(item => item.extension.toLowerCase()))].sort().join('|');
+  }
+
+  _analyzeDuplicatePair(keep, source) {
+    if (canonical(keep.path) === canonical(source.path) || within(keep.path, source.path) || within(source.path, keep.path)) {
+      return { keepId: keep.id, sourceId: source.id, kind: 'conflict', addFiles: [], addBytes: 0, sharedCount: 0, conflictFiles: [], reason: '两个目录存在包含关系，不支持自动合并或清理' };
+    }
+    const keepFiles = this._fileMapForWork(keep.id);
+    const sourceFiles = this._fileMapForWork(source.id);
+    if (!keepFiles || !sourceFiles) {
+      return { keepId: keep.id, sourceId: source.id, kind: 'conflict', addFiles: [], addBytes: 0, sharedCount: 0, conflictFiles: [], reason: '部分文件夹离线或未完成扫描' };
+    }
+    const shared = [];
+    const conflictFiles = [];
+    const addFiles = [];
+    let addBytes = 0;
+    for (const [key, srcEntry] of sourceFiles) {
+      const keepEntry = keepFiles.get(key);
+      if (!keepEntry) {
+        addFiles.push(srcEntry.path);
+        addBytes += srcEntry.size || 0;
+      } else if (keepEntry.size === srcEntry.size) {
+        shared.push(srcEntry.path);
+      } else {
+        conflictFiles.push(srcEntry.path);
+      }
+    }
+    let onlyInKeepCount = 0;
+    for (const key of keepFiles.keys()) {
+      if (!sourceFiles.has(key)) onlyInKeepCount++;
+    }
+    addFiles.sort((a, b) => collator.compare(a, b));
+    conflictFiles.sort((a, b) => collator.compare(a, b));
+
+    if (conflictFiles.length > 0) {
+      return { keepId: keep.id, sourceId: source.id, kind: 'conflict', addFiles, addBytes, sharedCount: shared.length, conflictFiles, reason: `存在 ${conflictFiles.length} 个同名但大小不同的文件` };
+    }
+    if (keepFiles.size > 0 && addFiles.length === 0 && onlyInKeepCount === 0) {
+      return { keepId: keep.id, sourceId: source.id, kind: 'exact', addFiles: [], addBytes: 0, sharedCount: shared.length, conflictFiles: [], reason: '除图标外文件内容完全一致' };
+    }
+    const keepAudioFormats = this._audioFormatSignature(keepFiles);
+    const sourceAudioFormats = this._audioFormatSignature(sourceFiles);
+    if (keepAudioFormats !== sourceAudioFormats) {
+      return { keepId: keep.id, sourceId: source.id, kind: 'conflict', addFiles, addBytes, sharedCount: shared.length, conflictFiles: [], reason: '音频编码格式不同，请手动选择保留版本' };
+    }
+    if (shared.length === 0) {
+      return { keepId: keep.id, sourceId: source.id, kind: 'conflict', addFiles, addBytes, sharedCount: 0, conflictFiles: [], reason: '目录结构无重合文件，请手动比对' };
+    }
+    const reason = addFiles.length > 0
+      ? `零冲突，可从副本补齐 ${addFiles.length} 个文件`
+      : '副本内容已完全包含在保留项中';
+    return { keepId: keep.id, sourceId: source.id, kind: 'mergeable', addFiles, addBytes, sharedCount: shared.length, conflictFiles: [], reason };
+  }
+
+  _summarizeDuplicateWork(work) {
+    const entries = this.entries.get(work.id);
+    const files = entries ? entries.filter(entry => entry.type !== 'folder') : [];
+    const subtitleCount = files.filter(entry => isSubtitleExtension(entry.extension)).length;
+    const totalBytes = files.reduce((sum, entry) => sum + (entry.size || 0), 0);
+    const root = this.state.roots.find(item => item.id === work.rootId);
+    const playlistNames = this.state.playlists.filter(pl => pl.workIds.includes(work.id)).map(pl => pl.name);
+    const isRoot = this.state.roots.some(item => canonical(item.path) === canonical(work.path));
+    return {
+      id: work.id,
+      title: work.title,
+      rjId: work.rjId,
+      path: work.path,
+      rootId: work.rootId,
+      rootName: root?.name || '',
+      coverUrl: this.publicWork(work).coverUrl,
+      audioCount: work.audioCount || 0,
+      videoCount: work.videoCount || 0,
+      subtitleCount,
+      formats: Array.isArray(work.formats) ? [...work.formats] : [],
+      totalBytes,
+      fileCount: files.length,
+      modifiedAt: work.modifiedAt,
+      addedAt: work.addedAt,
+      metadataStatus: work.metadataStatus || 'local',
+      favorite: Boolean(work.favorite),
+      playlistNames,
+      isPlaybackTarget: this.state.settings.playback?.workId === work.id,
+      offline: !entries,
+      isRoot,
+    };
+  }
+
+  _scoreDuplicateKeeper(summary) {
+    let score = 0;
+    if (summary.favorite) score += 10000;
+    if (summary.playlistNames.length > 0) score += 5000;
+    if (summary.metadataStatus === 'synced') score += 2000;
+    if (summary.isPlaybackTarget) score += 1500;
+    if (!summary.offline) score += 500;
+    if (!summary.isRoot) score += 100;
+    return score;
+  }
+
+  _buildDuplicateGroups(includeIgnored = true) {
+    const byRj = new Map();
+    for (const work of this.state.works) {
+      const code = typeof work.rjId === 'string' ? work.rjId.trim().toUpperCase() : '';
+      if (!WORKNO_RE.test(code)) continue;
+      if (!byRj.has(code)) byRj.set(code, []);
+      byRj.get(code).push(work);
+    }
+    const ignoredSet = new Set(savedIgnoredRjIds(this.state.settings.ignoredDuplicateRjIds));
+    const groups = [];
+    const ignoredGroups = [];
+    for (const [rjId, works] of byRj) {
+      if (works.length < 2) continue;
+      const ignored = ignoredSet.has(rjId);
+      if (ignored && !includeIgnored) continue;
+      const summaries = works.map(work => this._summarizeDuplicateWork(work));
+      summaries.sort((a, b) => (
+        this._scoreDuplicateKeeper(b) - this._scoreDuplicateKeeper(a)
+        || b.fileCount - a.fileCount
+        || b.totalBytes - a.totalBytes
+        || Date.parse(a.addedAt || 0) - Date.parse(b.addedAt || 0)
+        || a.id.localeCompare(b.id)
+      ));
+      const keeperWork = works.find(item => item.id === summaries[0].id);
+      const pairs = summaries.slice(1).map(item => this._analyzeDuplicatePair(keeperWork, works.find(w => w.id === item.id)));
+      const kind = pairs.some(pair => pair.kind === 'conflict')
+        ? 'conflict'
+        : pairs.some(pair => pair.kind === 'mergeable')
+          ? 'mergeable'
+          : 'exact';
+      const group = { rjId, kind, recommendedKeepId: summaries[0].id, ignored, works: summaries, pairs };
+      if (ignored) ignoredGroups.push(group);
+      else groups.push(group);
+    }
+    const rank = { exact: 0, mergeable: 1, conflict: 2 };
+    const sortGroups = list => list.sort((a, b) => rank[a.kind] - rank[b.kind] || a.rjId.localeCompare(b.rjId));
+    sortGroups(groups);
+    sortGroups(ignoredGroups);
+    return { groups, ignoredGroups };
+  }
+
+  _getDuplicateGroupCount() {
+    return this._buildDuplicateGroups(false).groups.length;
+  }
+
+  getDuplicates() {
+    return this._buildDuplicateGroups(true);
+  }
+
+  previewDuplicateResolution(keepId, sourceId) {
+    if (keepId === sourceId) throw new Error('保留项与副本不能相同。');
+    const keep = this.work(keepId);
+    const source = this.work(sourceId);
+    const keepCode = typeof keep.rjId === 'string' ? keep.rjId.trim().toUpperCase() : '';
+    const sourceCode = typeof source.rjId === 'string' ? source.rjId.trim().toUpperCase() : '';
+    if (!WORKNO_RE.test(keepCode) || keepCode !== sourceCode) throw new Error('两部作品编号不一致，不能作为重复项处理。');
+    return this._analyzeDuplicatePair(keep, source);
+  }
+
+  _migrateWorkRefs(source, keep) {
+    if (source.favorite) keep.favorite = true;
+    if (source.lastPlayedAt && (!keep.lastPlayedAt || Date.parse(source.lastPlayedAt) > Date.parse(keep.lastPlayedAt))) {
+      keep.lastPlayedAt = source.lastPlayedAt;
+    }
+    for (const playlist of this.state.playlists) {
+      if (playlist.workIds.includes(source.id)) {
+        playlist.workIds = [...new Set(playlist.workIds.map(wid => (wid === source.id ? keep.id : wid)))];
+        playlist.updatedAt = new Date().toISOString();
+      }
+    }
+    if (this.state.settings.playback?.workId === source.id) {
+      const keepEntries = this.entries.get(keep.id) || [];
+      const trackPath = this.state.settings.playback.trackPath;
+      if (keepEntries.some(entry => entry.type === 'audio' && entry.path === trackPath)) {
+        this.state.settings.playback = { ...this.state.settings.playback, workId: keep.id };
+      } else {
+        this.state.settings.playback = null;
+      }
+    }
+  }
+
+  async _moveIncrementalFiles(sourceRoot, keepRoot, relPaths) {
+    const movedRenames = [];
+    const copiedDests = [];
+    const createdDirs = [];
+    const rollback = async () => {
+      for (const file of copiedDests.reverse()) {
+        await fsp.unlink(file).catch(() => {});
+      }
+      for (const item of movedRenames.reverse()) {
+        await fsp.rename(item.destFile, item.srcFile).catch(() => {});
+      }
+      for (const dir of createdDirs.reverse()) {
+        await fsp.rmdir(dir).catch(() => {});
+      }
+    };
+    const ensureDirTracked = async dir => {
+      const missing = [];
+      let current = path.resolve(dir);
+      const stop = path.resolve(keepRoot);
+      while (canonical(current) !== canonical(stop) && within(stop, current)) {
+        try {
+          await fsp.lstat(current);
+          break;
+        } catch (err) {
+          if (!err || err.code !== 'ENOENT') throw err;
+          missing.push(current);
+          current = path.dirname(current);
+        }
+      }
+      for (const nextDir of missing.reverse()) {
+        await fsp.mkdir(nextDir);
+        createdDirs.push(nextDir);
+      }
+    };
+    try {
+      for (const rel of relPaths) {
+        relativePath(rel);
+        const srcFile = await safePath(sourceRoot, rel);
+        const destFile = path.resolve(keepRoot, ...rel.split('/'));
+        if (!within(keepRoot, destFile)) throw new Error('目标文件路径越界。');
+        await ensureExistingPrefixPlain(path.dirname(destFile));
+        const existing = await fsp.lstat(destFile).catch(err => {
+          if (err && err.code === 'ENOENT') return null;
+          throw err;
+        });
+        if (existing) throw new Error(`目标文件已存在，已取消合并：${rel}`);
+        await ensureDirTracked(path.dirname(destFile));
+        const srcStat = await fsp.lstat(srcFile);
+        if (!srcStat.isFile()) throw new Error(`源路径不是普通文件：${rel}`);
+        try {
+          await fsp.rename(srcFile, destFile);
+          movedRenames.push({ srcFile, destFile });
+        } catch (error) {
+          if (!error || error.code !== 'EXDEV') throw error;
+          try {
+            await fsp.copyFile(srcFile, destFile, fs.constants.COPYFILE_EXCL);
+          } catch (copyErr) {
+            if (copyErr && copyErr.code !== 'EEXIST') await fsp.unlink(destFile).catch(() => {});
+            throw copyErr;
+          }
+          copiedDests.push(destFile);
+          const destStat = await fsp.lstat(destFile);
+          if (destStat.size !== srcStat.size) {
+            throw new Error(`文件复制校验失败：${rel}`);
+          }
+        }
+      }
+      return rollback;
+    } catch (error) {
+      await rollback();
+      throw error;
+    }
+  }
+
+  async resolveDuplicate(payload = {}) {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
+    const runTask = async () => {
+      const action = payload?.action;
+      if (action === 'ignore') {
+        const rjId = typeof payload.rjId === 'string' ? payload.rjId.trim().toUpperCase() : '';
+        if (!WORKNO_RE.test(rjId)) throw new Error('作品编号无效。');
+        const current = new Set(savedIgnoredRjIds(this.state.settings.ignoredDuplicateRjIds));
+        if (payload.ignored === false) current.delete(rjId);
+        else current.add(rjId);
+        this.state.settings.ignoredDuplicateRjIds = [...current];
+        await this.persist();
+        return { action: 'ignore', rjId, ignored: current.has(rjId), library: this.getLibrary(), duplicates: this.getDuplicates() };
+      }
+      if (action !== 'trash' && action !== 'merge') throw new Error('不支持的去重操作。');
+      if ('migrateRefs' in payload && typeof payload.migrateRefs !== 'boolean') throw new Error('迁移选项无效。');
+      if (!this.trashItem) throw new Error('当前环境不支持移入系统回收站。');
+      const { keepId, sourceId, expectedKind } = payload;
+      const shouldMigrate = payload.migrateRefs !== false;
+      if (keepId === sourceId) throw new Error('保留项与副本不能相同。');
+      const keep = this.work(keepId);
+      const source = this.work(sourceId);
+      const keepCode = typeof keep.rjId === 'string' ? keep.rjId.trim().toUpperCase() : '';
+      const sourceCode = typeof source.rjId === 'string' ? source.rjId.trim().toUpperCase() : '';
+      if (!WORKNO_RE.test(keepCode) || keepCode !== sourceCode) throw new Error('两部作品编号不一致，不能作为重复项处理。');
+      if (this.state.roots.some(item => canonical(item.path) === canonical(source.path))) {
+        throw new Error('此作品直接位于音声库根目录，为保护目录结构，请先在文件夹中手动处理。');
+      }
+      if (canonical(keep.path) === canonical(source.path) || within(keep.path, source.path) || within(source.path, keep.path)) {
+        throw new Error('两个目录存在包含关系，不支持自动合并或清理。');
+      }
+      if (this.state.roots.some(item => within(source.path, item.path))
+        || this.state.works.some(item => item.id !== source.id && within(source.path, item.path))) {
+        throw new Error('副本目录包含其他根目录或作品目录，已取消清理。');
+      }
+      const sourceRoot = this.state.roots.find(item => item.id === source.rootId);
+      if (!sourceRoot || !within(sourceRoot.path, source.path)) {
+        throw new Error('副本不在已登记的音声库目录中。');
+      }
+      await ensureDirectoryPlain(source.path);
+      await ensureDirectoryPlain(keep.path);
+
+      let mergedCount = 0;
+      let rollbackMerge = null;
+      const analysis = (action === 'merge' || expectedKind) ? this._analyzeDuplicatePair(keep, source) : null;
+      if (expectedKind && analysis.kind !== expectedKind) {
+        throw new Error(`副本状态已变化（当前为 ${analysis.kind}），请刷新后重试。`);
+      }
+      if (action === 'merge') {
+        if (analysis.kind === 'conflict') throw new Error(`存在冲突，不能自动增量合并：${analysis.reason}`);
+        if (analysis.addFiles.length > 0) {
+          rollbackMerge = await this._moveIncrementalFiles(source.path, keep.path, analysis.addFiles);
+          mergedCount = analysis.addFiles.length;
+        }
+      }
+
+      const savedPlayback = this.state.settings.playback ? { ...this.state.settings.playback } : null;
+      try {
+        await this.trashItem(source.path);
+      } catch (err) {
+        if (rollbackMerge) {
+          await rollbackMerge().catch(async () => {
+            await this._performRescan().catch(() => {});
+          });
+        }
+        throw err;
+      }
+      if (action === 'merge' && mergedCount > 0) {
+        await this._performRescan();
+      }
+      const liveKeep = this.state.works.find(item => item.id === keepId);
+      if (shouldMigrate && liveKeep) {
+        if (!this.state.settings.playback && savedPlayback?.workId === sourceId) {
+          this.state.settings.playback = savedPlayback;
+        }
+        this._migrateWorkRefs(source, liveKeep);
+      }
+      this.state.works = this.state.works.filter(item => item.id !== sourceId);
+      this.entries.delete(sourceId);
+      if (this.state.settings.playback?.workId === sourceId) {
+        this.state.settings.playback = null;
+      }
+      this.state.scanId = crypto.randomUUID();
+      await this.persist();
+      return { action, keepId, sourceId, mergedCount, library: this.getLibrary(), duplicates: this.getDuplicates() };
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runTask);
+    return this.scanQueue;
   }
 
   async organizeWork(id, options = {}) {

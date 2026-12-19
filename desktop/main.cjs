@@ -647,6 +647,9 @@ function startMainProcess() {
     handle('batchOrganize', notifyDaemonAfter((workIds, options) => library.batchOrganize(workIds, options, progress => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('onkyou:batchOrganizeProgress', progress);
     })));
+    handle('getDuplicates', () => library.getDuplicates());
+    handle('previewDuplicateResolution', (keepId, sourceId) => library.previewDuplicateResolution(keepId, sourceId));
+    handle('resolveDuplicate', notifyDaemonAfter(payload => library.resolveDuplicate(payload)));
     handle('pickMoveRoot', async () => {
       const chosen = await dialog.showOpenDialog(mainWindow, { title: '选择整理目标根目录', buttonLabel: '选择此目录', properties: ['openDirectory'] });
       return chosen.canceled || !chosen.filePaths[0] ? null : chosen.filePaths[0];
@@ -897,6 +900,7 @@ function startMainProcess() {
     library = new LibraryStore(dataDir, {
       fetch: electronFetch,
       logError: message => console.error(message),
+      trashItem: target => shell.trashItem(target),
       createThumbnail: async file => {
         // Windows Shell 在后台生成限宽缩略图，避免主进程同步解码大尺寸封面。
         const image = await nativeImage.createThumbnailFromPath(file, { width: 768, height: 768 });

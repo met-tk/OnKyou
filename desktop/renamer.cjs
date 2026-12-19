@@ -485,4 +485,6 @@ module.exports = {
   formatReleaseDate,
   compileWorkName,
   applyFolderOperation,
+  ensureDirectoryPlain,
+  ensureExistingPrefixPlain,
 };

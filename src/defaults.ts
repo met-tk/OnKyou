@@ -52,6 +52,7 @@ export const defaultSettings: Settings = {
   lanHost: 'auto',
   autoCheckUpdates: true,
   ignoredUpdateVersion: '',
+  ignoredDuplicateRjIds: [],
   organizer: defaultOrganizer,
   desktopLyrics: defaultDesktopLyrics,
 };
