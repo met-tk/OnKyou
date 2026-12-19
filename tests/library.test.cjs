@@ -712,3 +712,79 @@ test('诊断日志支持 1MB 轮转、只读跳过落盘与不可写目录兜底
   await fs.writeFile(path.join(blocked.directory, 'data', 'logs'), 'not-a-dir');
   await assert.rejects(blocked.store.syncMetadata(blockedWork.id), /HTTP 403/);
 });
+
+test('reloadFromDisk 仅在扫描代次、根目录或新增未知作品变化时重扫磁盘', async t => {
+  const { directory, root, write, store } = await fixture(t);
+  await write('RJ123456/01.mp3', 'audio-1');
+  const initial = await store.addRoot(root);
+  const work = initial.works[0];
+  assert.ok(store.state.scanId);
+
+  const daemon = new LibraryStore(path.join(directory, 'data'), { readOnly: true });
+  await daemon.init();
+  let rescanCalls = 0;
+  const originalRescan = daemon._performRescan.bind(daemon);
+  daemon._performRescan = async () => {
+    rescanCalls += 1;
+    return originalRescan();
+  };
+
+  // 收藏、播放列表、播放进度和音量变更不应触发全盘重扫，但数据需实时同步且条目仍可读取。
+  await store.updateWork(work.id, { favorite: true, title: '新标题' });
+  const withPlaylist = await store.createPlaylist('常听');
+  await store.addWorkToPlaylist(withPlaylist.playlists[0].id, work.id);
+  await store.saveSettings({ volume: 0.42, playback: { workId: work.id, trackPath: '01.mp3', currentTime: 12 } });
+  const afterMeta = await daemon.reloadFromDisk();
+  assert.equal(rescanCalls, 0);
+  assert.equal(afterMeta.works[0].favorite, true);
+  assert.equal(afterMeta.works[0].title, '新标题');
+  assert.equal(afterMeta.playlists.length, 1);
+  assert.equal(afterMeta.settings.volume, 0.42);
+  assert.equal(afterMeta.settings.playback.currentTime, 12);
+  assert.equal((await daemon.getEntries(work.id)).length, 1);
+
+  // 新增作品并 rescan() 后 scanId 变化，守护进程必须重扫以获取新作品条目。
+  await write('RJ654321/02.mp3', 'audio-2');
+  const rescanned = await store.rescan();
+  const afterRescan = await daemon.reloadFromDisk();
+  assert.equal(rescanCalls, 1);
+  assert.equal(afterRescan.works.length, 2);
+  const newWork = rescanned.works.find(item => item.rjId === 'RJ654321');
+  assert.equal((await daemon.getEntries(newWork.id)).length, 1);
+
+  // 整理重命名会改变 work.id 与目录路径，scanId 变化后守护进程应重扫并可读取新 id 的条目。
+  const renamed = await store.organizeWork(work.id, { rename: true, folderIcon: false });
+  assert.equal(renamed.renamed, true);
+  assert.notEqual(renamed.work.id, work.id);
+  const afterOrganize = await daemon.reloadFromDisk();
+  assert.equal(rescanCalls, 2);
+  assert.ok(afterOrganize.works.some(item => item.id === renamed.work.id));
+  assert.equal((await daemon.getEntries(renamed.work.id)).length, 1);
+
+  // 移除根目录会触发重扫并清空作品。
+  await store.removeRoot(initial.roots[0].id);
+  const afterRemove = await daemon.reloadFromDisk();
+  assert.equal(rescanCalls, 3);
+  assert.equal(afterRemove.works.length, 0);
+
+  // 旧版无 scanId 的 library.json 在仅改收藏时也不应重复扫盘。
+  await write('RJ999888/01.mp3', 'audio-3');
+  const legacyRoot = await store.addRoot(root);
+  const legacySaved = JSON.parse(await fs.readFile(store.stateFile, 'utf8'));
+  delete legacySaved.scanId;
+  await fs.writeFile(store.stateFile, JSON.stringify(legacySaved, null, 2));
+  const legacyDaemon = new LibraryStore(path.join(directory, 'data'), { readOnly: true });
+  await legacyDaemon.init();
+  let legacyRescanCalls = 0;
+  const legacyOriginalRescan = legacyDaemon._performRescan.bind(legacyDaemon);
+  legacyDaemon._performRescan = async () => {
+    legacyRescanCalls += 1;
+    return legacyOriginalRescan();
+  };
+  legacySaved.works[0].favorite = true;
+  await fs.writeFile(store.stateFile, JSON.stringify(legacySaved, null, 2));
+  const legacyAfter = await legacyDaemon.reloadFromDisk();
+  assert.equal(legacyRescanCalls, 0);
+  assert.equal(legacyAfter.works.length, legacyRoot.works.length);
+  assert.equal(legacyAfter.works[0].favorite, true);
+});

@@ -61,7 +61,7 @@ export default function SleepPopover({ player, onClose }: SleepPopoverProps) {
         <button type="submit" disabled={!customValid}>确定</button>
       </form>
       {player.sleepMode === 'timer' && (
-        <small>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}（结束前渐弱）</small>
+        <small>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}</small>
       )}
       {player.sleepMode === 'track' && (
         <small>将在当前音轨播完后暂停</small>

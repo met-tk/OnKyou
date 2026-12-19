@@ -54,10 +54,10 @@ function SleepSheet({
         <div className="sleep-sheet-body">
           <div className="sleep-status-banner">
             {sleepMode === 'timer'
-              ? `将在 ${formatSleepClock(sleepRemainingMs)} 后渐弱暂停`
+              ? `将在 ${formatSleepClock(sleepRemainingMs)} 后暂停`
               : sleepMode === 'track'
                 ? '将在当前音轨播完后暂停'
-                : '当前未开启定时，到时前 3 秒会自动渐弱音量'}
+                : '当前未开启定时'}
           </div>
 
           <div className="sleep-presets" role="group" aria-label="快捷定时选项">

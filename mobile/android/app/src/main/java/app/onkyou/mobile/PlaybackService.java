@@ -40,7 +40,6 @@ public final class PlaybackService extends MediaSessionService {
     interface SleepListener { void onSleepChanged(); }
 
     static final String PREFS_NAME = "onkyou_mobile_progress";
-    private static final long SLEEP_FADE_MS = 3_000L;
     private static final Handler SLEEP_HANDLER = new Handler(Looper.getMainLooper());
     private static PlaybackService activeInstance;
     private static SleepListener sleepListener;
@@ -54,7 +53,6 @@ public final class PlaybackService extends MediaSessionService {
                 PlaybackService service = activeInstance;
                 if (service != null && service.player != null) {
                     service.player.pause();
-                    service.player.setVolume(1f);
                     service.persistPosition();
                 }
                 sleepMode = "off";
@@ -62,16 +60,8 @@ public final class PlaybackService extends MediaSessionService {
                 notifySleepChanged();
                 return;
             }
-            if (remaining <= SLEEP_FADE_MS) {
-                PlaybackService service = activeInstance;
-                if (service != null && service.player != null) {
-                    service.player.setVolume(Math.max(0f, Math.min(1f, remaining / (float) SLEEP_FADE_MS)));
-                }
-                SLEEP_HANDLER.postDelayed(this, Math.min(remaining, 150L));
-            } else {
-                long delay = Math.min(1000L, Math.max(150L, remaining - SLEEP_FADE_MS));
-                SLEEP_HANDLER.postDelayed(this, delay);
-            }
+            long delay = Math.min(1000L, Math.max(150L, remaining));
+            SLEEP_HANDLER.postDelayed(this, delay);
             notifySleepChanged();
         }
     };
@@ -90,12 +80,10 @@ public final class PlaybackService extends MediaSessionService {
             return;
         }
         SLEEP_HANDLER.removeCallbacks(SLEEP_TICK);
-        PlaybackService service = activeInstance;
-        if (service != null && service.player != null) service.player.setVolume(1f);
         if ("timer".equals(mode) && minutes >= 1 && minutes <= 240) {
             sleepMode = "timer";
             sleepEndElapsedMs = SystemClock.elapsedRealtime() + minutes * 60_000L;
-            SLEEP_HANDLER.postDelayed(SLEEP_TICK, Math.min(1000L, Math.max(150L, minutes * 60_000L - SLEEP_FADE_MS)));
+            SLEEP_HANDLER.postDelayed(SLEEP_TICK, Math.min(1000L, Math.max(150L, minutes * 60_000L)));
         } else if ("track".equals(mode)) {
             sleepMode = "track";
             sleepEndElapsedMs = 0L;
@@ -326,7 +314,6 @@ public final class PlaybackService extends MediaSessionService {
         sleepEndElapsedMs = 0L;
         if (player != null) {
             player.pause();
-            player.setVolume(1f);
             persistPosition();
         }
         notifySleepChanged();

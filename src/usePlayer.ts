@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import type { FileEntry, LibraryAPI, Settings, Work } from './types';
 import { defaultSettings } from './defaults';
 
-const SLEEP_FADE_MS = 3000;
 export type SleepMode = 'off' | 'timer' | 'track';
 
 export const timeLabel = (value: number) => {
@@ -109,22 +108,17 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
     if (sleepMode !== 'timer' || !sleepUntil) {
       setSleepRemaining(0);
       setSleepRemainingMs(0);
-      audio.current!.volume = latest.current.settings.volume;
       return;
     }
     const tick = () => {
       const left = Math.max(0, sleepUntil - Date.now());
       setSleepRemainingMs(left);
       setSleepRemaining(Math.ceil(left / 60000));
-      const targetVolume = latest.current.settings.volume;
       if (!left) {
         audio.current!.pause();
-        audio.current!.volume = targetVolume;
         setSleepMode('off');
         setSleepUntil(null);
-        return;
       }
-      audio.current!.volume = left <= SLEEP_FADE_MS ? targetVolume * (left / SLEEP_FADE_MS) : targetVolume;
     };
     tick();
     const interval = setInterval(tick, 200);

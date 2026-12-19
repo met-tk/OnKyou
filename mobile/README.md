@@ -1,6 +1,6 @@
 # 音境 OnKyou（おんきょう）Android 版
 
-[下载 Android 1.0.3 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.3/OnKyou-1.0.3-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
+[下载 Android 1.0.4 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.4/OnKyou-1.0.4-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
 
 Android 7.0 及以上可用。手机既能单独管理本地文件，也能通过局域网播放电脑上的收藏。先按音声所在的位置选择入口，之后在「设置」的「音声数据源」中随时切换。
 
@@ -53,7 +53,7 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 2. 点倍速数字选择 0.5 至 2 倍之间的七档速度。支持顺序播放、单曲循环、列表循环和随机播放。点击社团或声优标签可找到同类作品。
 3. 点封面展开滚动字幕，切换字幕文件或点击台词跳转。手动浏览后点「回到当前」恢复跟随，点「封面」恢复两侧的 15 秒跳转按钮。
 4. 跨应用查看字幕时，点底部字幕图标，按系统提示允许在其他应用上层显示。悬浮歌词支持双源字幕、上下句、字号与配色。锁定后触摸可穿透，通知栏或「设置」中可解锁。
-5. 点「定时」选择预设分钟、自定义 1 至 240 分钟，或播完当前音轨后暂停。倒计时结束前 3 秒音量会逐渐降低。锁屏或切换应用时经常中断，可在「设置」→「播放」中检查「后台持续运行保护」。
+5. 点「定时」选择预设分钟、自定义 1 至 240 分钟，或播完当前音轨后暂停。锁屏或切换应用时经常中断，可在「设置」→「播放」中检查「后台持续运行保护」。
 
 ## 应用更新
 
@@ -69,4 +69,4 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 在项目根目录运行 `node scripts/setup-android-toolchain.cjs`，使用便携 ZIP 准备项目 `.tools/` 内的 JDK 和 Android 命令行工具。再用项目内 `sdkmanager.bat` 安装 `platforms;android-36`、`build-tools;36.0.0`、`platform-tools` 并接受 SDK 许可证。完成后在 `mobile/` 运行 `npm ci` 与 `npm run android:debug`。构建脚本只使用项目内的 JDK、SDK 与 Gradle 缓存，不修改系统 PATH、注册表或全局安装。
 
-构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.3-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.3/OnKyou-1.0.3-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。
+构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.4-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.4/OnKyou-1.0.4-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。

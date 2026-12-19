@@ -257,6 +257,7 @@ class LibraryStore {
     this.logWriteQueue = Promise.resolve();
     this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
     this.entries = new Map();
+    this.hasScanned = false;
     this.writeQueue = Promise.resolve();
     this.scanQueue = Promise.resolve();
   }
@@ -270,6 +271,7 @@ class LibraryStore {
     this.state = {
       ...this.state,
       ...saved,
+      scanId: typeof saved.scanId === 'string' ? saved.scanId : '',
       playlists: savedPlaylists(saved.playlists),
       settings: {
         ...DEFAULT_SETTINGS,
@@ -414,7 +416,10 @@ class LibraryStore {
       if (this.state.roots.some(root => canonical(root.path) === canonical(folder))) return this.getLibrary();
       this.state.roots.push({ id: idFor(folder), path: folder, name: path.basename(folder) || folder, addedAt: new Date().toISOString() });
       await this._performRescan();
-      if (!this.readOnly) await this.persist();
+      if (!this.readOnly) {
+        this.state.scanId = crypto.randomUUID();
+        await this.persist();
+      }
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(runAdd);
@@ -426,7 +431,10 @@ class LibraryStore {
     const runRemove = async () => {
       this.state.roots = this.state.roots.filter(root => root.id !== id);
       await this._performRescan();
-      if (!this.readOnly) await this.persist();
+      if (!this.readOnly) {
+        this.state.scanId = crypto.randomUUID();
+        await this.persist();
+      }
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(runRemove);
@@ -501,13 +509,17 @@ class LibraryStore {
     this.state.works = works;
     this.state.warnings = [...new Set(warnings)];
     this.entries = allEntries;
+    this.hasScanned = true;
     if (this.state.settings.playback && !works.some(work => work.id === this.state.settings.playback.workId)) this.state.settings.playback = null;
   }
 
   rescan() {
     const scan = async () => {
       await this._performRescan();
-      if (!this.readOnly) await this.persist();
+      if (!this.readOnly) {
+        this.state.scanId = crypto.randomUUID();
+        await this.persist();
+      }
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(scan);
@@ -516,6 +528,10 @@ class LibraryStore {
 
   reloadFromDisk() {
     const reload = async () => {
+      const prevRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
+      const prevScanId = this.state.scanId || '';
+      const prevWorkIds = new Set(this.state.works.map(work => work.id));
+      const prevWarnings = this.state.warnings;
       let loaded = false;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
@@ -527,12 +543,19 @@ class LibraryStore {
           if (error.code === 'ENOENT') {
             this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
             this.entries = new Map();
+            this.hasScanned = false;
             return this.getLibrary();
           }
           if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 80));
         }
       }
-      if (loaded) await this._performRescan();
+      if (!loaded) return this.getLibrary();
+      const nextRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
+      const nextScanId = this.state.scanId || '';
+      const hasNewMissingWork = this.state.works.some(work => !this.entries.has(work.id) && !prevWorkIds.has(work.id));
+      const needsRescan = !this.hasScanned || nextRoots !== prevRoots || nextScanId !== prevScanId || hasNewMissingWork;
+      if (needsRescan) await this._performRescan();
+      else this.state.warnings = prevWarnings;
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(reload);
@@ -1238,7 +1261,8 @@ class LibraryStore {
           this.state.settings.playback.workId = newId;
         }
       }
-      // 磁盘目录已实际变更，先持久化新索引再写入文件夹图标，防止后续图标解码失败造成状态撕裂。
+      // 磁盘目录已实际变更，先更新 scanId 并持久化新索引再写入文件夹图标，防止后续图标解码失败造成状态撕裂。
+      this.state.scanId = crypto.randomUUID();
       await this.persist();
     }
 
@@ -1258,7 +1282,8 @@ class LibraryStore {
       }
     }
 
-    if (!opResult.changed) await this.persist();
+    if (iconWritten) this.state.scanId = crypto.randomUUID();
+    if (!opResult.changed || iconWritten) await this.persist();
     return {
       work: this.publicWork(work),
       previousId,
