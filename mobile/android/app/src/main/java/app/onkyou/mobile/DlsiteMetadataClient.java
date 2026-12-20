@@ -35,7 +35,9 @@ import okhttp3.Response;
 
 final class DlsiteMetadataClient {
     static final List<String> SUPPORTED_LOCALES = Arrays.asList("ja_jp", "zh_cn", "zh_tw", "en_us", "ko_kr");
-    private static final Pattern WORK_CODE_RE = Pattern.compile("(?i)(?:RJ|BJ|VJ)(?:\\d{6}|\\d{8}|\\d{10})");
+    private static final Pattern WORK_CODE_RE = Pattern.compile("(?i)(?<![a-zA-Z0-9])(?:RJ|BJ|VJ)\\d{6,10}(?!\\d)");
+    private static final Pattern STRICT_WORK_CODE_RE = Pattern.compile("(?i)^(?:RJ|BJ|VJ)\\d{6,10}$");
+    private static final Pattern BRACKETED_WORK_CODE_RE = Pattern.compile("(?i)^[\\[\\(（【]\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*[\\]\\)）】]$");
     private static final Pattern PARENS_CIRCLE_RE = Pattern.compile("^[\\[\\(（【].+?[\\]\\)）】]\\s*");
     private static final Pattern NON_WORD_RE = Pattern.compile("[\\s\\p{Punct}]+");
     private static final Pattern FSR_ITEM_RE = Pattern.compile("(?i)<li\\b(?=[^>]*data-list_item_product_id=\"((?:RJ|BJ|VJ)\\d{6,10})\")[^>]*>");
@@ -53,14 +55,22 @@ final class DlsiteMetadataClient {
     private JSONObject cacheData;
 
     DlsiteMetadataClient(Context context) {
-        this.cacheFile = new File(context.getFilesDir(), "onkyou_dlsite_cache.json");
-        this.http = new OkHttpClient.Builder()
+        this(new File(context.getFilesDir(), "onkyou_dlsite_cache.json"), buildDefaultHttpClient());
+    }
+
+    DlsiteMetadataClient(File cacheFile, OkHttpClient http) {
+        this.cacheFile = cacheFile;
+        this.http = http;
+        loadCache();
+    }
+
+    private static OkHttpClient buildDefaultHttpClient() {
+        return new OkHttpClient.Builder()
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build();
-        loadCache();
     }
 
     static String normalizeLocale(String locale) {
@@ -73,6 +83,29 @@ final class DlsiteMetadataClient {
         if (text == null || text.isEmpty()) return null;
         Matcher m = WORK_CODE_RE.matcher(text);
         return m.find() ? m.group().toUpperCase(Locale.ROOT) : null;
+    }
+
+    static boolean isStrictWorkCode(String code) {
+        return code != null && STRICT_WORK_CODE_RE.matcher(code).matches();
+    }
+
+    static String parseManualWorkCode(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        if (STRICT_WORK_CODE_RE.matcher(trimmed).matches()) {
+            return trimmed.toUpperCase(Locale.ROOT);
+        }
+        Matcher bracketed = BRACKETED_WORK_CODE_RE.matcher(trimmed);
+        if (bracketed.matches()) {
+            return bracketed.group(1).toUpperCase(Locale.ROOT);
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")
+                || lower.contains("dlsite.com/") || lower.contains("dlsite.jp/")) {
+            return extractWorkCode(trimmed);
+        }
+        return null;
     }
 
     static String[] targetSitesForCode(String code) {

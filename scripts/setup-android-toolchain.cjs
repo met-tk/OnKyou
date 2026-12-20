@@ -101,7 +101,7 @@ async function main() {
   }
   console.log(`JAVA_HOME=${javaHome}`);
   console.log(`ANDROID_HOME=${sdkDirectory}`);
-  console.log('后续用项目内 sdkmanager.bat 安装 platforms;android-36、build-tools;36.0.0 和 platform-tools。');
+  console.log('后续用项目内 sdkmanager.bat 安装 platforms;android-36、build-tools;35.0.0 和 platform-tools。');
 }
 
 main().catch(error => { console.error(error.message); process.exitCode = 1; });

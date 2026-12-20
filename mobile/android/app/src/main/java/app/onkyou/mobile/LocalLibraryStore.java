@@ -74,7 +74,7 @@ final class LocalLibraryStore {
     private static final Pattern COVER_NAME_RE = Pattern.compile("(?i)^(?:cover|folder|jacket|front|poster|thumb|main|メイン|表紙|封面).*");
     private static final Pattern CIRCLE_PREFIX_RE = Pattern.compile("^\\[([^\\]]+)]\\s*(.+)$");
     private static final Pattern CV_SUFFIX_RE = Pattern.compile("(?:【\\s*CV[:：]?\\s*([^】]+)】|\\(\\s*CV[:：.]?\\s*([^)]+)\\))", Pattern.CASE_INSENSITIVE);
-    private static final Pattern CODE_TAG_STRIP_RE = Pattern.compile("(?i)[\\[\\(（【]?(?:RJ|BJ|VJ)(?:\\d{6}|\\d{8}|\\d{10})[\\]\\)）】]?\\s*");
+    private static final Pattern CODE_TAG_STRIP_RE = Pattern.compile("(?i)(?:[\\[\\(（【]\\s*(?:RJ|BJ|VJ)\\d{6,10}\\s*[\\]\\)）】]|(?<![a-zA-Z0-9])(?:RJ|BJ|VJ)\\d{6,10}(?!\\d))\\s*");
     private static final Pattern NATURAL_TOKEN_RE = Pattern.compile("(\\d+|\\D+)");
 
     private static final long MAX_TEXT_BYTES = 1024 * 1024L;
@@ -107,6 +107,15 @@ final class LocalLibraryStore {
         this.stateFile = new File(this.context.getFilesDir(), "onkyou_local_library.json");
         this.coverDir = new File(this.context.getFilesDir(), "local_covers");
         this.thumbCacheDir = new File(this.context.getCacheDir(), "onkyou-local-thumbs");
+        loadState();
+    }
+
+    LocalLibraryStore(File stateFile, File coverDir, File thumbCacheDir, DlsiteMetadataClient dlsite) {
+        this.context = null;
+        this.dlsite = dlsite;
+        this.stateFile = stateFile;
+        this.coverDir = coverDir;
+        this.thumbCacheDir = thumbCacheDir;
         loadState();
     }
 
@@ -542,8 +551,8 @@ final class LocalLibraryStore {
                     work.put("manualRjId", "");
                     work.put("rjId", JSONObject.NULL);
                 } else {
-                    String valid = DlsiteMetadataClient.extractWorkCode(rawRj);
-                    if (valid == null) throw new IllegalArgumentException("作品编号格式无效（应为 RJ/BJ/VJ 开头）");
+                    String valid = DlsiteMetadataClient.parseManualWorkCode(rawRj);
+                    if (valid == null) throw new IllegalArgumentException("作品编号格式无效（应为 RJ/BJ/VJ 开头加 6-10 位数字）");
                     work.put("manualRjId", valid);
                     work.put("rjId", valid);
                 }
@@ -1146,7 +1155,22 @@ final class LocalLibraryStore {
         return builtWorks;
     }
 
+    static boolean isTruncatedLegacyWorkCode(String oldRj, String scannedRj) {
+        if (oldRj == null || scannedRj == null) return false;
+        String normOld = oldRj.trim().toUpperCase(Locale.ROOT);
+        String normScanned = scannedRj.trim().toUpperCase(Locale.ROOT);
+        return normOld.length() == 8
+                && normScanned.length() > 8
+                && DlsiteMetadataClient.isStrictWorkCode(normOld)
+                && DlsiteMetadataClient.isStrictWorkCode(normScanned)
+                && normScanned.startsWith(normOld);
+    }
+
     private JSONObject mergeScannedWork(JSONObject scanned, JSONObject old) throws Exception {
+        return mergeScannedWork(scanned, old, coverDir);
+    }
+
+    static JSONObject mergeScannedWork(JSONObject scanned, JSONObject old, File coverDir) throws Exception {
         if (old == null) return scanned;
         JSONObject merged = new JSONObject(scanned.toString());
         merged.put("addedAt", old.optString("addedAt", scanned.optString("addedAt")));
@@ -1158,8 +1182,23 @@ final class LocalLibraryStore {
         merged.put("manualTitle", manualTitle);
         merged.put("manualRjId", manualRjId);
 
+        String oldRj = old.isNull("rjId") ? "" : old.optString("rjId", "");
+        String scannedRj = scanned.isNull("rjId") ? "" : scanned.optString("rjId", "");
+        if (manualRjId.isEmpty() && isTruncatedLegacyWorkCode(oldRj, scannedRj)) {
+            merged.put("rjId", scannedRj.trim().toUpperCase(Locale.ROOT));
+            if (!manualTitle.isEmpty()) merged.put("title", manualTitle);
+            merged.put("metadataStatus", "local");
+            merged.put("metadataError", "");
+            String coverCacheFile = old.optString("coverCacheFile", "");
+            if (coverCacheFile.startsWith("custom_") && coverDir != null
+                    && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
+                merged.put("coverCacheFile", coverCacheFile);
+            }
+            return merged;
+        }
+
         if (!manualRjId.isEmpty()) merged.put("rjId", manualRjId);
-        else if (!old.isNull("rjId") && !old.optString("rjId", "").isEmpty()) merged.put("rjId", old.optString("rjId"));
+        else if (!oldRj.isEmpty()) merged.put("rjId", oldRj);
 
         String status = old.optString("metadataStatus", "local");
         merged.put("metadataStatus", status);
@@ -1182,7 +1221,7 @@ final class LocalLibraryStore {
         if (!old.optString("ageCategory", "").isEmpty()) merged.put("ageCategory", old.optString("ageCategory"));
 
         String coverCacheFile = old.optString("coverCacheFile", "");
-        if (!coverCacheFile.isEmpty() && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
+        if (!coverCacheFile.isEmpty() && coverDir != null && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
             merged.put("coverCacheFile", coverCacheFile);
         }
         return merged;
@@ -1236,7 +1275,7 @@ final class LocalLibraryStore {
         return images.get(0).optString("id");
     }
 
-    private static final class ParsedFolderName {
+    static final class ParsedFolderName {
         String title;
         String rjId;
         String circle = "";
@@ -1244,7 +1283,7 @@ final class LocalLibraryStore {
         final List<String> tags = new ArrayList<>();
     }
 
-    private static ParsedFolderName parseFolderName(String folderName) {
+    static ParsedFolderName parseFolderName(String folderName) {
         ParsedFolderName res = new ParsedFolderName();
         res.rjId = DlsiteMetadataClient.extractWorkCode(folderName);
         String work = folderName == null ? "" : folderName.trim();

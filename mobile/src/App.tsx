@@ -1192,14 +1192,23 @@ function App() {
     setWorkSyncing(true);
     setError('');
     try {
-      const patch = {
-        title: editTitle.trim(),
+      const nextTitle = editTitle.trim();
+      const prevTitle = (work.manualTitle || work.title || '').trim();
+      const patch: {
+        title?: string;
+        rjId: string;
+        circle: string;
+        cvs: string[];
+        tags: string[];
+        description: string;
+      } = {
         rjId: editRjId.trim(),
         circle: editCircle.trim(),
         cvs: editCvs.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
         tags: editTags.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
         description: editDesc.trim(),
       };
+      if (nextTitle !== prevTitle) patch.title = nextTitle;
       const res = await native.localUpdateWork({ workId: work.id, patch });
       setLocalLibrary(res.library);
       setWork(res.work);
@@ -1214,8 +1223,13 @@ function App() {
     setWorkSyncing(true);
     setError('');
     try {
-      if (editRjId.trim() !== (work.rjId || '')) {
-        await native.localUpdateWork({ workId: work.id, patch: { rjId: editRjId.trim() } });
+      const nextRj = editRjId.trim();
+      const currentRj = (work.manualRjId || work.rjId || '').trim();
+      if (nextRj.toUpperCase() !== currentRj.toUpperCase()) {
+        const updated = await native.localUpdateWork({ workId: work.id, patch: { rjId: nextRj } });
+        setLocalLibrary(updated.library);
+        setWork(updated.work);
+        syncEditorFields(updated.work);
       }
       const res = await native.localSyncMetadata({ workId: work.id, force: true });
       setLocalLibrary(res.library);
