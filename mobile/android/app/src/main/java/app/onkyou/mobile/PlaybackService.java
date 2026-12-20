@@ -144,14 +144,27 @@ public final class PlaybackService extends MediaSessionService {
         return PendingIntent.getActivity(this, 0, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
+    private String lastSavedMediaId;
+    private long lastSavedPositionMs = -1L;
+
     String videoId() {
+        if (player == null) return null;
         MediaItem item = player.getCurrentMediaItem();
         return item != null && VideoSource.fromMediaId(item.mediaId) != null ? item.mediaId : null;
     }
 
     void openVideo(MediaItem item) {
+        if (player == null || mediaSession == null || item == null) return;
         if (item.mediaId.equals(videoId())) {
             setListening(item.mediaId, false);
+            if (player.getPlaybackState() == Player.STATE_ENDED) {
+                player.seekTo(0);
+                player.prepare();
+                player.play();
+            } else if (player.getPlayerError() != null) {
+                player.prepare();
+                player.play();
+            }
             return;
         }
         persistPosition();
@@ -170,13 +183,13 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     void setListening(String id, boolean listen) {
-        if (id == null || !id.equals(videoId())) return;
+        if (player == null || id == null || !id.equals(videoId())) return;
         player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen).build());
     }
 
     boolean pauseVideo(String id) {
-        if (id == null || !id.equals(videoId())) return false;
+        if (player == null || id == null || !id.equals(videoId())) return false;
         boolean resume = player.getPlayWhenReady() && player.getPlaybackState() != Player.STATE_ENDED
                 && player.getPlayerError() == null;
         player.pause();
@@ -186,7 +199,7 @@ public final class PlaybackService extends MediaSessionService {
 
     // A closing window must never stop a newer selection or resume the old audio by itself.
     void closeVideo(String id, boolean restoreAudio) {
-        if (id == null || !id.equals(videoId())) return;
+        if (player == null || mediaSession == null || id == null || !id.equals(videoId())) return;
         persistPosition();
         AudioQueue queue = suspendedAudio;
         suspendedAudio = null;
@@ -207,6 +220,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     void disconnectLan() {
+        if (player == null) return;
         boolean lanQueue = "lan".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("playSource", "local"));
         VideoSource video = VideoSource.fromMediaId(videoId());
         if (video != null) {
@@ -235,7 +249,6 @@ public final class PlaybackService extends MediaSessionService {
 
     @Override public void onCreate() {
         super.onCreate();
-        activeInstance = this;
         try {
             // Route content:// and file:// to Android DefaultDataSource, and https:// dynamically via PairingStore.
             DataSource.Factory lanHttpFactory = () -> {
@@ -289,8 +302,10 @@ public final class PlaybackService extends MediaSessionService {
             });
             mediaSession = new MediaSession.Builder(this, player)
                     .setSessionActivity(sessionActivity(MainActivity.class)).build();
+            activeInstance = this;
             handler.postDelayed(saveProgress, 5000);
         } catch (Exception failure) {
+            if (activeInstance == this) activeInstance = null;
             stopSelf();
         }
     }
@@ -302,8 +317,10 @@ public final class PlaybackService extends MediaSessionService {
                 + pairing.getString("fingerprint") + ":" + pairing.getString("token");
         synchronized (lanLock) {
             if (cachedLanClient == null || !key.equals(cachedLanKey)) {
+                LanClient prev = cachedLanClient;
                 cachedLanClient = new LanClient(pairing);
                 cachedLanKey = key;
+                if (prev != null) prev.evictConnections();
             }
             return cachedLanClient;
         }
@@ -321,13 +338,20 @@ public final class PlaybackService extends MediaSessionService {
 
     @Override public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
         super.onStartCommand(intent, flags, startId);
-        return START_STICKY;
+        boolean active = player != null
+                && player.getMediaItemCount() > 0
+                && player.getPlaybackState() != Player.STATE_IDLE
+                && player.getPlaybackState() != Player.STATE_ENDED
+                && player.getPlayerError() == null;
+        return (active || FloatingLyricsService.isRunning()) ? START_STICKY : START_NOT_STICKY;
     }
 
     @Override public void onTaskRemoved(@Nullable Intent rootIntent) {
         boolean activelyPlaying = player != null
                 && player.getPlayWhenReady()
                 && player.getMediaItemCount() > 0
+                && player.getPlayerError() == null
+                && player.getPlaybackState() != Player.STATE_IDLE
                 && player.getPlaybackState() != Player.STATE_ENDED;
         if (activelyPlaying || FloatingLyricsService.isRunning()) {
             return;
@@ -344,6 +368,13 @@ public final class PlaybackService extends MediaSessionService {
         persistPosition();
         if (mediaSession != null) mediaSession.release();
         if (player != null) player.release();
+        synchronized (lanLock) {
+            if (cachedLanClient != null) {
+                cachedLanClient.close();
+                cachedLanClient = null;
+                cachedLanKey = null;
+            }
+        }
         super.onDestroy();
     }
 
@@ -351,8 +382,14 @@ public final class PlaybackService extends MediaSessionService {
         if (player == null) return;
         MediaItem item = player.getCurrentMediaItem();
         if (item == null || item.mediaId.isEmpty()) return;
+        int state = player.getPlaybackState();
+        if (state == Player.STATE_IDLE) return;
+        long pos = state == Player.STATE_ENDED ? 0L : Math.max(0L, player.getCurrentPosition());
+        if (item.mediaId.equals(lastSavedMediaId) && pos == lastSavedPositionMs) return;
+        lastSavedMediaId = item.mediaId;
+        lastSavedPositionMs = pos;
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                .putLong("position:" + item.mediaId, player.getPlaybackState() == Player.STATE_ENDED ? 0 : Math.max(0, player.getCurrentPosition()))
+                .putLong("position:" + item.mediaId, pos)
                 .apply();
     }
 

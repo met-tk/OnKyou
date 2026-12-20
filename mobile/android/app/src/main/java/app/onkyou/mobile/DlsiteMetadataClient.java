@@ -52,7 +52,8 @@ final class DlsiteMetadataClient {
     private static final Pattern FSR_MAKER_NAME_RE = Pattern.compile("(?is)<(?:dd|div)\\b[^>]*class=\"[^\"]*\\bmaker_name\\b[^\"]*\"[^>]*>(?:(?!</(?:dd|div)>).)*?<a\\b[^>]*>(.*?)</a>");
     private static final Pattern HTML_BR_RE = Pattern.compile("(?i)<br\\s*/?>");
     private static final Pattern HTML_TAG_RE = Pattern.compile("<[^>]+>");
-    private static final Pattern HTML_ENTITY_RE = Pattern.compile("&(?:#(\\d+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos|nbsp|hearts|hellip));");
+    private static final Pattern HTML_ENTITY_RE = Pattern.compile(
+            "(?i)&(?:#(\\d+)|#x([0-9a-f]+)|(amp|lt|gt|quot|apos|nbsp|hearts|hellip|times|mdash|ndash|ldquo|rdquo|lsquo|rsquo|yen|copy|reg|trade|deg|middot|bull|plusmn));");
     private static final Pattern URL_UNSAFE_KEYWORD_RE = Pattern.compile("[\\\\/?&#%]+");
     private static final Pattern WHITESPACE_RE = Pattern.compile("\\s+");
     private static final Pattern LOOSE_STRIP_RE = Pattern.compile("[\\p{Z}\\s\\p{P}\\p{S}_]+");
@@ -110,14 +111,18 @@ final class DlsiteMetadataClient {
         return "DLsite 返回状态码 " + code;
     }
 
-    static boolean isFatalHostFailure(Exception err) {
-        if (err instanceof ChallengeBlockedException) return true;
-        if (err instanceof UnknownHostException || err instanceof SSLException || err instanceof ConnectException) {
-            return true;
-        }
-        if (err instanceof HttpStatusException) {
-            int code = ((HttpStatusException) err).statusCode;
-            return code == 429;
+    static boolean isFatalHostFailure(Throwable err) {
+        Throwable curr = err;
+        for (int depth = 0; curr != null && depth < 4; depth++) {
+            if (curr instanceof ChallengeBlockedException) return true;
+            if (curr instanceof UnknownHostException || curr instanceof SSLException || curr instanceof ConnectException) {
+                return true;
+            }
+            if (curr instanceof HttpStatusException) {
+                int code = ((HttpStatusException) curr).statusCode;
+                if (code == 429) return true;
+            }
+            curr = curr.getCause();
         }
         return false;
     }
@@ -224,10 +229,27 @@ final class DlsiteMetadataClient {
         return SUPPORTED_LOCALES.contains(lower) ? lower : "zh_cn";
     }
 
+    static String optCleanString(JSONObject obj, String key) {
+        if (obj == null || key == null || obj.isNull(key)) return "";
+        String value = obj.optString(key, "");
+        return value == null ? "" : value.trim();
+    }
+
+    static String normalizeWorkCode(String raw) {
+        if (raw == null) return null;
+        String upper = raw.trim().toUpperCase(Locale.ROOT);
+        if (upper.length() == 9
+                && (upper.startsWith("RJ") || upper.startsWith("BJ") || upper.startsWith("VJ"))
+                && upper.substring(2).matches("^\\d{7}$")) {
+            return upper.substring(0, 2) + "0" + upper.substring(2);
+        }
+        return upper;
+    }
+
     static String extractWorkCode(String text) {
         if (text == null || text.isEmpty()) return null;
         Matcher m = WORK_CODE_RE.matcher(text);
-        return m.find() ? m.group().toUpperCase(Locale.ROOT) : null;
+        return m.find() ? normalizeWorkCode(m.group()) : null;
     }
 
     static boolean isStrictWorkCode(String code) {
@@ -239,11 +261,11 @@ final class DlsiteMetadataClient {
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) return null;
         if (STRICT_WORK_CODE_RE.matcher(trimmed).matches()) {
-            return trimmed.toUpperCase(Locale.ROOT);
+            return normalizeWorkCode(trimmed);
         }
         Matcher bracketed = BRACKETED_WORK_CODE_RE.matcher(trimmed);
         if (bracketed.matches()) {
-            return bracketed.group(1).toUpperCase(Locale.ROOT);
+            return normalizeWorkCode(bracketed.group(1));
         }
         String lower = trimmed.toLowerCase(Locale.ROOT);
         if (lower.startsWith("http://") || lower.startsWith("https://")
@@ -282,17 +304,23 @@ final class DlsiteMetadataClient {
         }
 
         JSONObject parsed = null;
+        boolean fromInfoAjax = false;
+        boolean productJsonReturnedEmpty = false;
+        boolean infoAjaxBadRequest = false;
         List<String> attempts = new ArrayList<>();
         boolean abortAll = false;
+        Exception fatalHostFailure = null;
         int consecutiveTimeouts = 0;
         for (String site : targetSitesForCode(code)) {
             try {
                 parsed = fetchProductJson(site, code, normLocale);
                 if (parsed != null) break;
+                productJsonReturnedEmpty = true;
                 consecutiveTimeouts = 0;
             } catch (Exception failure) {
                 attempts.add(site + "/product.json: " + describeFailure(failure));
                 if (isFatalHostFailure(failure)) {
+                    fatalHostFailure = failure;
                     abortAll = true;
                     break;
                 }
@@ -313,11 +341,18 @@ final class DlsiteMetadataClient {
             for (String site : targetSitesForCode(code)) {
                 try {
                     parsed = fetchInfoAjax(site, code, normLocale);
-                    if (parsed != null) break;
+                    if (parsed != null) {
+                        fromInfoAjax = true;
+                        break;
+                    }
                     consecutiveTimeouts = 0;
                 } catch (Exception failure) {
+                    if (failure instanceof HttpStatusException && ((HttpStatusException) failure).statusCode == 400) {
+                        infoAjaxBadRequest = true;
+                    }
                     attempts.add(site + "/info/ajax: " + describeFailure(failure));
                     if (isFatalHostFailure(failure)) {
+                        fatalHostFailure = failure;
                         break;
                     }
                     if (failure instanceof SocketTimeoutException
@@ -332,44 +367,57 @@ final class DlsiteMetadataClient {
             }
         }
         if (parsed == null) {
+            if (fatalHostFailure == null && productJsonReturnedEmpty && infoAjaxBadRequest) {
+                throw new IOException("作品编号 " + code + " 位数异常或不存在（DLsite 有效编号通常为 6 位或 8 位）");
+            }
             String msg = formatAttemptSummary(
                     attempts,
                     "DLsite 未返回作品 " + code + " 的资料（可能已下架、地区受限或编号不存在）");
-            throw new IOException(msg);
+            throw fatalHostFailure != null ? new IOException(msg, fatalHostFailure) : new IOException(msg);
         }
 
-        String originalWorkno = parsed.optString("originalWorkno", "");
+        boolean backfillIncomplete = false;
+        String originalWorkno = optCleanString(parsed, "originalWorkno");
         if (!originalWorkno.isEmpty() && !originalWorkno.equals(code)
                 && (parsed.optJSONArray("cvs") == null || parsed.optJSONArray("cvs").length() == 0
                 || parsed.optJSONArray("tags") == null || parsed.optJSONArray("tags").length() == 0
-                || parsed.optString("seriesName", "").isEmpty())) {
+                || optCleanString(parsed, "seriesName").isEmpty())) {
             try {
                 JSONObject orig = null;
                 for (String site : targetSitesForCode(originalWorkno)) {
                     try {
                         orig = fetchProductJson(site, originalWorkno, normLocale);
                         if (orig != null) break;
-                    } catch (Exception ignored) {}
+                    } catch (Exception failure) {
+                        if (isFatalHostFailure(failure)) {
+                            backfillIncomplete = true;
+                            break;
+                        }
+                    }
                 }
                 if (orig != null) {
                     if (parsed.optJSONArray("cvs").length() == 0) parsed.put("cvs", orig.optJSONArray("cvs"));
                     if (parsed.optJSONArray("tags").length() == 0) parsed.put("tags", orig.optJSONArray("tags"));
-                    if (parsed.optString("seriesName", "").isEmpty()) {
-                        parsed.put("seriesName", orig.optString("seriesName", ""));
-                        parsed.put("seriesId", orig.optString("seriesId", ""));
+                    if (optCleanString(parsed, "seriesName").isEmpty()) {
+                        parsed.put("seriesName", optCleanString(orig, "seriesName"));
+                        parsed.put("seriesId", optCleanString(orig, "seriesId"));
                     }
-                    if (parsed.optString("description", "").isEmpty()) parsed.put("description", orig.optString("description", ""));
-                    if (parsed.optString("coverUrl", "").isEmpty()) parsed.put("coverUrl", orig.optString("coverUrl", ""));
+                    if (optCleanString(parsed, "description").isEmpty()) parsed.put("description", optCleanString(orig, "description"));
+                    if (optCleanString(parsed, "coverUrl").isEmpty()) parsed.put("coverUrl", optCleanString(orig, "coverUrl"));
+                } else {
+                    backfillIncomplete = true;
                 }
             } catch (Exception ignored) {
-                // Keep translation work fields even if original backfill fails.
+                backfillIncomplete = true;
             }
         }
         parsed.remove("originalWorkno");
 
-        synchronized (cacheLock) {
-            putCacheLocked(cacheKey, parsed);
-            saveCacheLocked();
+        if (!fromInfoAjax && !backfillIncomplete) {
+            synchronized (cacheLock) {
+                putCacheLocked(cacheKey, parsed);
+                saveCacheLocked();
+            }
         }
         return parsed;
     }
@@ -516,18 +564,21 @@ final class DlsiteMetadataClient {
         byte[] bytes = fetchVerifiedBytes(imageUrl, MAX_IMAGE_BYTES, "ja_jp", false);
         String ext = detectImageExtension(bytes);
         if (ext == null) throw new IOException("不支持的封面图片格式");
-        if (!coverDir.exists() && !coverDir.mkdirs()) throw new IOException("无法创建封面目录");
+        if (!coverDir.mkdirs() && !coverDir.isDirectory()) throw new IOException("无法创建封面目录");
         String fileName = fileBase + "." + ext;
         File dest = new File(coverDir, fileName);
         File tmp = File.createTempFile("dlcover_", ".tmp", coverDir);
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(bytes);
+            out.getFD().sync();
         } catch (Exception failure) {
             tmp.delete();
             throw failure;
         }
-        if (dest.exists()) dest.delete();
         if (!tmp.renameTo(dest)) {
+            if (dest.exists() && dest.delete() && tmp.renameTo(dest)) {
+                return fileName;
+            }
             tmp.delete();
             throw new IOException("无法保存下载的封面");
         }
@@ -536,9 +587,9 @@ final class DlsiteMetadataClient {
 
     private static String extractProductRecordCode(JSONObject item) {
         if (item == null) return null;
-        String workno = extractWorkCode(item.optString("workno", ""));
+        String workno = extractWorkCode(optCleanString(item, "workno"));
         if (workno != null) return workno;
-        return extractWorkCode(item.optString("product_id", ""));
+        return extractWorkCode(optCleanString(item, "product_id"));
     }
 
     private JSONObject fetchProductJson(String site, String code, String locale) throws Exception {
@@ -592,17 +643,17 @@ final class DlsiteMetadataClient {
             returnedWorkno = code;
         }
 
-        String title = work.optString("work_name", "").trim();
+        String title = optCleanString(work, "work_name");
         if (title.isEmpty()) return null;
 
-        String circle = work.optString("maker_name", "").trim();
-        String makerId = work.optString("maker_id", "").trim();
-        String seriesId = work.optString("series_id", "").trim();
-        String seriesName = work.optString("series_name", "").trim();
-        String releaseDate = normalizeReleaseDate(work.optString("regist_date", ""));
-        String ageCategory = mapAgeCategory(work.optString("age_category_string", ""), work.optInt("age_category", 0));
-        String description = work.optString("intro_s", "").trim();
-        if (description.isEmpty()) description = work.optString("intro", "").trim();
+        String circle = optCleanString(work, "maker_name");
+        String makerId = optCleanString(work, "maker_id");
+        String seriesId = optCleanString(work, "series_id");
+        String seriesName = optCleanString(work, "series_name");
+        String releaseDate = normalizeReleaseDate(optCleanString(work, "regist_date"));
+        String ageCategory = mapAgeCategory(optCleanString(work, "age_category_string"), work.optInt("age_category", 0));
+        String description = stripHtmlEntities(optCleanString(work, "intro_s"), true);
+        if (description.isEmpty()) description = stripHtmlEntities(optCleanString(work, "intro"), true);
 
         Set<String> cvSet = new LinkedHashSet<>();
         JSONObject creaters = work.optJSONObject("creaters");
@@ -617,13 +668,13 @@ final class DlsiteMetadataClient {
 
         String coverUrl = "";
         JSONObject mainImg = work.optJSONObject("image_main");
-        if (mainImg != null) coverUrl = normalizeHttpsImageUrl(mainImg.optString("url", ""));
-        if (coverUrl.isEmpty()) coverUrl = normalizeHttpsImageUrl(work.optString("work_image", ""));
+        if (mainImg != null) coverUrl = normalizeHttpsImageUrl(optCleanString(mainImg, "url"));
+        if (coverUrl.isEmpty()) coverUrl = normalizeHttpsImageUrl(optCleanString(work, "work_image"));
 
         String originalWorkno = "";
         JSONObject trans = work.optJSONObject("translation_info");
-        if (trans != null && trans.optBoolean("is_translation", false)) {
-            String orig = extractWorkCode(trans.optString("original_workno", ""));
+        if (trans != null && (trans.optBoolean("is_translation", false) || trans.optBoolean("is_child", false))) {
+            String orig = extractWorkCode(optCleanString(trans, "original_workno"));
             if (orig != null) originalWorkno = orig;
         }
 
@@ -648,7 +699,7 @@ final class DlsiteMetadataClient {
                 + URLEncoder.encode(code, "UTF-8");
         String body = fetchVerifiedString(url, MAX_JSON_BYTES, locale, false);
         validateJsonText(body);
-        String trimmed = body.trim();
+        String trimmed = stripBomAndTrim(body);
         if (trimmed.isEmpty() || "[]".equals(trimmed) || "null".equals(trimmed) || "{}".equals(trimmed)) return null;
         JSONObject root = new JSONObject(trimmed);
         JSONObject entry = root.optJSONObject(code);
@@ -663,13 +714,13 @@ final class DlsiteMetadataClient {
             }
         }
         if (entry == null) return null;
-        String title = entry.optString("work_name", "").trim();
+        String title = optCleanString(entry, "work_name");
         if (title.isEmpty()) return null;
 
-        String circle = entry.optString("maker_name", "").trim();
-        String makerId = entry.optString("maker_id", "").trim();
-        String coverUrl = normalizeHttpsImageUrl(entry.optString("work_image", ""));
-        String ageCat = mapAgeCategory(entry.optString("age_category_string", ""), entry.optInt("age_category", 0));
+        String circle = optCleanString(entry, "maker_name");
+        String makerId = optCleanString(entry, "maker_id");
+        String coverUrl = normalizeHttpsImageUrl(optCleanString(entry, "work_image"));
+        String ageCat = mapAgeCategory(optCleanString(entry, "age_category_string"), entry.optInt("age_category", 0));
 
         return new JSONObject()
                 .put("rjId", code)
@@ -784,7 +835,7 @@ final class DlsiteMetadataClient {
             for (int i = 0; i < arr.length(); i++) {
                 Object item = arr.opt(i);
                 if (item instanceof JSONObject) {
-                    String name = ((JSONObject) item).optString("name", "").trim();
+                    String name = optCleanString((JSONObject) item, "name");
                     if (!name.isEmpty()) out.add(name);
                 } else if (item instanceof String) {
                     String name = ((String) item).trim();
@@ -797,7 +848,7 @@ final class DlsiteMetadataClient {
             while (keys.hasNext()) {
                 Object val = obj.opt(keys.next());
                 if (val instanceof JSONObject) {
-                    String name = ((JSONObject) val).optString("name", "").trim();
+                    String name = optCleanString((JSONObject) val, "name");
                     if (!name.isEmpty()) out.add(name);
                 } else if (val instanceof String) {
                     String name = ((String) val).trim();
@@ -822,8 +873,13 @@ final class DlsiteMetadataClient {
     }
 
     static String stripHtmlEntities(String raw) {
+        return stripHtmlEntities(raw, false);
+    }
+
+    static String stripHtmlEntities(String raw, boolean preserveNewlines) {
         if (raw == null || raw.isEmpty()) return "";
-        String noTags = HTML_TAG_RE.matcher(HTML_BR_RE.matcher(raw).replaceAll(" ")).replaceAll("");
+        String brReplaced = HTML_BR_RE.matcher(raw).replaceAll(preserveNewlines ? "\n" : " ");
+        String noTags = HTML_TAG_RE.matcher(brReplaced).replaceAll("");
         Matcher m = HTML_ENTITY_RE.matcher(noTags);
         StringBuffer sb = new StringBuffer();
         while (m.find()) {
@@ -846,7 +902,7 @@ final class DlsiteMetadataClient {
                     }
                 } catch (Exception ignored) {}
             } else if (named != null) {
-                switch (named) {
+                switch (named.toLowerCase(Locale.ROOT)) {
                     case "amp": replacement = "&"; break;
                     case "lt": replacement = "<"; break;
                     case "gt": replacement = ">"; break;
@@ -855,6 +911,21 @@ final class DlsiteMetadataClient {
                     case "nbsp": replacement = " "; break;
                     case "hearts": replacement = "\u2665"; break;
                     case "hellip": replacement = "\u2026"; break;
+                    case "times": replacement = "\u00d7"; break;
+                    case "mdash": replacement = "\u2014"; break;
+                    case "ndash": replacement = "\u2013"; break;
+                    case "ldquo": replacement = "\u201c"; break;
+                    case "rdquo": replacement = "\u201d"; break;
+                    case "lsquo": replacement = "\u2018"; break;
+                    case "rsquo": replacement = "\u2019"; break;
+                    case "yen": replacement = "\u00a5"; break;
+                    case "copy": replacement = "\u00a9"; break;
+                    case "reg": replacement = "\u00ae"; break;
+                    case "trade": replacement = "\u2122"; break;
+                    case "deg": replacement = "\u00b0"; break;
+                    case "middot": replacement = "\u00b7"; break;
+                    case "bull": replacement = "\u2022"; break;
+                    case "plusmn": replacement = "\u00b1"; break;
                     default: break;
                 }
             }
@@ -903,14 +974,22 @@ final class DlsiteMetadataClient {
 
     private void loadCache() {
         synchronized (cacheLock) {
-            if (!cacheFile.exists() || cacheFile.length() == 0) {
+            if (!cacheFile.exists() || cacheFile.length() == 0 || cacheFile.length() > MAX_JSON_BYTES * 2) {
                 cacheData = new JSONObject();
                 return;
             }
             try (FileInputStream in = new FileInputStream(cacheFile); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
                 byte[] buf = new byte[16 * 1024];
+                long total = 0L;
                 int n;
-                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_JSON_BYTES * 2) {
+                        cacheData = new JSONObject();
+                        return;
+                    }
+                    out.write(buf, 0, n);
+                }
                 cacheData = new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
             } catch (Exception ignored) {
                 cacheData = new JSONObject();
@@ -935,13 +1014,20 @@ final class DlsiteMetadataClient {
     private void saveCacheLocked() {
         try {
             File dir = cacheFile.getParentFile();
-            if (dir != null && !dir.exists()) dir.mkdirs();
+            if (dir != null && !dir.mkdirs() && !dir.isDirectory()) return;
             File tmp = File.createTempFile("dlsite_cache_", ".tmp", dir);
             try (FileOutputStream out = new FileOutputStream(tmp)) {
                 out.write(cacheData.toString().getBytes(StandardCharsets.UTF_8));
+                out.getFD().sync();
+            } catch (Exception err) {
+                tmp.delete();
+                throw err;
             }
-            if (cacheFile.exists()) cacheFile.delete();
-            tmp.renameTo(cacheFile);
+            if (!tmp.renameTo(cacheFile)) {
+                if (!cacheFile.exists() || !cacheFile.delete() || !tmp.renameTo(cacheFile)) {
+                    tmp.delete();
+                }
+            }
         } catch (Exception ignored) {
             // Cache persistence failure should not abort matching.
         }

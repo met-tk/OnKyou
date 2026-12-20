@@ -129,6 +129,8 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     @Override protected void handleOnDestroy() {
         updateGeneration.incrementAndGet();
+        AppUpdater.DownloadCancelGroup dlGroup = activeDownloadCancelGroup;
+        if (dlGroup != null) dlGroup.cancelAll();
         AtomicBoolean prevCancelled = activeUpdateCancelled;
         if (prevCancelled != null) prevCancelled.set(true);
         Call checkCall = activeCheckCall.getAndSet(null);
@@ -145,7 +147,6 @@ public final class OnKyouMobilePlugin extends Plugin {
         syncIo.shutdown();
         updateCheckIo.shutdownNow();
         updateDownloadIo.shutdownNow();
-        AppUpdater.cleanupStaleUpdates(getContext());
         super.handleOnDestroy();
     }
 
@@ -195,19 +196,28 @@ public final class OnKyouMobilePlugin extends Plugin {
         io.execute(() -> {
             try {
                 JSONObject pairing = LanClient.parseQr(qr);
-                String response = new LanClient(pairing).pair(pairing.getString("code"), deviceName);
+                LanClient pairClient = new LanClient(pairing);
+                String response;
+                try {
+                    response = pairClient.pair(pairing.getString("code"), deviceName);
+                } finally {
+                    pairClient.close();
+                }
                 JSONObject result = new JSONObject(response);
                 String token = result.getString("token");
                 String deviceId = result.getString("deviceId");
                 if (token.length() < 24 || deviceId.length() < 8) throw new IOException("电脑返回的授权内容无效");
                 pairing.remove("code");
                 pairing.put("token", token).put("deviceId", deviceId);
+                LanClient stale;
                 synchronized (this) {
                     pairingEpoch++;
+                    stale = activeClient;
                     activeClient = null;
                     activeClientKey = null;
                     new PairingStore(getContext()).save(pairing);
                 }
+                if (stale != null) stale.close();
                 handler.post(() -> {
                     dropLanPlayback();
                     call.resolve(publicPairing(pairing));
@@ -230,11 +240,16 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void disconnect(PluginCall call) {
         handler.post(() -> {
             dropLanPlayback();
+            LanClient stale;
             synchronized (this) {
                 pairingEpoch++;
+                stale = activeClient;
                 activeClient = null;
                 activeClientKey = null;
                 new PairingStore(getContext()).clear();
+            }
+            if (stale != null) {
+                try { io.execute(stale::close); } catch (RuntimeException ignored) {}
             }
             emitPlayback();
             call.resolve();
@@ -444,7 +459,15 @@ public final class OnKyouMobilePlugin extends Plugin {
                     item.setUri(uri);
                     localStore.recordWorkPlayed(source.workId);
                 } else {
-                    item.setUri(pairedClient().url(path)).setMimeType(MimeTypes.VIDEO_MP4);
+                    item.setUri(pairedClient().url(path));
+                    String lowerPath = path.toLowerCase(java.util.Locale.ROOT);
+                    if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v")) {
+                        item.setMimeType(MimeTypes.VIDEO_MP4);
+                    } else if (lowerPath.endsWith(".webm")) {
+                        item.setMimeType(MimeTypes.VIDEO_WEBM);
+                    } else if (lowerPath.endsWith(".mkv")) {
+                        item.setMimeType(MimeTypes.VIDEO_MATROSKA);
+                    }
                 }
                 withController(call, media -> {
                     if (request != playEpoch.get()) { call.resolve(); return; }
@@ -644,41 +667,58 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     @PluginMethod public void checkForUpdates(PluginCall call) {
         boolean silent = Boolean.TRUE.equals(call.getBoolean("silent", false));
-        if ("checking".equals(updatePhase)) {
-            // A manual request during the startup check should get its final result, including errors.
-            if (!silent) manualUpdateCheck = true;
-            updateCheckIo.execute(() -> call.resolve(buildUpdateStateJson()));
-            return;
+        synchronized (updateStateLock) {
+            if ("checking".equals(updatePhase)) {
+                // A manual request during the startup check should get its final result, including errors.
+                if (!silent) manualUpdateCheck = true;
+                try {
+                    updateCheckIo.execute(() -> call.resolve(buildUpdateStateJson()));
+                } catch (RuntimeException ignored) {
+                    call.resolve(buildUpdateStateJson());
+                }
+                return;
+            }
+            if ("downloading".equals(updatePhase)
+                    || "verifying".equals(updatePhase) || "installing".equals(updatePhase)) {
+                call.resolve(buildUpdateStateJson());
+                return;
+            }
+            manualUpdateCheck = !silent;
+            emitUpdateState("checking", 0L, 0L, null, "");
         }
-        if ("downloading".equals(updatePhase)
-                || "verifying".equals(updatePhase) || "installing".equals(updatePhase)) {
-            call.resolve(buildUpdateStateJson());
-            return;
-        }
-        manualUpdateCheck = !silent;
-        emitUpdateState("checking", 0L, 0L, null, "");
         updateCheckIo.execute(() -> {
             try {
                 AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(BuildConfig.VERSION_NAME, activeCheckCall);
-                AppUpdater.UpdateInfo previous = activeUpdateInfo;
-                if (found == null || previous == null || !found.assetUrl.equals(previous.assetUrl)
-                        || found.assetSha256 == null || !found.assetSha256.equals(previous.assetSha256)) {
-                    pendingInstallApk = null;
+                synchronized (updateStateLock) {
+                    if (!"checking".equals(updatePhase)) {
+                        handler.post(() -> call.resolve(buildUpdateStateJson()));
+                        return;
+                    }
+                    AppUpdater.UpdateInfo previous = activeUpdateInfo;
+                    if (found == null || previous == null || !found.assetUrl.equals(previous.assetUrl)
+                            || found.assetSha256 == null || !found.assetSha256.equals(previous.assetSha256)) {
+                        pendingInstallApk = null;
+                    }
+                    activeUpdateInfo = found;
+                    emitUpdateState(found == null ? "up-to-date" : "available", 0L, 0L, null, "");
                 }
-                activeUpdateInfo = found;
-                emitUpdateState(found == null ? "up-to-date" : "available", 0L, 0L, null, "");
                 handler.post(() -> call.resolve(buildUpdateStateJson()));
             } catch (Exception err) {
-                if (!manualUpdateCheck) {
-                    emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
-                    handler.post(() -> call.resolve(buildUpdateStateJson()));
-                } else {
-                    String msg = err.getMessage() != null && !err.getMessage().isEmpty()
-                            ? err.getMessage()
-                            : "检查更新失败";
-                    emitUpdateState("error", 0L, 0L, null, msg);
-                    handler.post(() -> call.resolve(buildUpdateStateJson()));
+                synchronized (updateStateLock) {
+                    if (!"checking".equals(updatePhase)) {
+                        handler.post(() -> call.resolve(buildUpdateStateJson()));
+                        return;
+                    }
+                    if (!manualUpdateCheck) {
+                        emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
+                    } else {
+                        String msg = err.getMessage() != null && !err.getMessage().isEmpty()
+                                ? err.getMessage()
+                                : "检查更新失败";
+                        emitUpdateState("error", 0L, 0L, null, msg);
+                    }
                 }
+                handler.post(() -> call.resolve(buildUpdateStateJson()));
             }
         });
     }
@@ -811,7 +851,9 @@ public final class OnKyouMobilePlugin extends Plugin {
         if (activeCall != null) activeCall.cancel();
         if (prevGen > 0L) {
             final String staleSubdir = "gen-" + prevGen;
-            updateCheckIo.execute(() -> AppUpdater.cleanupUpdateSubdir(getContext(), staleSubdir));
+            try {
+                updateCheckIo.execute(() -> AppUpdater.cleanupUpdateSubdir(getContext(), staleSubdir));
+            } catch (RuntimeException ignored) {}
         }
         call.resolve(buildUpdateStateJson());
     }
@@ -860,7 +902,15 @@ public final class OnKyouMobilePlugin extends Plugin {
         Context ctx = getContext();
         boolean granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ctx.getPackageManager().canRequestPackageInstalls();
         if (granted) {
-            launchApkInstallerOrRequestPerm(call, pendingInstallApk, updateGeneration.get(), activeUpdateCancelled);
+            final File verified;
+            final long gen;
+            final AtomicBoolean cancelled;
+            synchronized (updateStateLock) {
+                verified = pendingInstallApk;
+                gen = updateGeneration.get();
+                cancelled = activeUpdateCancelled;
+            }
+            launchApkInstallerOrRequestPerm(call, verified, gen, cancelled);
             return;
         }
         emitUpdateState("error", 0L, 0L, null, "请允许音境安装应用，返回后继续安装");
@@ -868,40 +918,45 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private JSObject buildUpdateStateJson() {
-        JSObject obj = new JSObject();
-        obj.put("phase", updatePhase);
-        obj.put("currentVersion", BuildConfig.VERSION_NAME);
-        File verified = pendingInstallApk;
-        obj.put("readyToInstall", verified != null && verified.isFile());
-        obj.put("receivedBytes", updateReceivedBytes);
-        obj.put("totalBytes", updateTotalBytes);
-        obj.put("percent", updatePercent == null ? JSONObject.NULL : updatePercent);
-        obj.put("error", updateError == null ? "" : updateError);
-        AppUpdater.UpdateInfo info = activeUpdateInfo;
-        if (info == null) {
-            obj.put("update", JSONObject.NULL);
-        } else {
-            JSObject u = new JSObject();
-            u.put("currentVersion", info.currentVersion);
-            u.put("latestVersion", info.latestVersion);
-            u.put("tagName", info.tagName);
-            u.put("releaseUrl", info.releaseUrl);
-            u.put("notes", info.notes);
-            u.put("publishedAt", info.publishedAt);
-            u.put("assetName", info.assetName);
-            u.put("assetSize", info.assetSize);
-            obj.put("update", u);
+        synchronized (updateStateLock) {
+            JSObject obj = new JSObject();
+            obj.put("phase", updatePhase);
+            obj.put("currentVersion", BuildConfig.VERSION_NAME);
+            File verified = pendingInstallApk;
+            obj.put("readyToInstall", verified != null && verified.isFile());
+            obj.put("receivedBytes", updateReceivedBytes);
+            obj.put("totalBytes", updateTotalBytes);
+            obj.put("percent", updatePercent == null ? JSONObject.NULL : updatePercent);
+            obj.put("error", updateError == null ? "" : updateError);
+            AppUpdater.UpdateInfo info = activeUpdateInfo;
+            if (info == null) {
+                obj.put("update", JSONObject.NULL);
+            } else {
+                JSObject u = new JSObject();
+                u.put("currentVersion", info.currentVersion);
+                u.put("latestVersion", info.latestVersion);
+                u.put("tagName", info.tagName);
+                u.put("releaseUrl", info.releaseUrl);
+                u.put("notes", info.notes);
+                u.put("publishedAt", info.publishedAt);
+                u.put("assetName", info.assetName);
+                u.put("assetSize", info.assetSize);
+                obj.put("update", u);
+            }
+            return obj;
         }
-        return obj;
     }
 
     private void emitUpdateState(String phase, long receivedBytes, long totalBytes, Integer percent, String error) {
-        updatePhase = phase;
-        updateReceivedBytes = receivedBytes;
-        updateTotalBytes = totalBytes;
-        updatePercent = percent;
-        updateError = error == null ? "" : error;
-        JSObject snapshot = buildUpdateStateJson();
+        final JSObject snapshot;
+        synchronized (updateStateLock) {
+            updatePhase = phase;
+            updateReceivedBytes = receivedBytes;
+            updateTotalBytes = totalBytes;
+            updatePercent = percent;
+            updateError = error == null ? "" : error;
+            snapshot = buildUpdateStateJson();
+        }
         handler.post(() -> notifyListeners("updateState", snapshot));
     }
 
@@ -1100,16 +1155,16 @@ public final class OnKyouMobilePlugin extends Plugin {
         JSArray workIds = call.getArray("workIds");
         io.execute(() -> {
             try {
-                JSONObject lib = null;
+                List<String> cleanIds = new ArrayList<>();
                 if (workIds != null && workIds.length() > 0) {
                     for (int i = 0; i < workIds.length(); i++) {
                         String wid = workIds.optString(i, "");
-                        if (!wid.isEmpty()) lib = localStore.addWorkToPlaylist(playlistId, wid);
+                        if (!wid.isEmpty()) cleanIds.add(wid);
                     }
-                } else {
-                    lib = localStore.addWorkToPlaylist(playlistId, workId);
+                } else if (!workId.isEmpty()) {
+                    cleanIds.add(workId);
                 }
-                if (lib == null) lib = localStore.getLibrary();
+                JSONObject lib = localStore.addWorksToPlaylist(playlistId, cleanIds);
                 call.resolve(toJsObject(lib));
             } catch (Exception err) { call.reject(err.getMessage()); }
         });
@@ -1262,8 +1317,10 @@ public final class OnKyouMobilePlugin extends Plugin {
         if (pairing == null) throw new IllegalStateException("请先与电脑配对");
         String key = pairing.getString("host") + ":" + pairing.getInt("port") + ":" + pairing.getString("fingerprint") + ":" + pairing.getString("token");
         if (activeClient == null || !key.equals(activeClientKey)) {
+            LanClient prev = activeClient;
             activeClient = new LanClient(pairing);
             activeClientKey = key;
+            if (prev != null) prev.close();
         }
         return activeClient;
     }
@@ -1281,7 +1338,12 @@ public final class OnKyouMobilePlugin extends Plugin {
             throw statusFailure;
         } catch (IOException networkFailure) {
             if (tryRediscoverComputer(client, requestEpoch)) {
-                return pairedClient().get(path);
+                final LanClient retryClient;
+                synchronized (this) {
+                    if (pairingEpoch != requestEpoch) throw networkFailure;
+                    retryClient = pairedClient();
+                }
+                return retryClient.get(path);
             }
             throw networkFailure;
         }
@@ -1336,18 +1398,25 @@ public final class OnKyouMobilePlugin extends Plugin {
                 candidatePairing.put("host", found.host);
                 candidatePairing.put("port", found.port);
                 LanClient probe = new LanClient(candidatePairing);
-                try (Response verification = probe.get("/v1/library")) {
-                    if (!verification.isSuccessful()) return false;
-                }
-                synchronized (this) {
-                    if (pairingEpoch != requestEpoch || activeClient != failedClient) {
-                        return false;
+                boolean adopted = false;
+                try {
+                    try (Response verification = probe.get("/v1/library")) {
+                        if (!verification.isSuccessful()) return false;
                     }
-                    store.save(candidatePairing);
-                    activeClient = probe;
-                    activeClientKey = candidatePairing.getString("host") + ":" + candidatePairing.getInt("port") + ":" + fingerprint + ":" + candidatePairing.getString("token");
+                    synchronized (this) {
+                        if (pairingEpoch != requestEpoch || activeClient != failedClient) {
+                            return false;
+                        }
+                        store.save(candidatePairing);
+                        activeClient = probe;
+                        activeClientKey = candidatePairing.getString("host") + ":" + candidatePairing.getInt("port") + ":" + fingerprint + ":" + candidatePairing.getString("token");
+                        adopted = true;
+                    }
+                    if (failedClient != null) failedClient.close();
+                    return true;
+                } finally {
+                    if (!adopted) probe.close();
                 }
-                return true;
             } catch (Exception ignored) {
                 return false;
             }
@@ -1363,6 +1432,7 @@ public final class OnKyouMobilePlugin extends Plugin {
             }
             ListenableFuture<MediaController> future = controllerFuture;
             future.addListener(() -> {
+                if (controllerFuture != future) return;
                 try {
                     controller = future.get();
                     controller.removeListener(playerListener);
@@ -1472,35 +1542,40 @@ public final class OnKyouMobilePlugin extends Plugin {
         StringBuilder name = new StringBuilder();
         for (byte value : digest) name.append(String.format("%02x", value & 0xff));
         File directory = new File(getContext().getCacheDir(), "onkyou-covers");
-        if (!directory.exists() && !directory.mkdirs()) throw new IOException("无法缓存封面");
-        File[] cached = directory.listFiles((dir, fileName) -> fileName.startsWith(name + ".") && fileName.matches("[0-9a-f]{64}\\.(?:jpg|png|webp|gif|bmp|avif)"));
-        File image = cached != null && cached.length > 0 ? cached[0] : null;
-        if (image == null || image.length() == 0) {
-            try (Response response = executeGetWithReconnect(path)) {
-                if (response.body() == null) throw new IOException("图片内容为空");
-                long size = response.body().contentLength();
-                if (size > MAX_IMAGE_BYTES) throw new IOException("图片过大");
-                String type = response.header("Content-Type", "").split(";")[0].trim().toLowerCase();
-                if (!type.matches("image/(?:jpeg|png|webp|gif|bmp|avif)")) throw new IOException("不支持的图片类型");
-                String extension = type.equals("image/jpeg") ? "jpg" : type.substring("image/".length());
-                image = new File(directory, name + "." + extension);
-                File temporary = File.createTempFile(name.toString(), ".tmp", directory);
-                try (InputStream input = response.body().byteStream(); FileOutputStream output = new FileOutputStream(temporary)) {
-                    byte[] chunk = new byte[32 * 1024];
-                    long readSize = 0;
-                    int count;
-                    while ((count = input.read(chunk)) != -1) {
-                        readSize += count;
-                        if (readSize > MAX_IMAGE_BYTES) throw new IOException("图片过大");
-                        output.write(chunk, 0, count);
-                    }
-                    if (readSize == 0) throw new IOException("图片内容为空");
-                } catch (Exception failure) {
-                    temporary.delete();
-                    throw failure;
-                }
-                if (!temporary.renameTo(image)) { temporary.delete(); throw new IOException("无法保存封面缓存"); }
+        if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory()) throw new IOException("无法缓存封面");
+        File image;
+        synchronized (coverCacheLock) {
+            File[] cached = directory.listFiles((dir, fileName) -> fileName.startsWith(name + ".") && fileName.matches("[0-9a-f]{64}\\.(?:jpg|png|webp|gif|bmp|avif)"));
+            image = cached != null && cached.length > 0 && cached[0].length() > 0 ? cached[0] : null;
+            if (image != null) {
+                image.setLastModified(System.currentTimeMillis());
+                return image;
             }
+        }
+        try (Response response = executeGetWithReconnect(path)) {
+            if (response.body() == null) throw new IOException("图片内容为空");
+            long size = response.body().contentLength();
+            if (size > MAX_IMAGE_BYTES) throw new IOException("图片过大");
+            String type = response.header("Content-Type", "").split(";")[0].trim().toLowerCase(java.util.Locale.ROOT);
+            if (!type.matches("image/(?:jpeg|png|webp|gif|bmp|avif)")) throw new IOException("不支持的图片类型");
+            String extension = type.equals("image/jpeg") ? "jpg" : type.substring("image/".length());
+            image = new File(directory, name + "." + extension);
+            File temporary = File.createTempFile(name.toString(), ".tmp", directory);
+            try (InputStream input = response.body().byteStream(); FileOutputStream output = new FileOutputStream(temporary)) {
+                byte[] chunk = new byte[32 * 1024];
+                long readSize = 0;
+                int count;
+                while ((count = input.read(chunk)) != -1) {
+                    readSize += count;
+                    if (readSize > MAX_IMAGE_BYTES) throw new IOException("图片过大");
+                    output.write(chunk, 0, count);
+                }
+                if (readSize == 0) throw new IOException("图片内容为空");
+            } catch (Exception failure) {
+                temporary.delete();
+                throw failure;
+            }
+            if (!temporary.renameTo(image)) { temporary.delete(); throw new IOException("无法保存封面缓存"); }
         }
         synchronized (coverCacheLock) {
             image.setLastModified(System.currentTimeMillis());

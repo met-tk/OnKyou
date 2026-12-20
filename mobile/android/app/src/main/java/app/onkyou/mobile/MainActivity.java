@@ -11,6 +11,8 @@ import android.view.Window;
 import android.view.WindowManager;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.EdgeToEdge;
+import androidx.core.graphics.ColorUtils;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 public class MainActivity extends BridgeActivity {
     private int systemBarBackground = Color.rgb(29, 23, 32);
@@ -24,7 +26,7 @@ public class MainActivity extends BridgeActivity {
         setSystemBarBackground(systemBarBackground);
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (bridge != null) bridge.triggerWindowJSEvent("onkyou:back");
+                if (bridge != null && bridge.getWebView() != null) bridge.triggerWindowJSEvent("onkyou:back");
                 else moveTaskToBack(true);
             }
         });
@@ -41,9 +43,14 @@ public class MainActivity extends BridgeActivity {
                 ((View) bridge.getWebView().getParent()).setBackgroundColor(color);
             }
         }
+        boolean isLight = ColorUtils.calculateLuminance(color) > 0.5;
+        WindowInsetsControllerCompat controller = new WindowInsetsControllerCompat(window, window.getDecorView());
+        controller.setAppearanceLightStatusBars(isLight);
+        controller.setAppearanceLightNavigationBars(isLight);
         if (Build.VERSION.SDK_INT < 35) {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             window.setStatusBarColor(color);
+            window.setNavigationBarColor(color);
         }
     }
 

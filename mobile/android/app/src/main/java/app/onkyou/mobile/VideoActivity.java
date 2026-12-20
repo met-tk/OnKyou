@@ -207,11 +207,12 @@ public final class VideoActivity extends Activity {
         errorPanel.setVisibility(!small && failure != null ? View.VISIBLE : View.GONE);
         if (small) toolbar.setVisibility(View.GONE);
         else if (failure != null) {
-            boolean codec = failure.errorCode >= 4000 && failure.errorCode < 5000;
-            errorText.setText(codec ? "手机不支持这段视频的编码。"
+            boolean unsupported = (failure.errorCode >= 3001 && failure.errorCode <= 3004)
+                    || (failure.errorCode >= 4000 && failure.errorCode < 5000);
+            errorText.setText(unsupported ? "手机不支持这段视频的格式或编码。"
                     : "local".equals(video.source) ? "无法读取视频，请检查文件权限。"
                     : "无法加载视频，请检查电脑和 Wi-Fi 连接。");
-            retry.setVisibility(codec ? View.GONE : View.VISIBLE);
+            retry.setVisibility(unsupported ? View.GONE : View.VISIBLE);
             toolbar.setVisibility(View.VISIBLE);
         }
     }

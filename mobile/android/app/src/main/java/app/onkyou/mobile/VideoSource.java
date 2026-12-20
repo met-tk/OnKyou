@@ -21,13 +21,17 @@ final class VideoSource {
     }
 
     static VideoSource fromRequest(String path, String source, String workId, String entryId) {
+        if (path == null) throw new IllegalArgumentException("视频地址无效");
+        String safeSource = source == null ? "" : source;
+        String safeWorkId = workId == null ? "" : workId;
+        String safeEntryId = entryId == null ? "" : entryId;
         Matcher match = LOCAL.matcher(path);
         boolean local = match.matches();
         if (!local) match = LAN.matcher(path);
         String expected = local ? "local" : "lan";
-        if (!match.matches() || (!source.isEmpty() && !source.equals(expected))
-                || (!workId.isEmpty() && !workId.equals(match.group(1)))
-                || (!entryId.isEmpty() && !entryId.equals(match.group(2)))) {
+        if (!match.matches() || (!safeSource.isEmpty() && !safeSource.equals(expected))
+                || (!safeWorkId.isEmpty() && !safeWorkId.equals(match.group(1)))
+                || (!safeEntryId.isEmpty() && !safeEntryId.equals(match.group(2)))) {
             throw new IllegalArgumentException("视频地址无效");
         }
         return new VideoSource(expected, match.group(1), match.group(2));

@@ -56,6 +56,10 @@ test('规范目录名提取社团与 CV，保留作品名内的普通标签', as
   assert.deepEqual(parseFolderName('[雨音社][RJ123456]【雨音】雨の夜（CV：雨声）'), { title: '【雨音】雨の夜', rjId: 'RJ123456', circle: '雨音社', cvs: ['雨声'] });
   assert.equal(parseFolderName('【雨声】森林的一天').title, '【雨声】森林的一天');
   assert.equal(parseFolderName('收藏版 [RJ123456] 雨之声').title, '收藏版  雨之声');
+  assert.deepEqual(parseFolderName('RJ1050727'), { title: 'RJ01050727', rjId: 'RJ01050727', circle: '', cvs: [] });
+  assert.deepEqual(parseFolderName('[RJ1050727] 七位补零作品'), { title: '七位补零作品', rjId: 'RJ01050727', circle: '', cvs: [] });
+  assert.equal(parseFolderName('[bj1084753] 七位BJ').rjId, 'BJ01084753');
+  assert.equal(parseFolderName('vj1174121').rjId, 'VJ01174121');
   const { root, write, store } = await fixture(t);
   await write('(全年龄)[雨音社][RJ123456] 雨の夜 (CV. 雨声)/01.mp3');
   const work = (await store.addRoot(root)).works[0];

@@ -206,9 +206,18 @@ const canonical = value => process.platform === 'win32' ? path.resolve(value).to
 const within = (base, target) => { const relative = path.relative(canonical(base), canonical(target)); return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative)); };
 const idFor = value => crypto.createHash('sha256').update(canonical(value)).digest('hex').slice(0, 24);
 const slash = value => value.split(path.sep).join('/');
-const extractId = value => value.match(/(?:^|[^a-z0-9])((?:RJ|BJ|VJ)\d{6,10})(?=$|[^\d])/i)?.[1].toUpperCase() || null;
+const normalizeWorkCode = value => {
+  const upper = String(value || '').trim().toUpperCase();
+  const match = /^(RJ|BJ|VJ)(\d{7})$/.exec(upper);
+  return match ? `${match[1]}0${match[2]}` : upper;
+};
+const extractId = value => {
+  const match = String(value || '').match(/(?:^|[^a-z0-9])((?:RJ|BJ|VJ)\d{6,10})(?=$|[^\d])/i);
+  return match ? normalizeWorkCode(match[1]) : null;
+};
 function parseFolderName(value) {
-  const rjId = extractId(value);
+  const rawMatch = String(value || '').match(/(?:^|[^a-z0-9])((?:RJ|BJ|VJ)\d{6,10})(?=$|[^\d])/i)?.[1] || null;
+  const rjId = rawMatch ? normalizeWorkCode(rawMatch) : null;
   const voice = value.match(/[（(]\s*CV[.．:：\s]+([^()（）]+)[)）]\s*$/i);
   const cvs = voice ? voice[1].split(/[/／、,&＆]/).map(name => name.trim()).filter(Boolean) : [];
   let title = voice ? value.slice(0, voice.index).trim() : value;
@@ -221,7 +230,7 @@ function parseFolderName(value) {
       circle = circleMatch?.[1].trim() || '';
       title = title.slice(numbered.index + numbered[0].length).trim();
     } else title = title.replace(numbered[0], '').trim();
-  } else if (rjId) title = title.replace(new RegExp(rjId, 'i'), '').trim();
+  } else if (rawMatch) title = title.replace(new RegExp(rawMatch, 'i'), '').trim();
   title = title.replace(/^[\s_\-]+|[\s_\-]+$/g, '') || rjId || value;
   return { title, rjId, circle, cvs };
 }
@@ -1259,7 +1268,7 @@ class LibraryStore {
     if (this.readOnly) throw new Error('只读音声库不允许写入。');
     const work = this.work(id);
     const previousId = work.rjId;
-    const requestedId = String(candidate?.rjId || previousId || '').trim().toUpperCase();
+    const requestedId = normalizeWorkCode(candidate?.rjId || previousId || '');
     if (candidate && previousId !== null) throw new Error('作品关联在请求期间已更改，请重新匹配。');
     if (!WORKNO_RE.test(requestedId)) throw new Error('请先关联有效的 RJ / BJ / VJ 编号。');
     const org = { ...DEFAULT_ORGANIZER, ...(this.state.settings.organizer || {}) };

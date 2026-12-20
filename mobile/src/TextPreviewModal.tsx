@@ -50,6 +50,7 @@ export default function TextPreviewModal({ workId, entry, onClose }: TextPreview
           type="button"
           className="lightbox-icon"
           aria-label="重新加载"
+          disabled={loading}
           onClick={() => setReloadKey(k => k + 1)}
         >
           <RotateCw size={18} />

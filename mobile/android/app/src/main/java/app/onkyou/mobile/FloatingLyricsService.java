@@ -136,7 +136,8 @@ public final class FloatingLyricsService extends Service {
     }
 
     static boolean isRunning() {
-        return runningInstance != null;
+        FloatingLyricsService instance = runningInstance;
+        return instance != null && !instance.destroyed;
     }
 
     static boolean isEnabled(Context context) {
@@ -168,7 +169,11 @@ public final class FloatingLyricsService extends Service {
         if (lockedOverride != null) {
             intent.putExtra(EXTRA_LOCKED, lockedOverride.booleanValue());
         }
-        ContextCompat.startForegroundService(app, intent);
+        try {
+            ContextCompat.startForegroundService(app, intent);
+        } catch (IllegalStateException | SecurityException ignored) {
+            prefs(app).edit().putBoolean(KEY_ENABLED, false).apply();
+        }
         notifyStateChanged();
     }
 
@@ -307,6 +312,9 @@ public final class FloatingLyricsService extends Service {
     private boolean currentTimed = false;
     private List<Cue> currentCues = Collections.emptyList();
     private String lastNotifBody = "";
+    private String lastPrimaryText = null;
+    private String lastTranslationText = null;
+    private String lastNextCueText = null;
 
     private final Runnable lyricsTick = new Runnable() {
         @Override public void run() {
@@ -357,7 +365,9 @@ public final class FloatingLyricsService extends Service {
         fontSizeSp = Math.max(14, Math.min(32, p.getInt(KEY_FONT_SIZE, 20)));
         paletteIndex = Math.max(0, Math.min(PALETTE_PRIMARY.length - 1, p.getInt(KEY_PALETTE, 0)));
 
-        ensureForegroundNotification();
+        if (!ensureForegroundNotification()) {
+            return;
+        }
 
         if (!canDrawOverlays(this)) {
             destroyed = true;
@@ -373,7 +383,9 @@ public final class FloatingLyricsService extends Service {
     }
 
     @Override public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
-        ensureForegroundNotification();
+        if (!ensureForegroundNotification()) {
+            return START_NOT_STICKY;
+        }
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP.equals(action)) {
             prefs(this).edit().putBoolean(KEY_ENABLED, false).putBoolean(KEY_LOCKED, false).apply();
@@ -390,11 +402,13 @@ public final class FloatingLyricsService extends Service {
         if (ACTION_TOGGLE_LOCK.equals(action)) {
             boolean nextLocked = !locked;
             prefs(this).edit().putBoolean(KEY_LOCKED, nextLocked).apply();
+            if (!nextLocked) toolbarExpanded = true;
             applyLockedState(nextLocked, true);
             notifyStateChanged();
         } else if (ACTION_SET_LOCKED.equals(action) && intent != null && intent.hasExtra(EXTRA_LOCKED)) {
             boolean nextLocked = intent.getBooleanExtra(EXTRA_LOCKED, false);
             prefs(this).edit().putBoolean(KEY_LOCKED, nextLocked).apply();
+            if (!nextLocked) toolbarExpanded = true;
             applyLockedState(nextLocked, true);
             notifyStateChanged();
         } else if (ACTION_START.equals(action)) {
@@ -411,6 +425,7 @@ public final class FloatingLyricsService extends Service {
             syncCurrentMediaItem();
             notifyStateChanged();
         } else if (ACTION_RELOAD_SUBTITLE.equals(action)) {
+            subtitleCache.clear();
             syncCurrentMediaItem();
         }
         return START_STICKY;
@@ -429,8 +444,9 @@ public final class FloatingLyricsService extends Service {
             return;
         }
         DisplayMetrics dm = getResources().getDisplayMetrics();
-        windowParams.width = Math.max(dp(180), Math.min(dm.widthPixels - dp(24), dp(460)));
-        clampWindowPosition(dm.widthPixels, dm.heightPixels);
+        int newWidth = Math.max(dp(180), Math.min(dm.widthPixels - dp(24), dp(460)));
+        windowParams.width = newWidth;
+        clampWindowPosition(dm.widthPixels, dm.heightPixels, newWidth);
         try {
             windowManager.updateViewLayout(rootView, windowParams);
         } catch (Exception ignored) {}
@@ -459,6 +475,7 @@ public final class FloatingLyricsService extends Service {
         translationView = null;
         nextCueView = null;
         synchronized (lanLock) {
+            if (cachedLanClient != null) cachedLanClient.close();
             cachedLanClient = null;
             cachedLanKey = null;
         }
@@ -487,13 +504,22 @@ public final class FloatingLyricsService extends Service {
         nm.createNotificationChannel(channel);
     }
 
-    private void ensureForegroundNotification() {
-        if (destroyed) return;
+    private boolean ensureForegroundNotification() {
+        if (destroyed) return false;
         Notification notification = buildNotification();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        } else {
-            startForeground(NOTIFICATION_ID, notification);
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
+            return true;
+        } catch (IllegalStateException | SecurityException ignored) {
+            destroyed = true;
+            prefs(this).edit().putBoolean(KEY_ENABLED, false).apply();
+            notifyStateChanged();
+            stopSelf();
+            return false;
         }
     }
 
@@ -814,8 +840,13 @@ public final class FloatingLyricsService extends Service {
     }
 
     private void clampWindowPosition(int screenWidth, int screenHeight) {
+        int viewW = rootView != null && rootView.getWidth() > 0 ? rootView.getWidth() : (windowParams != null ? windowParams.width : 0);
+        clampWindowPosition(screenWidth, screenHeight, viewW);
+    }
+
+    private void clampWindowPosition(int screenWidth, int screenHeight, int viewWidth) {
         if (windowParams == null) return;
-        int viewW = rootView != null && rootView.getWidth() > 0 ? rootView.getWidth() : windowParams.width;
+        int viewW = viewWidth > 0 ? viewWidth : windowParams.width;
         int viewH = rootView != null && rootView.getHeight() > 0 ? rootView.getHeight() : dp(120);
         int maxX = Math.max(0, screenWidth - viewW);
         int minY = dp(12);
@@ -939,6 +970,7 @@ public final class FloatingLyricsService extends Service {
                 syncCurrentMediaItem();
                 restartLyricsLoop();
             } catch (Exception ignored) {
+                controllerFuture = null;
                 refreshLyricsDisplay();
             }
         }, ContextCompat.getMainExecutor(this));
@@ -1032,11 +1064,13 @@ public final class FloatingLyricsService extends Service {
         }
 
         loaderIo.execute(() -> {
+            if (destroyed || epoch != subtitleLoadEpoch.get()) return;
             ParsedSubtitle loaded = new ParsedSubtitle(false, Collections.emptyList());
             try {
                 if ("local".equals(source)) {
                     LocalLibraryStore store = LocalLibraryStore.getInstance(this);
                     JSONObject listRes = store.getTrackSubtitles(workId, entryId);
+                    if (destroyed || epoch != subtitleLoadEpoch.get()) return;
                     String chosenId = chooseSubtitleId(listRes.optJSONArray("subtitles"), selectedOverride);
                     if (chosenId != null) {
                         JSONObject subJson = store.getSubtitle(workId, chosenId);
@@ -1044,10 +1078,12 @@ public final class FloatingLyricsService extends Service {
                     }
                 } else {
                     JSONObject listRes = fetchLanJson("/v1/works/" + workId + "/tracks/" + entryId + "/subtitles");
+                    if (destroyed || epoch != subtitleLoadEpoch.get()) return;
                     if (listRes != null) {
                         String chosenId = chooseSubtitleId(listRes.optJSONArray("subtitles"), selectedOverride);
                         if (chosenId != null) {
                             JSONObject subJson = fetchLanJson("/v1/works/" + workId + "/subtitles/" + chosenId);
+                            if (destroyed || epoch != subtitleLoadEpoch.get()) return;
                             if (subJson != null) {
                                 loaded = parseJsonSubtitle(subJson);
                             }
@@ -1057,13 +1093,14 @@ public final class FloatingLyricsService extends Service {
             } catch (Exception ignored) {
                 loaded = new ParsedSubtitle(false, Collections.emptyList());
             }
+            if (destroyed || epoch != subtitleLoadEpoch.get()) return;
             if (!loaded.cues.isEmpty()) {
                 subtitleCache.put(cacheKey, loaded);
             }
             final ParsedSubtitle result = loaded;
             handler.post(() -> {
                 if (destroyed || epoch != subtitleLoadEpoch.get()) return;
-                if (!workId.equals(currentWorkId) || !entryId.equals(currentEntryId)) return;
+                if (!workId.equals(currentWorkId) || !entryId.equals(currentEntryId) || !source.equals(currentSource)) return;
                 currentTimed = result.timed;
                 currentCues = result.cues;
                 refreshLyricsDisplay();
@@ -1097,11 +1134,21 @@ public final class FloatingLyricsService extends Service {
                 + pairing.optString("fingerprint", "") + ":" + pairing.optString("token", "");
         synchronized (lanLock) {
             if (cachedLanClient == null || !key.equals(cachedLanKey)) {
+                LanClient prev = cachedLanClient;
                 cachedLanClient = new LanClient(pairing);
                 cachedLanKey = key;
+                if (prev != null) prev.close();
             }
             return cachedLanClient;
         }
+    }
+
+    private static String readBoundedResponseString(Response response, long maxBytes) throws IOException {
+        if (response.body() == null) return null;
+        if (response.body().contentLength() > maxBytes) return null;
+        byte[] raw = response.peekBody(maxBytes + 1).bytes();
+        if (raw.length > maxBytes) return null;
+        return new String(raw, java.nio.charset.StandardCharsets.UTF_8);
     }
 
     @Nullable
@@ -1110,11 +1157,12 @@ public final class FloatingLyricsService extends Service {
         PairingStore store = new PairingStore(this);
         JSONObject pairing = store.load();
         if (pairing == null) return null;
+        LanClient client = null;
         try {
-            LanClient client = getOrCreateLanClient(pairing);
+            client = getOrCreateLanClient(pairing);
             try (Response response = client.get(path)) {
-                if (response.body() == null) return null;
-                return new JSONObject(response.body().string());
+                String body = readBoundedResponseString(response, 2 * 1024 * 1024L);
+                return body == null ? null : new JSONObject(body);
             }
         } catch (LanClient.HttpStatusException statusFailure) {
             return null;
@@ -1127,18 +1175,29 @@ public final class FloatingLyricsService extends Service {
                 JSONObject updated = new JSONObject(pairing.toString());
                 updated.put("host", found.host).put("port", found.port);
                 LanClient probe = new LanClient(updated);
+                boolean adopted = false;
                 try (Response retry = probe.get(path)) {
-                    if (!retry.isSuccessful() || retry.body() == null) return null;
-                    synchronized (lanLock) {
-                        JSONObject currentPairing = store.load();
-                        if (currentPairing != null && fingerprint.equals(currentPairing.optString("fingerprint", ""))) {
-                            store.save(updated);
+                    if (!retry.isSuccessful()) return null;
+                    String body = readBoundedResponseString(retry, 2 * 1024 * 1024L);
+                    if (body == null) return null;
+                    LanClient stale = null;
+                    JSONObject currentPairing = store.load();
+                    if (currentPairing != null && fingerprint.equals(currentPairing.optString("fingerprint", ""))) {
+                        JSONObject merged = new JSONObject(currentPairing.toString());
+                        merged.put("host", found.host).put("port", found.port);
+                        store.save(merged);
+                        synchronized (lanLock) {
+                            stale = cachedLanClient;
                             cachedLanClient = probe;
-                            cachedLanKey = updated.optString("host", "") + ":" + updated.optInt("port", 0) + ":"
-                                    + fingerprint + ":" + updated.optString("token", "");
+                            cachedLanKey = merged.optString("host", "") + ":" + merged.optInt("port", 0) + ":"
+                                    + fingerprint + ":" + merged.optString("token", "");
+                            adopted = true;
                         }
                     }
-                    return new JSONObject(retry.body().string());
+                    if (stale != null && stale != probe) stale.close();
+                    return new JSONObject(body);
+                } finally {
+                    if (!adopted) probe.close();
                 }
             } catch (Exception ignored) {
                 return null;
@@ -1188,14 +1247,47 @@ public final class FloatingLyricsService extends Service {
     private void stepCue(int delta) {
         if (mediaController == null || !currentTimed || currentCues.isEmpty()) return;
         long posMs = Math.max(0L, mediaController.getCurrentPosition());
-        int focus = findFocusCueIndex(posMs);
-        int target = focus < 0
-                ? 0
-                : Math.max(0, Math.min(currentCues.size() - 1, focus + delta));
+        int target;
+        if (delta > 0 && posMs < currentCues.get(0).startMs) {
+            target = 0;
+        } else {
+            int focus = findFocusCueIndex(posMs);
+            target = focus < 0
+                    ? 0
+                    : Math.max(0, Math.min(currentCues.size() - 1, focus + delta));
+        }
         Cue cue = currentCues.get(target);
         if (cue.startMs >= 0) {
             mediaController.seekTo(cue.startMs);
             refreshLyricsDisplay();
+        }
+    }
+
+    private void applyOverlayTexts(String primary, @Nullable String secondary, @Nullable String nextLine) {
+        String safePrimary = primary == null ? "" : primary;
+        if (!safePrimary.equals(lastPrimaryText)) {
+            lastPrimaryText = safePrimary;
+            primaryView.setText(safePrimary);
+        }
+        String safeSecondary = secondary == null ? "" : secondary;
+        if (!safeSecondary.equals(lastTranslationText)) {
+            lastTranslationText = safeSecondary;
+            if (safeSecondary.isEmpty()) {
+                if (translationView.getVisibility() != View.GONE) translationView.setVisibility(View.GONE);
+            } else {
+                translationView.setText(safeSecondary);
+                if (translationView.getVisibility() != View.VISIBLE) translationView.setVisibility(View.VISIBLE);
+            }
+        }
+        String safeNext = nextLine == null ? "" : nextLine;
+        if (!safeNext.equals(lastNextCueText)) {
+            lastNextCueText = safeNext;
+            if (safeNext.isEmpty()) {
+                if (nextCueView.getVisibility() != View.GONE) nextCueView.setVisibility(View.GONE);
+            } else {
+                nextCueView.setText(safeNext);
+                if (nextCueView.getVisibility() != View.VISIBLE) nextCueView.setVisibility(View.VISIBLE);
+            }
         }
     }
 
@@ -1206,9 +1298,7 @@ public final class FloatingLyricsService extends Service {
 
         if (currentCues.isEmpty()) {
             String fallback = currentTrackTitle.isEmpty() ? "音境 · OnKyou" : currentTrackTitle;
-            primaryView.setText(fallback);
-            translationView.setVisibility(View.GONE);
-            nextCueView.setVisibility(View.GONE);
+            applyOverlayTexts(fallback, null, null);
             updateCueStepButtons(false, 0);
             maybeUpdateNotifBody(fallback);
             return;
@@ -1216,14 +1306,8 @@ public final class FloatingLyricsService extends Service {
 
         if (!currentTimed) {
             Cue first = currentCues.get(0);
-            primaryView.setText(first.primary.isEmpty() ? (currentTrackTitle.isEmpty() ? "音境 · OnKyou" : currentTrackTitle) : first.primary);
-            if (!first.secondary.isEmpty()) {
-                translationView.setText(first.secondary);
-                translationView.setVisibility(View.VISIBLE);
-            } else {
-                translationView.setVisibility(View.GONE);
-            }
-            nextCueView.setVisibility(View.GONE);
+            String title = first.primary.isEmpty() ? (currentTrackTitle.isEmpty() ? "音境 · OnKyou" : currentTrackTitle) : first.primary;
+            applyOverlayTexts(title, first.secondary, null);
             updateCueStepButtons(false, 0);
             maybeUpdateNotifBody(first.primary);
             return;
@@ -1231,25 +1315,8 @@ public final class FloatingLyricsService extends Service {
 
         int focus = Math.max(0, findFocusCueIndex(posMs));
         Cue cur = currentCues.get(focus);
-        primaryView.setText(cur.primary);
-        if (!cur.secondary.isEmpty()) {
-            translationView.setText(cur.secondary);
-            translationView.setVisibility(View.VISIBLE);
-        } else {
-            translationView.setVisibility(View.GONE);
-        }
-
-        if (focus + 1 < currentCues.size()) {
-            String nextLine = currentCues.get(focus + 1).previewLine();
-            if (!nextLine.isEmpty()) {
-                nextCueView.setText(nextLine);
-                nextCueView.setVisibility(View.VISIBLE);
-            } else {
-                nextCueView.setVisibility(View.GONE);
-            }
-        } else {
-            nextCueView.setVisibility(View.GONE);
-        }
+        String nextLine = focus + 1 < currentCues.size() ? currentCues.get(focus + 1).previewLine() : null;
+        applyOverlayTexts(cur.primary, cur.secondary, nextLine);
 
         updateCueStepButtons(canStep, focus);
         maybeUpdateNotifBody(cur.primary);
@@ -1331,6 +1398,10 @@ public final class FloatingLyricsService extends Service {
                 super.onDraw(canvas);
             } finally {
                 paint.setStyle(oldStyle);
+                paint.setStrokeWidth(oldStroke);
+                paint.setStrokeJoin(oldJoin);
+                paint.setShadowLayer(getShadowRadius(), getShadowDx(), getShadowDy(), getShadowColor());
+                if (originalColors != null) setTextColor(originalColors);
                 suppressInvalidate = false;
             }
         }

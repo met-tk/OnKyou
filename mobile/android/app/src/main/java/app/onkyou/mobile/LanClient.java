@@ -58,6 +58,7 @@ final class LanClient {
     private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
     private final JSONObject pairing;
     private final OkHttpClient client;
+    private final OkHttpClient noRetryClient;
     private final String baseUrl;
 
     LanClient(JSONObject pairing) throws Exception {
@@ -104,6 +105,7 @@ final class LanClient {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build();
+        noRetryClient = client.newBuilder().retryOnConnectionFailure(false).build();
         baseUrl = "https://" + host + ":" + port;
     }
 
@@ -136,12 +138,21 @@ final class LanClient {
     OkHttpClient mediaClient() { return client; }
     String token() { return pairing.optString("token", ""); }
 
+    void evictConnections() {
+        try { client.connectionPool().evictAll(); } catch (Exception ignored) {}
+    }
+
+    void close() {
+        try { client.dispatcher().executorService().shutdown(); } catch (Exception ignored) {}
+        evictConnections();
+    }
+
     String pair(String code, String deviceName) throws Exception {
         JSONObject payload = new JSONObject().put("code", code).put("deviceName", deviceName);
         Request request = new Request.Builder().url(baseUrl + "/v1/pair")
                 .post(RequestBody.create(payload.toString(), MediaType.get("application/json; charset=utf-8")))
                 .build();
-        try (Response response = client.newCall(request).execute()) {
+        try (Response response = noRetryClient.newCall(request).execute()) {
             if (!response.isSuccessful()) throw new IOException("配对码已失效，请重新在电脑上生成二维码（" + response.code() + "）");
             if (response.body() == null) throw new IOException("电脑未返回配对结果");
             return response.body().string();
@@ -178,7 +189,7 @@ final class LanClient {
         } else {
             throw new IllegalArgumentException("Unsupported method: " + method);
         }
-        Response response = client.newCall(builder.build()).execute();
+        Response response = noRetryClient.newCall(builder.build()).execute();
         if (!response.isSuccessful()) {
             int status = response.code();
             String message = "电脑请求失败（" + status + "）";

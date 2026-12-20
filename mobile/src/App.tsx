@@ -143,6 +143,7 @@ function errorMessage(error: unknown): string {
 function useCover(path: string | null, revision: string | number) {
   const [source, setSource] = useState<string | null>(null);
   const [visible, setVisible] = useState(false);
+  const loadedPathRef = useRef<string | null>(null);
   const element = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!element.current) return;
@@ -152,8 +153,16 @@ function useCover(path: string | null, revision: string | number) {
   }, []);
   useEffect(() => {
     let active = true;
-    setSource(null);
-    if (visible && path) getImage(path, revision).then(url => { if (active) setSource(url); }).catch(() => {});
+    if (!path) {
+      loadedPathRef.current = null;
+      setSource(null);
+      return;
+    }
+    if (loadedPathRef.current !== path) {
+      loadedPathRef.current = path;
+      setSource(null);
+    }
+    if (visible) getImage(path, revision).then(url => { if (active) setSource(url); }).catch(() => {});
     return () => { active = false; };
   }, [path, revision, visible]);
   return { element, source };
@@ -267,13 +276,26 @@ function App() {
   const workActionSeqRef = useRef(0);
   const openWorkSeqRef = useRef(0);
   activeWorkIdRef.current = work?.id ?? null;
+  const sourceRef = useRef<LibrarySource>(librarySource);
+  sourceRef.current = librarySource;
+  const screenRef = useRef<Screen>(screen);
+  screenRef.current = screen;
+  const pairingEpochRef = useRef(0);
+  const refreshSeqRef = useRef<{ local: number; lan: number }>({ local: 0, lan: 0 });
+  const refreshCountRef = useRef(0);
+  const userNavigatedRef = useRef(false);
   const [entries, setEntries] = useState<MobileEntry[]>([]);
+  const audioEntries = useMemo(() => entries.filter(entry => entry.type === 'audio' && entry.url && entry.extension.toLowerCase() !== '.wma'), [entries]);
+  const imageEntries = useMemo(() => entries.filter(entry => entry.type === 'image' && entry.url), [entries]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [playback, setPlayback] = useState<PlaybackState>(initialPlayback);
   const [qrInput, setQrInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
+  const [workError, setWorkError] = useState('');
+  const [sleepError, setSleepError] = useState('');
+  const [playlistError, setPlaylistError] = useState('');
   const [speed, setSpeed] = useState(readSpeed);
   const [columns, setColumns] = useState<GridColumns>(readColumns);
   const [viewMode, setViewMode] = useState<ViewMode>(readViewMode);
@@ -285,11 +307,14 @@ function App() {
   const [subtitleOpen, setSubtitleOpen] = useState(false);
   const [trackSubtitles, setTrackSubtitles] = useState<MobileSubtitleOption[]>([]);
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null);
+  const selectedSubtitleIdRef = useRef<string | null>(null);
+  selectedSubtitleIdRef.current = selectedSubtitleId;
   const [subtitleContent, setSubtitleContent] = useState<SubtitleContentResponse | null>(null);
   const [subtitleListLoading, setSubtitleListLoading] = useState(false);
   const [subtitleContentLoading, setSubtitleContentLoading] = useState(false);
   const [subtitleError, setSubtitleError] = useState('');
-  const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
+  const [subtitleListReloadKey, setSubtitleListReloadKey] = useState(0);
+  const [subtitleContentReloadKey, setSubtitleContentReloadKey] = useState(0);
   const [floatingLyrics, setFloatingLyrics] = useState<FloatingLyricsState>(initialFloatingLyrics);
   const batteryPromptedRef = useRef(false);
 
@@ -303,6 +328,8 @@ function App() {
   const [autoCheckUpdates, setAutoCheckUpdates] = useState<boolean>(readAutoCheckUpdates);
   const [ignoredUpdateVersion, setIgnoredUpdateVersion] = useState<string>(readIgnoredUpdateVersion);
   const [updateState, setUpdateState] = useState<MobileUpdateState | null>(null);
+  const updateStateRef = useRef<MobileUpdateState | null>(null);
+  updateStateRef.current = updateState;
   const [updateSheetOpen, setUpdateSheetOpen] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState('');
   const [updateSheetError, setUpdateSheetError] = useState('');
@@ -311,6 +338,12 @@ function App() {
   const lastUpdateCheckSucceeded = useRef(false);
   const lastUpdateCheckFailedAt = useRef(0);
   const updateCheckEpoch = useRef(0);
+  const updateActionInFlightRef = useRef(false);
+  const favInFlightRef = useRef<Set<string>>(new Set());
+  const quickPlayBusyRef = useRef(false);
+  const playbackSeqRef = useRef(0);
+  const lyricsSeqRef = useRef(0);
+  const [clearingCache, setClearingCache] = useState(false);
 
   // Local multi-select & batch sync
   const [selectMode, setSelectMode] = useState(false);
@@ -325,10 +358,13 @@ function App() {
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [renamingPlaylistId, setRenamingPlaylistId] = useState<string | null>(null);
   const [renamingPlaylistValue, setRenamingPlaylistValue] = useState('');
+  const [confirmDeleteDrawerPlaylistId, setConfirmDeleteDrawerPlaylistId] = useState<string | null>(null);
   const [confirmRemoveRootId, setConfirmRemoveRootId] = useState<string | null>(null);
 
   // Work detail inline metadata editor
   const [workEditorOpen, setWorkEditorOpen] = useState(false);
+  const workEditorOpenRef = useRef(false);
+  workEditorOpenRef.current = workEditorOpen;
   const [editTitle, setEditTitle] = useState('');
   const [editRjId, setEditRjId] = useState('');
   const [editCircle, setEditCircle] = useState('');
@@ -416,6 +452,10 @@ function App() {
   );
 
   useEffect(() => {
+    setUpdateSheetError('');
+  }, [updateState?.phase]);
+
+  useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     let active = true;
     let receivedEvent = false;
@@ -469,7 +509,7 @@ function App() {
             lastUpdateCheck.current = now;
             if (!ok) lastUpdateCheckFailedAt.current = now;
           }
-          if (cancelled) return;
+          if (cancelled || epoch !== updateCheckEpoch.current) return;
           setUpdateState(next);
           schedule(false);
         }).catch(() => {
@@ -510,7 +550,8 @@ function App() {
   }, [updateState, autoCheckUpdates, ignoredUpdateVersion, anotherSheetOpen]);
 
   const manualCheckUpdate = async () => {
-    if (!Capacitor.isNativePlatform() || updateState?.phase === 'checking' || isUpdating(updateState?.phase)) return;
+    if (!Capacitor.isNativePlatform() || updateActionInFlightRef.current || updateState?.phase === 'checking' || isUpdating(updateState?.phase)) return;
+    updateActionInFlightRef.current = true;
     setUpdateCheckError('');
     setUpdateSheetError('');
     const epoch = updateCheckEpoch.current;
@@ -539,6 +580,8 @@ function App() {
         lastUpdateCheck.current = Date.now();
       }
       setUpdateCheckError(updateError(errorMessage(failure)));
+    } finally {
+      updateActionInFlightRef.current = false;
     }
   };
 
@@ -548,28 +591,40 @@ function App() {
   }, [library?.revision, librarySource]);
 
   const refreshSource = useCallback(async (targetSource: LibrarySource, rescanLocal = false) => {
+    const reqSeq = ++refreshSeqRef.current[targetSource];
+    const pairEpoch = pairingEpochRef.current;
+    refreshCountRef.current += 1;
     setRefreshing(true);
     try {
       const value = targetSource === 'local'
         ? (rescanLocal ? await native.localRescan() : await native.localGetLibrary())
         : await fetchLibrary('lan');
+      if (reqSeq !== refreshSeqRef.current[targetSource]) return null;
+      if (targetSource === 'lan' && pairEpoch !== pairingEpochRef.current) return null;
       if (targetSource === 'local') {
         setLocalLibrary(value);
       } else {
         setLanLibrary(value);
         setOnline(true);
         if (Capacitor.isNativePlatform()) {
-          native.getPairing().then(({ pairing: latest }) => { if (latest) setPairing(latest); }).catch(() => {});
+          native.getPairing()
+            .then(({ pairing: latest }) => {
+              if (latest && pairEpoch === pairingEpochRef.current) setPairing(latest);
+            })
+            .catch(() => {});
         }
       }
-      setError('');
+      if (sourceRef.current === targetSource) setError('');
       return value;
     } catch (failure) {
+      if (reqSeq !== refreshSeqRef.current[targetSource]) return null;
+      if (targetSource === 'lan' && pairEpoch !== pairingEpochRef.current) return null;
       if (targetSource === 'lan') setOnline(false);
-      setError(errorMessage(failure));
+      if (sourceRef.current === targetSource) setError(errorMessage(failure));
       return null;
     } finally {
-      setRefreshing(false);
+      refreshCountRef.current = Math.max(0, refreshCountRef.current - 1);
+      setRefreshing(refreshCountRef.current > 0);
     }
   }, []);
 
@@ -578,6 +633,7 @@ function App() {
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
     let active = true;
+    const bootPairingEpoch = pairingEpochRef.current;
     Promise.all([
       native.localGetLibrary().catch(() => null),
       native.getPairing().catch(() => ({ pairing: null })),
@@ -586,8 +642,10 @@ function App() {
       if (!active) return;
       if (settingsRes) setLocalSettings(settingsRes);
       if (localLib) setLocalLibrary(localLib);
+      if (bootPairingEpoch !== pairingEpochRef.current) return;
       const savedPairing = pairRes?.pairing ?? null;
       if (savedPairing) setPairing(savedPairing);
+      if (userNavigatedRef.current) return;
 
       const hasLocalRoots = (localLib?.roots?.length ?? 0) > 0;
       const savedSource = readSource();
@@ -608,40 +666,66 @@ function App() {
         setScreen('library');
         void refreshSource('lan');
       }
-    }).catch(failure => setError(errorMessage(failure)));
+    }).catch(failure => { if (active) setError(errorMessage(failure)); });
 
-    native.getPlayback().then(setPlayback).catch(() => {});
-    native.getFloatingLyricsState().then(setFloatingLyrics).catch(() => {});
-    const playListener = native.addListener('playback', setPlayback);
+    const initPlaybackSeq = playbackSeqRef.current;
+    native.getPlayback().then(next => {
+      if (active && initPlaybackSeq === playbackSeqRef.current) setPlayback(next);
+    }).catch(() => {});
+    const initLyricsSeq = lyricsSeqRef.current;
+    native.getFloatingLyricsState().then(next => {
+      if (active && initLyricsSeq === lyricsSeqRef.current) setFloatingLyrics(next);
+    }).catch(() => {});
+    const playListener = native.addListener('playback', next => {
+      playbackSeqRef.current += 1;
+      setPlayback(next);
+    });
     const syncListener = native.addListener('batchSyncProgress', setBatchProgress);
-    const lyricsListener = native.addListener('floatingLyrics', setFloatingLyrics);
+    const lyricsListener = native.addListener('floatingLyrics', next => {
+      lyricsSeqRef.current += 1;
+      setFloatingLyrics(next);
+    });
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
-        native.getPlayback().then(setPlayback).catch(() => {});
-        native.getFloatingLyricsState().then(setFloatingLyrics).catch(() => {});
+        const pbSeq = playbackSeqRef.current;
+        native.getPlayback().then(next => {
+          if (active && pbSeq === playbackSeqRef.current) setPlayback(next);
+        }).catch(() => {});
+        const lySeq = lyricsSeqRef.current;
+        native.getFloatingLyricsState().then(next => {
+          if (active && lySeq === lyricsSeqRef.current) setFloatingLyrics(next);
+        }).catch(() => {});
+        if (updateStateRef.current?.phase === 'installing') {
+          native.getUpdateState().then(setUpdateState).catch(() => {});
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       active = false;
-      playListener.then(item => item.remove());
-      syncListener.then(item => item.remove());
-      lyricsListener.then(item => item.remove());
+      playListener.then(item => item.remove()).catch(() => {});
+      syncListener.then(item => item.remove()).catch(() => {});
+      lyricsListener.then(item => item.remove()).catch(() => {});
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [refreshSource]);
 
   useEffect(() => {
     if (librarySource !== 'lan' || !pairing || screen !== 'library') return;
-    const timer = window.setInterval(() => { void refreshSource('lan'); }, 30000);
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && refreshCountRef.current === 0) {
+        void refreshSource('lan');
+      }
+    }, 30000);
     return () => window.clearInterval(timer);
   }, [librarySource, pairing, screen, refreshSource]);
 
   useEffect(() => {
     if (library && shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !library.playlists.some(list => list.id === shelf)) {
       setShelf('all');
+      if (sortMode === 'playlist') setSortMode('added');
     }
-  }, [library, shelf]);
+  }, [library, shelf, sortMode]);
 
   useEffect(() => {
     if (!playlistDrawerOpen || screen !== 'library') return;
@@ -670,6 +754,12 @@ function App() {
   const canReturnLibrary = Boolean(pairing || hasLocalRoots);
 
   useEffect(() => {
+    if (lightboxIndex !== null && (imageEntries.length === 0 || lightboxIndex >= imageEntries.length)) {
+      setLightboxIndex(null);
+    }
+  }, [lightboxIndex, imageEntries.length]);
+
+  useEffect(() => {
     const onBack = () => {
       if (updateSheetOpen) {
         if (!isUpdating(updateState?.phase)) {
@@ -678,10 +768,18 @@ function App() {
         }
       } else if (lightboxIndex !== null) setLightboxIndex(null);
       else if (textPreviewEntry !== null) setTextPreviewEntry(null);
-      else if (playlistSheetTarget !== null) setPlaylistSheetTarget(null);
+      else if (playlistSheetTarget !== null) { setPlaylistError(''); setPlaylistSheetTarget(null); }
       else if (queueSheetOpen) setQueueSheetOpen(false);
-      else if (sleepSheetOpen) setSleepSheetOpen(false);
-      else if (playlistDrawerOpen) setPlaylistDrawerOpen(false);
+      else if (sleepSheetOpen) { setSleepError(''); setSleepSheetOpen(false); }
+      else if (playlistDrawerOpen && renamingPlaylistId) { setRenamingPlaylistId(null); setRenamingPlaylistValue(''); }
+      else if (playlistDrawerOpen) {
+        setPlaylistError('');
+        setNewPlaylistName('');
+        setConfirmDeleteDrawerPlaylistId(null);
+        setPlaylistDrawerOpen(false);
+      }
+      else if (screen === 'work' && workEditorOpen) { setWorkError(''); setWorkEditorOpen(false); }
+      else if (screen === 'library' && searchOpen) setSearchOpen(false);
       else if (selectMode) { setSelectMode(false); setSelectedWorkIds(new Set()); }
       else if (screen === 'sources') setScreen(sourcesReturnScreen);
       else if (screen === 'settings') setScreen(settingsReturnScreen);
@@ -690,17 +788,21 @@ function App() {
       else if (screen === 'work' || (screen === 'connection' && canReturnLibrary)) setScreen('library');
       else if (screen === 'library' && libraryFilter && filterReturn.current) {
         const saved = filterReturn.current;
-        setWork(saved.work);
-        setEntries(saved.entries);
-        setExpanded(saved.expanded);
-        setPlayerReturnScreen(saved.playerReturnScreen);
         setLibraryFilter(null);
         filterReturn.current = null;
-        setScreen(saved.screen);
+        if (saved.screen === 'work' && !saved.work) {
+          setScreen('library');
+        } else {
+          setWork(saved.work);
+          setEntries(saved.entries);
+          setExpanded(saved.expanded);
+          setPlayerReturnScreen(saved.playerReturnScreen);
+          setScreen(saved.screen);
+        }
       } else void native.minimize().catch(failure => setError(errorMessage(failure)));
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && (updateSheetOpen || sleepSheetOpen || playlistDrawerOpen || queueSheetOpen || playlistSheetTarget !== null || textPreviewEntry !== null)) {
+      if (event.key === 'Escape' && (updateSheetOpen || sleepSheetOpen || playlistDrawerOpen || queueSheetOpen || playlistSheetTarget !== null || textPreviewEntry !== null || (screen === 'work' && workEditorOpen) || (screen === 'library' && searchOpen))) {
         event.preventDefault();
         onBack();
       }
@@ -712,6 +814,7 @@ function App() {
     screen, canReturnLibrary, work, libraryFilter, playerReturnScreen, playlistDrawerOpen,
     settingsReturnScreen, sourcesReturnScreen, subtitleOpen, lightboxIndex, sleepSheetOpen,
     queueSheetOpen, playlistSheetTarget, textPreviewEntry, selectMode, updateSheetOpen, updateState?.phase,
+    workEditorOpen, searchOpen, renamingPlaylistId, imageEntries.length,
   ]);
 
   const activePlaybackSource: LibrarySource = playback.source === 'lan' || playback.source === 'local'
@@ -726,6 +829,10 @@ function App() {
     setSeekPosition(null);
     setScreen(playerReturnScreen);
   }, [playback.video, screen, playerReturnScreen]);
+
+  useEffect(() => {
+    setSeekPosition(null);
+  }, [playback.entryId]);
 
   useEffect(() => {
     if (screen !== 'player' || playback.video || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
@@ -746,7 +853,9 @@ function App() {
     const cacheKey = `${activePlaybackSource}:${workId}:${entryId}`;
     const cached = subtitleListCache.current.get(cacheKey);
     if (cached) {
-      const nextSub = cached.find(item => item.matched)?.id ?? null;
+      const currentManual = subtitleOwnerRef.current === ownerKey ? selectedSubtitleIdRef.current : null;
+      const keepManual = currentManual && cached.some(item => item.id === currentManual);
+      const nextSub = keepManual ? currentManual : (cached.find(item => item.matched)?.id ?? null);
       const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
       subtitleOwnerRef.current = ownerKey;
       setTrackSubtitles(cached);
@@ -782,7 +891,7 @@ function App() {
         setSubtitleListLoading(false);
       });
     return () => { active = false; };
-  }, [screen, activePlaybackSource, pairing, playback.video, playback.workId, playback.entryId, subtitleReloadKey]);
+  }, [screen, activePlaybackSource, pairing, playback.video, playback.workId, playback.entryId, subtitleListReloadKey]);
 
   useEffect(() => {
     if (screen !== 'player' || playback.video || !subtitleOpen || !playback.workId || !selectedSubtitleId || (activePlaybackSource === 'lan' && !pairing)) {
@@ -800,6 +909,7 @@ function App() {
       return;
     }
     let active = true;
+    setSubtitleContent(null);
     setSubtitleContentLoading(true);
     setSubtitleError('');
     fetchSubtitle(activePlaybackSource, workId, subtitleId)
@@ -815,7 +925,7 @@ function App() {
         setSubtitleContentLoading(false);
       });
     return () => { active = false; };
-  }, [screen, subtitleOpen, activePlaybackSource, pairing, playback.video, playback.workId, selectedSubtitleId, subtitleReloadKey]);
+  }, [screen, subtitleOpen, activePlaybackSource, pairing, playback.video, playback.workId, selectedSubtitleId, subtitleContentReloadKey]);
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform() || playback.video || !playback.workId || !playback.entryId) return;
@@ -829,15 +939,20 @@ function App() {
 
   const switchSource = (next: LibrarySource) => {
     if (next === librarySource) return;
+    userNavigatedRef.current = true;
     setSelectMode(false);
     setSelectedWorkIds(new Set());
     setLibraryFilter(null);
+    filterReturn.current = null;
     setFormatFilter('all');
     setShelf('all');
     setError('');
+    setPlaylistError('');
     setLibrarySource(next);
     if (next === 'local') {
-      void refreshSource('local', false).then(() => setScreen('library'));
+      void refreshSource('local', false).then(() => {
+        if (sourceRef.current === 'local') setScreen('library');
+      });
     } else if (pairing) {
       setScreen('library');
       void refreshSource('lan');
@@ -847,6 +962,7 @@ function App() {
   };
 
   const pickLocalFolder = async () => {
+    userNavigatedRef.current = true;
     setBusy(true);
     setError('');
     try {
@@ -873,16 +989,20 @@ function App() {
 
   const connect = async (qr: string) => {
     if (!qr.trim()) return;
+    userNavigatedRef.current = true;
+    const epoch = ++pairingEpochRef.current;
+    refreshSeqRef.current.lan += 1;
     setBusy(true);
     setError('');
     try {
       const connected = await native.pair({ qr: qr.trim(), deviceName: 'Android 音境' });
+      if (epoch !== pairingEpochRef.current) return;
       setPairing(connected);
       setQrInput('');
       setLibrarySource('lan');
       setScreen('library');
       await refreshSource('lan');
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { if (epoch === pairingEpochRef.current) setError(errorMessage(failure)); }
     finally { setBusy(false); }
   };
 
@@ -892,17 +1012,25 @@ function App() {
   };
 
   const disconnect = async () => {
+    userNavigatedRef.current = true;
+    pairingEpochRef.current += 1;
+    refreshSeqRef.current.lan += 1;
     await native.disconnect();
     subtitleListCache.current.clear();
     subtitleContentCache.current.clear();
     setSubtitleOpen(false);
     setSleepSheetOpen(false);
     setQueueSheetOpen(false);
+    setPlaylistSheetTarget(null);
+    setPlaylistDrawerOpen(false);
     setLightboxIndex(null);
     setPairing(null);
     setLanLibrary(null);
     setOnline(false);
     setError('');
+    setWorkError('');
+    setSleepError('');
+    setPlaylistError('');
     if (hasLocalRoots) {
       setLibrarySource('local');
       setScreen('library');
@@ -924,19 +1052,27 @@ function App() {
   };
 
   const openWork = async (selected: MobileWork, activeEntryId?: string, overrideSource?: LibrarySource) => {
+    userNavigatedRef.current = true;
     const src = overrideSource ?? librarySource;
     const openSeq = ++openWorkSeqRef.current;
     const switchingWork = selected.id !== activeWorkIdRef.current;
     if (!activeEntryId || switchingWork) {
       workActionSeqRef.current += 1;
       setWorkSyncing(false);
-      setError('');
+      setWorkError('');
     }
     setLightboxIndex(null);
     setWorkTab('files');
     setWorkEditorOpen(false);
     setTextPreviewEntry(null);
-    if (overrideSource && overrideSource !== librarySource) setLibrarySource(overrideSource);
+    if (overrideSource && overrideSource !== librarySource) {
+      setLibrarySource(overrideSource);
+      if (activeEntryId) {
+        setWork(null);
+        setEntries([]);
+        setExpanded(new Set());
+      }
+    }
     if (!activeEntryId) {
       setWork(selected);
       syncEditorFields(selected);
@@ -948,8 +1084,10 @@ function App() {
     try {
       const response = await fetchWorkEntries(src, selected.id);
       if (openSeq !== openWorkSeqRef.current) return;
-      setWork(selected);
-      syncEditorFields(selected);
+      if (activeEntryId) {
+        setWork(selected);
+        syncEditorFields(selected);
+      }
       setEntries(response.entries);
       const activeEntry = response.entries.find(entry => entry.id === activeEntryId);
       if (activeEntry) {
@@ -957,7 +1095,7 @@ function App() {
         const ancestors = new Set<string>();
         for (let parent = activeEntry.parent; parent;) {
           const folder = byPath.get(parent);
-          if (!folder || folder.type !== 'folder') break;
+          if (!folder || folder.type !== 'folder' || ancestors.has(folder.path)) break;
           ancestors.add(folder.path);
           parent = folder.parent;
         }
@@ -966,14 +1104,15 @@ function App() {
       } else {
         const firstFolder = response.entries.find(entry => entry.type === 'folder' && !entry.parent);
         if (firstFolder) setExpanded(new Set([firstFolder.path]));
-        if (activeEntryId) setError('当前音轨已不在此作品的目录中。');
+        if (activeEntryId) setWorkError('当前音轨已不在此作品的目录中。');
       }
       if (activeEntryId) setScreen('work');
       if (src === 'lan') setOnline(true);
     } catch (failure) {
       if (openSeq !== openWorkSeqRef.current) return;
       if (src === 'lan') setOnline(false);
-      setError(errorMessage(failure));
+      if (activeEntryId) setError(errorMessage(failure));
+      else setWorkError(errorMessage(failure));
     }
   };
 
@@ -1002,7 +1141,7 @@ function App() {
     finally { setLocatingTrack(false); }
   };
 
-  const filterLibrary = (kind: 'tag' | 'circle' | 'cv', value: string) => {
+  const filterLibrary = (kind: 'tag' | 'circle' | 'cv', value: string, overrideSource?: LibrarySource) => {
     const trimmed = value.trim();
     if (!trimmed) return;
     if (screen === 'work' || screen === 'player') {
@@ -1014,6 +1153,7 @@ function App() {
         playerReturnScreen,
       };
     }
+    if (overrideSource && overrideSource !== librarySource) setLibrarySource(overrideSource);
     setSubtitleOpen(false);
     setShelf('all'); setQuery(''); setLibraryFilter({ kind, value: trimmed }); setScreen('library');
   };
@@ -1029,24 +1169,24 @@ function App() {
   };
 
   const openSettings = (from: 'library' | 'connection') => {
+    userNavigatedRef.current = true;
     setSettingsReturnScreen(from);
     setScreen('settings');
   };
 
   const openSources = (from: 'library' | 'settings') => {
+    userNavigatedRef.current = true;
     setSourcesReturnScreen(from);
     setPlaylistDrawerOpen(false);
     setScreen('sources');
   };
 
   const openPlayer = () => {
+    userNavigatedRef.current = true;
     setSubtitleOpen(false);
     setPlayerReturnScreen(screen === 'work' ? 'work' : 'library');
     setScreen('player');
   };
-
-  const audioEntries = useMemo(() => entries.filter(entry => entry.type === 'audio' && entry.url && entry.extension.toLowerCase() !== '.wma'), [entries]);
-  const imageEntries = useMemo(() => entries.filter(entry => entry.type === 'image' && entry.url), [entries]);
 
   const applySleep = async (mode: 'off' | 'timer' | 'track', minutes?: number) => {
     try {
@@ -1056,9 +1196,9 @@ function App() {
         sleepMode: mode,
         sleepRemainingMs: mode === 'timer' && minutes ? minutes * 60_000 : 0,
       }));
-      setError('');
+      setSleepError('');
       setSleepSheetOpen(false);
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { setSleepError(errorMessage(failure)); }
   };
 
   const playTrack = async (selected: MobileEntry) => {
@@ -1080,10 +1220,12 @@ function App() {
       if (librarySource === 'local') {
         void native.localGetLibrary().then(setLocalLibrary).catch(() => {});
       }
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { setWorkError(errorMessage(failure)); }
   };
 
   const quickPlayWork = async (target: MobileWork) => {
+    if (quickPlayBusyRef.current) return;
+    quickPlayBusyRef.current = true;
     try {
       const { entries: list } = await fetchWorkEntries(librarySource, target.id);
       const audios = list.filter(e => e.type === 'audio' && e.url && e.extension.toLowerCase() !== '.wma');
@@ -1102,7 +1244,11 @@ function App() {
       }));
       await native.play({ tracks, index: 0, source: librarySource, revision: String(library?.revision ?? 0) });
       if (speed !== 1) await native.control({ action: 'speed', value: speed });
+      if (librarySource === 'local') {
+        void native.localGetLibrary().then(setLocalLibrary).catch(() => {});
+      }
     } catch (failure) { setError(errorMessage(failure)); }
+    finally { quickPlayBusyRef.current = false; }
   };
 
   const openVideo = async (selected: MobileEntry) => {
@@ -1115,23 +1261,24 @@ function App() {
         workId: work.id,
         entryId: selected.id,
       });
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { setWorkError(errorMessage(failure)); }
   };
 
   const control = async (
     action: Parameters<typeof native.control>[0]['action'],
     value?: number,
-  ) => {
+  ): Promise<boolean> => {
     try {
       await native.control({ action, value });
       if (action === 'repeat' && value !== undefined) setPlayback(previous => ({ ...previous, repeatMode: value }));
       if (action === 'shuffle' && value !== undefined) setPlayback(previous => ({ ...previous, shuffle: value !== 0 }));
-    } catch (failure) { setError(errorMessage(failure)); }
+      return true;
+    } catch (failure) { setError(errorMessage(failure)); return false; }
   };
 
   const cyclePlaybackMode = async () => {
     if (shuffleEnabled) {
-      await control('shuffle', 0);
+      if (!(await control('shuffle', 0))) return;
       await control('repeat', 0);
       return;
     }
@@ -1192,13 +1339,20 @@ function App() {
 
   // ---- Local Editing, Playlists & Sync Handlers ----
 
-  const toggleWorkFavorite = async (target: MobileWork) => {
-    if (librarySource !== 'local') return;
+  const toggleWorkFavorite = async (target: MobileWork, source: LibrarySource = librarySource) => {
+    if (source !== 'local' || favInFlightRef.current.has(target.id)) return;
+    favInFlightRef.current.add(target.id);
     try {
       const res = await native.localUpdateWork({ workId: target.id, patch: { favorite: !target.favorite } });
       setLocalLibrary(res.library);
-      if (work?.id === target.id) setWork(res.work);
-    } catch (failure) { setError(errorMessage(failure)); }
+      setWork(prev => (prev?.id === target.id ? res.work : prev));
+    } catch (failure) {
+      const msg = errorMessage(failure);
+      if (screenRef.current === 'work') setWorkError(msg);
+      else setError(msg);
+    } finally {
+      favInFlightRef.current.delete(target.id);
+    }
   };
 
   const saveWorkEdits = async () => {
@@ -1206,7 +1360,7 @@ function App() {
     const targetWorkId = work.id;
     const seq = ++workActionSeqRef.current;
     setWorkSyncing(true);
-    setError('');
+    setWorkError('');
     try {
       const nextTitle = editTitle.trim();
       const prevTitle = (work.manualTitle || work.title || '').trim();
@@ -1225,7 +1379,8 @@ function App() {
         tags: editTags.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
         description: editDesc.trim(),
       };
-      if (nextTitle !== prevTitle) patch.title = nextTitle;
+      const keptTitle = nextTitle === '' && prevTitle !== '';
+      if (nextTitle !== prevTitle && !keptTitle) patch.title = nextTitle;
       if (nextRj.toUpperCase() !== prevRj.toUpperCase()) patch.rjId = nextRj;
       const res = await native.localUpdateWork({ workId: targetWorkId, patch });
       setLocalLibrary(res.library);
@@ -1233,10 +1388,11 @@ function App() {
         setWork(res.work);
         syncEditorFields(res.work);
         setWorkEditorOpen(false);
+        if (keptTitle) showToast('标题不能为空，已保留原标题');
       }
     } catch (failure) {
       if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
-        setError(errorMessage(failure));
+        setWorkError(errorMessage(failure));
       }
     } finally {
       if (seq === workActionSeqRef.current) setWorkSyncing(false);
@@ -1248,7 +1404,7 @@ function App() {
     const targetWorkId = work.id;
     const seq = ++workActionSeqRef.current;
     setWorkSyncing(true);
-    setError('');
+    setWorkError('');
     try {
       const nextRj = editRjId.trim();
       const currentRj = (work.manualRjId || work.rjId || '').trim();
@@ -1276,14 +1432,16 @@ function App() {
       setLocalLibrary(res.library);
       if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
         setWork(res.work);
-        syncEditorFields(res.work);
         if (res.work.metadataStatus === 'missing' || res.work.metadataStatus === 'failed') {
-          setError(res.work.metadataError || '未能从 DLsite 匹配到唯一作品');
+          if (patch.rjId !== undefined && res.work.rjId) setEditRjId(res.work.manualRjId || res.work.rjId);
+          setWorkError(res.work.metadataError || '未能从 DLsite 匹配到唯一作品');
+        } else {
+          syncEditorFields(res.work);
         }
       }
     } catch (failure) {
       if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
-        setError(errorMessage(failure));
+        setWorkError(errorMessage(failure));
       }
     } finally {
       if (seq === workActionSeqRef.current) setWorkSyncing(false);
@@ -1292,12 +1450,16 @@ function App() {
 
   const pickLocalWorkCover = async () => {
     if (!work || librarySource !== 'local') return;
+    const targetWorkId = work.id;
+    const seq = ++workActionSeqRef.current;
     try {
-      const res = await native.localPickCover({ workId: work.id });
+      const res = await native.localPickCover({ workId: targetWorkId });
       setLocalLibrary(res.library);
-      setWork(res.work);
+      if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) setWork(res.work);
     } catch (failure) {
-      if (!/cancel/i.test(String(failure))) setError(errorMessage(failure));
+      if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current && !/cancel/i.test(String(failure))) {
+        setWorkError(errorMessage(failure));
+      }
     }
   };
 
@@ -1312,6 +1474,14 @@ function App() {
     try {
       const result = await native.localBatchSyncMetadata({ workIds, force: Boolean(workIds?.length) });
       setLocalLibrary(result.library);
+      const openWorkId = activeWorkIdRef.current;
+      if (openWorkId) {
+        const refreshed = result.library.works.find(item => item.id === openWorkId);
+        if (refreshed) {
+          setWork(refreshed);
+          if (!workEditorOpenRef.current) syncEditorFields(refreshed);
+        }
+      }
       const failures = Array.isArray(result.failures)
         ? result.failures
           .filter(item => item && (item.title || item.error))
@@ -1339,19 +1509,21 @@ function App() {
   };
 
   const handleBulkFavorite = async (fav: boolean) => {
-    if (librarySource !== 'local' || selectedWorkIds.size === 0) return;
+    if (librarySource !== 'local' || selectedWorkIds.size === 0 || busy) return;
     setBusy(true);
+    let latest: LibraryResponse | null = null;
     try {
-      let latest: LibraryResponse | null = null;
       for (const id of selectedWorkIds) {
         const res = await native.localUpdateWork({ workId: id, patch: { favorite: fav } });
         latest = res.library;
       }
-      if (latest) setLocalLibrary(latest);
       setSelectMode(false);
       setSelectedWorkIds(new Set());
     } catch (failure) { setError(errorMessage(failure)); }
-    finally { setBusy(false); }
+    finally {
+      if (latest) setLocalLibrary(latest);
+      setBusy(false);
+    }
   };
 
   const [toastMessage, setToastMessage] = useState('');
@@ -1379,22 +1551,29 @@ function App() {
   const handlePlaylistSheetToggle = async (playlistId: string, included: boolean) => {
     if (!playlistSheetTarget) return;
     setBusy(true);
+    setPlaylistError('');
+    let latest: LibraryResponse | null = null;
     try {
-      const next = librarySource === 'local'
-        ? (included && playlistSheetTarget.length === 1
-          ? await native.localRemoveWorkFromPlaylist({ playlistId, workId: playlistSheetTarget[0] })
-          : await native.localAddWorkToPlaylist({ playlistId, workIds: playlistSheetTarget }))
-        : (included && playlistSheetTarget.length === 1
-          ? await native.lanRemoveWorkFromPlaylist({ playlistId, workId: playlistSheetTarget[0] })
-          : await native.lanAddWorkToPlaylist({ playlistId, workIds: playlistSheetTarget }));
-      applyPlaylistLibrary(next);
-    } catch (failure) { setError(errorMessage(failure)); }
-    finally { setBusy(false); }
+      const removeFn = librarySource === 'local' ? native.localRemoveWorkFromPlaylist : native.lanRemoveWorkFromPlaylist;
+      const addFn = librarySource === 'local' ? native.localAddWorkToPlaylist : native.lanAddWorkToPlaylist;
+      if (included) {
+        for (const wid of playlistSheetTarget) {
+          latest = await removeFn({ playlistId, workId: wid });
+        }
+      } else {
+        latest = await addFn({ playlistId, workIds: playlistSheetTarget });
+      }
+    } catch (failure) { setPlaylistError(errorMessage(failure)); }
+    finally {
+      if (latest) applyPlaylistLibrary(latest);
+      setBusy(false);
+    }
   };
 
   const handlePlaylistSheetCreate = async (name: string): Promise<boolean> => {
     if (!playlistSheetTarget) return false;
     setBusy(true);
+    setPlaylistError('');
     try {
       const prevIds = new Set((library?.playlists ?? []).map(p => p.id));
       const normalized = name.normalize('NFC').trim().replace(/\s+/g, ' ').toLocaleLowerCase('zh-CN');
@@ -1413,14 +1592,16 @@ function App() {
       }
       return true;
     } catch (failure) {
-      setError(errorMessage(failure));
+      setPlaylistError(errorMessage(failure));
       return false;
     } finally { setBusy(false); }
   };
 
   const createDrawerPlaylist = async () => {
     const trimmed = newPlaylistName.trim();
-    if (!trimmed) return;
+    if (!trimmed || busy) return;
+    setBusy(true);
+    setPlaylistError('');
     try {
       const next = librarySource === 'local'
         ? await native.localCreatePlaylist({ name: trimmed })
@@ -1428,12 +1609,15 @@ function App() {
       applyPlaylistLibrary(next);
       setNewPlaylistName('');
       showToast(`已创建：${trimmed}`);
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { setPlaylistError(errorMessage(failure)); }
+    finally { setBusy(false); }
   };
 
   const commitRenamePlaylist = async () => {
     const trimmed = renamingPlaylistValue.trim();
-    if (!renamingPlaylistId || !trimmed) return;
+    if (!renamingPlaylistId || !trimmed || busy) return;
+    setBusy(true);
+    setPlaylistError('');
     try {
       const next = librarySource === 'local'
         ? await native.localRenamePlaylist({ playlistId: renamingPlaylistId, name: trimmed })
@@ -1441,17 +1625,23 @@ function App() {
       applyPlaylistLibrary(next);
       setRenamingPlaylistId(null);
       setRenamingPlaylistValue('');
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { setPlaylistError(errorMessage(failure)); }
+    finally { setBusy(false); }
   };
 
   const deleteDrawerPlaylist = async (playlistId: string) => {
+    if (busy) return;
+    setBusy(true);
+    setPlaylistError('');
     try {
       const next = librarySource === 'local'
         ? await native.localDeletePlaylist({ playlistId })
         : await native.lanDeletePlaylist({ playlistId });
       applyPlaylistLibrary(next);
+      setConfirmDeleteDrawerPlaylistId(null);
       showToast('已删除播放列表');
-    } catch (failure) { setError(errorMessage(failure)); }
+    } catch (failure) { setPlaylistError(errorMessage(failure)); }
+    finally { setBusy(false); }
   };
 
   const updateLocalSetting = async (patch: Partial<LocalSettings>) => {
@@ -1598,6 +1788,23 @@ function App() {
       .sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
     return recent[0] ?? null;
   }, [library, shelf, query, libraryFilter, formatFilter, selectMode]);
+
+  const activePlaybackRevision = (activePlaybackSource === 'local' ? localLibrary : lanLibrary)?.revision ?? library?.revision ?? 0;
+
+  useEffect(() => {
+    if (!selectMode) return;
+    const visibleIds = new Set(filteredWorks.map(item => item.id));
+    setSelectedWorkIds(prev => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleIds.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selectMode, filteredWorks]);
 
   const currentPlayerWork = useMemo(() => {
     if (!playback.workId) return null;
@@ -1756,7 +1963,7 @@ function App() {
                 </div>
               )}
             </form>
-            <button ref={playlistTrigger} className="playlist-trigger" aria-label="浏览播放列表" title="浏览播放列表" aria-expanded={playlistDrawerOpen} onClick={() => setPlaylistDrawerOpen(true)}>
+            <button ref={playlistTrigger} className="playlist-trigger" aria-label="浏览播放列表" title="浏览播放列表" aria-expanded={playlistDrawerOpen} onClick={() => { setPlaylistError(''); setPlaylistDrawerOpen(true); }}>
               <ListMusic size={22} />
             </button>
           </header>
@@ -1800,7 +2007,7 @@ function App() {
             </div>
           </div>
 
-          {(batchSyncing || batchSummary) && (
+          {librarySource === 'local' && (batchSyncing || batchSummary) && (
             <div className={`batch-banner ${!batchSyncing && batchFailures.length > 0 ? 'has-failures' : ''}`} role={!batchSyncing && batchFailures.length > 0 ? 'alert' : 'status'}>
               {batchSyncing ? (
                 <div className="batch-progress-row">
@@ -1914,7 +2121,7 @@ function App() {
                   <LongPressButton
                     className={`work-card ${selectMode && picked ? 'selected' : ''}`}
                     key={item.id}
-                    onLongPress={() => { if (!selectMode) setPlaylistSheetTarget([item.id]); }}
+                    onLongPress={() => { if (!selectMode) { setPlaylistError(''); setPlaylistSheetTarget([item.id]); } }}
                     onClick={() => {
                       if (selectMode) { toggleWorkSelection(item.id); return; }
                       if (query.trim()) recordRecentSearch(query);
@@ -1944,7 +2151,7 @@ function App() {
                   <LongPressButton
                     key={item.id}
                     className={`work-list-row ${selectMode && picked ? 'selected' : ''}`}
-                    onLongPress={() => { if (!selectMode) setPlaylistSheetTarget([item.id]); }}
+                    onLongPress={() => { if (!selectMode) { setPlaylistError(''); setPlaylistSheetTarget([item.id]); } }}
                     onClick={() => {
                       if (selectMode) { toggleWorkSelection(item.id); return; }
                       if (query.trim()) recordRecentSearch(query);
@@ -2149,8 +2356,22 @@ function App() {
               </div>
               <div className="setting-row">
                 <span>元数据本地缓存</span>
-                <button type="button" className="icon-chip-btn" aria-label="清空元数据缓存" title="清空元数据缓存" onClick={() => void native.localClearMetadataCache()}>
-                  <Trash2 size={17} />
+                <button
+                  type="button"
+                  className="icon-chip-btn"
+                  aria-label="清空元数据缓存"
+                  title="清空元数据缓存"
+                  disabled={clearingCache}
+                  onClick={() => {
+                    if (clearingCache) return;
+                    setClearingCache(true);
+                    void native.localClearMetadataCache()
+                      .then(() => { setError(''); showToast('已清空元数据缓存'); })
+                      .catch(failure => setError(errorMessage(failure)))
+                      .finally(() => setClearingCache(false));
+                  }}
+                >
+                  {clearingCache ? <LoaderCircle size={17} className="spin" /> : <Trash2 size={17} />}
                 </button>
               </div>
             </section>
@@ -2228,11 +2449,11 @@ function App() {
                       <Heart size={19} fill={work.favorite ? 'currentColor' : 'none'} />
                     </button>
                   )}
-                  <button type="button" className="work-action-btn" aria-label="加入播放列表" title="加入播放列表" onClick={() => setPlaylistSheetTarget([work.id])}>
+                  <button type="button" className="work-action-btn" aria-label="加入播放列表" title="加入播放列表" onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([work.id]); }}>
                     <ListPlus size={19} />
                   </button>
                   {librarySource === 'local' && (
-                    <button type="button" className="work-action-btn" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
+                    <button type="button" className="work-action-btn" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { setWorkError(''); syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
                       <Pencil size={18} />
                     </button>
                   )}
@@ -2245,7 +2466,7 @@ function App() {
                       onClick={() => {
                         const code = work.rjId!.trim().toUpperCase();
                         const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
-                        if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setError(errorMessage(e)));
+                        if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setWorkError(errorMessage(e)));
                         else window.open(url, '_blank', 'noopener,noreferrer');
                       }}
                     >
@@ -2282,7 +2503,7 @@ function App() {
                 {workEditorOpen && librarySource === 'local' && (
                   <div className="work-editor-card">
                     <div className="work-editor-rj-row">
-                      <input type="text" value={editRjId} onChange={e => setEditRjId(e.target.value)} placeholder="RJ / BJ / VJ 编号" />
+                      <input type="text" value={editRjId} onChange={e => { setEditRjId(e.target.value); setWorkError(''); }} placeholder="RJ / BJ / VJ 编号" />
                       <button type="button" className="icon-chip-btn active" aria-label="从 DLsite 匹配" title="从 DLsite 匹配" disabled={workSyncing} onClick={() => void syncSingleWork()}>
                         {workSyncing ? <LoaderCircle size={17} className="spin" /> : <Sparkles size={17} />}
                       </button>
@@ -2293,15 +2514,15 @@ function App() {
                     <input type="text" value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="标签（逗号分隔）" />
                     <textarea rows={3} value={editDesc} onChange={e => setEditDesc(e.target.value)} placeholder="作品简介" />
                     <div className="work-editor-actions">
-                      <button type="button" className="icon-chip-btn" aria-label="取消编辑" disabled={workSyncing} onClick={() => setWorkEditorOpen(false)}>
+                      <button type="button" className="icon-chip-btn" aria-label="取消编辑" disabled={workSyncing} onClick={() => { setWorkError(''); setWorkEditorOpen(false); }}>
                         <X size={17} />
                       </button>
                       <button type="button" className="icon-chip-btn active" aria-label="保存修改" disabled={workSyncing} onClick={() => void saveWorkEdits()}>
                         <Check size={17} />
                       </button>
                     </div>
-                    {(error || ((work.metadataStatus === 'failed' || work.metadataStatus === 'missing') && work.metadataError)) && (
-                      <p className="error-box" role="alert">{error || work.metadataError}</p>
+                    {(workError || ((work.metadataStatus === 'failed' || work.metadataStatus === 'missing') && work.metadataError)) && (
+                      <p className="error-box" role="alert">{workError || work.metadataError}</p>
                     )}
                   </div>
                 )}
@@ -2318,8 +2539,8 @@ function App() {
                     <button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button>
                   </div>
                 )}
-                {!workEditorOpen && (error || ((work.metadataStatus === 'failed' || work.metadataStatus === 'missing') && work.metadataError)) && (
-                  <p className="error-box" role="alert">{error || work.metadataError}</p>
+                {!workEditorOpen && (workError || ((work.metadataStatus === 'failed' || work.metadataStatus === 'missing') && work.metadataError)) && (
+                  <p className="error-box" role="alert">{workError || work.metadataError}</p>
                 )}
                 {entries.length ? (workTab === 'images' && imageEntries.length > 0 ? (
                   <div className="work-image-grid">
@@ -2330,7 +2551,7 @@ function App() {
                       </button>
                     ))}
                   </div>
-                ) : <div className="track-tree">{renderTree()}</div>) : !error && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}
+                ) : <div className="track-tree">{renderTree()}</div>) : !workError && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}
               </section>
             </>
           )}
@@ -2343,7 +2564,7 @@ function App() {
             <button className="icon-button" aria-label="收起播放器" onClick={() => { setSubtitleOpen(false); setScreen(playerReturnScreen); }}><ChevronDown size={26} /></button>
             <span>正在播放</span>
             {currentPlayerWork && activePlaybackSource === 'local' ? (
-              <button type="button" className="icon-button" aria-label={currentPlayerWork.favorite ? '取消收藏' : '收藏'} title={currentPlayerWork.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(currentPlayerWork)}>
+              <button type="button" className="icon-button" aria-label={currentPlayerWork.favorite ? '取消收藏' : '收藏'} title={currentPlayerWork.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(currentPlayerWork, activePlaybackSource)}>
                 <Heart size={20} fill={currentPlayerWork.favorite ? 'currentColor' : 'none'} />
               </button>
             ) : <div className="subbar-spacer" />}
@@ -2358,11 +2579,18 @@ function App() {
                 loading={subtitleListLoading || subtitleContentLoading}
                 error={subtitleError}
                 positionMs={seekPosition ?? playback.positionMs}
-                onSelectSubtitle={id => setSelectedSubtitleId(id)}
+                onSelectSubtitle={id => {
+                  if (id !== selectedSubtitleId) setSubtitleContent(null);
+                  setSelectedSubtitleId(id);
+                }}
                 onRetry={() => {
-                  if (playback.workId && playback.entryId) subtitleListCache.current.delete(`${activePlaybackSource}:${playback.workId}:${playback.entryId}`);
-                  if (playback.workId && selectedSubtitleId) subtitleContentCache.current.delete(`${activePlaybackSource}:${playback.workId}:${selectedSubtitleId}`);
-                  setSubtitleReloadKey(key => key + 1);
+                  if (!selectedSubtitleId) {
+                    if (playback.workId && playback.entryId) subtitleListCache.current.delete(`${activePlaybackSource}:${playback.workId}:${playback.entryId}`);
+                    setSubtitleListReloadKey(key => key + 1);
+                  } else {
+                    if (playback.workId) subtitleContentCache.current.delete(`${activePlaybackSource}:${playback.workId}:${selectedSubtitleId}`);
+                    setSubtitleContentReloadKey(key => key + 1);
+                  }
                 }}
                 onSeek={ms => {
                   void control('seek', ms);
@@ -2374,10 +2602,10 @@ function App() {
               <>
                 <button className="art-seek" aria-label="后退十五秒" onClick={() => control('seek', Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
                 <button type="button" className="player-cover-trigger" aria-label="查看滚动字幕" onClick={() => setSubtitleOpen(true)}>
-                  <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
+                  <Cover path={playback.coverPath} title={playback.title} revision={activePlaybackRevision} />
                   {trackSubtitles.some(item => item.matched) && <span className="cover-subtitle-badge">字幕</span>}
                 </button>
-                <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
+                <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.durationMs > 0 ? Math.min(playback.durationMs, playback.positionMs + 15000) : playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
               </>
             )}
           </div>
@@ -2386,8 +2614,8 @@ function App() {
             <MarqueeText as="h1" text={playback.title || '尚未播放'} />
             {currentPlayerWork && (currentPlayerWork.circle || currentPlayerWork.cvs?.length > 0) ? (
               <div className="player-credits" aria-label="作品社团与声优">
-                {currentPlayerWork.circle && <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', currentPlayerWork.circle)} aria-label={`按社团筛选：${currentPlayerWork.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{currentPlayerWork.circle}</span></button>}
-                {currentPlayerWork.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}
+                {currentPlayerWork.circle && <button type="button" className="credit-chip circle" onClick={() => filterLibrary('circle', currentPlayerWork.circle, activePlaybackSource)} aria-label={`按社团筛选：${currentPlayerWork.circle}`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{currentPlayerWork.circle}</span></button>}
+                {currentPlayerWork.cvs?.map(cv => <button key={cv} type="button" className="credit-chip cv" onClick={() => filterLibrary('cv', cv, activePlaybackSource)} aria-label={`按声优筛选：${cv}`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></button>)}
               </div>
             ) : playback.artist ? <MarqueeText as="p" text={playback.artist} /> : <p />}
           </div>
@@ -2401,10 +2629,23 @@ function App() {
               aria-label="播放进度"
               min="0"
               max={Math.max(1, playback.durationMs)}
-              value={seekPosition ?? playback.positionMs}
+              value={Math.max(0, Math.min(Math.max(1, playback.durationMs), seekPosition ?? playback.positionMs))}
               onChange={event => setSeekPosition(Number(event.target.value))}
-              onPointerUp={event => { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); }}
-              onKeyUp={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) { control('seek', Number(event.currentTarget.value)); setSeekPosition(null); } }}
+              onPointerCancel={() => setSeekPosition(null)}
+              onPointerUp={event => {
+                const nextMs = Math.max(0, Math.min(Math.max(1, playback.durationMs), Number(event.currentTarget.value)));
+                void control('seek', nextMs);
+                setPlayback(previous => ({ ...previous, positionMs: nextMs }));
+                setSeekPosition(null);
+              }}
+              onKeyUp={event => {
+                if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
+                  const nextMs = Math.max(0, Math.min(Math.max(1, playback.durationMs), Number(event.currentTarget.value)));
+                  void control('seek', nextMs);
+                  setPlayback(previous => ({ ...previous, positionMs: nextMs }));
+                  setSeekPosition(null);
+                }
+              }}
             />
             <div><span>{formatTime(seekPosition ?? playback.positionMs)}</span><span>{formatTime(playback.durationMs)}</span></div>
           </div>
@@ -2458,7 +2699,7 @@ function App() {
               type="button"
               className={`player-sleep-btn ${sleepMode !== 'off' ? 'active' : ''}`}
               aria-label={sleepAriaLabel}
-              onClick={() => setSleepSheetOpen(true)}
+              onClick={() => { setSleepError(''); setSleepSheetOpen(true); }}
             >
               <Moon size={14} /><span>{sleepLabel}</span>
             </button>
@@ -2472,19 +2713,19 @@ function App() {
 
       {selectMode && screen === 'library' && (
         <div className="multiselect-bar" role="toolbar" aria-label="批量操作">
-          <button type="button" aria-label="全选当前列表" title="全选" onClick={() => setSelectedWorkIds(new Set(filteredWorks.map(w => w.id)))}>
+          <button type="button" aria-label="全选当前列表" title="全选" disabled={busy || batchSyncing} onClick={() => setSelectedWorkIds(new Set(filteredWorks.map(w => w.id)))}>
             <CheckCheck size={19} />
           </button>
           <button type="button" aria-label="批量收藏" title="批量收藏" disabled={selectedWorkIds.size === 0 || busy} onClick={() => void handleBulkFavorite(true)}>
             <Heart size={19} fill="currentColor" />
           </button>
-          <button type="button" aria-label="批量加入播放列表" title="批量加入播放列表" disabled={selectedWorkIds.size === 0 || busy} onClick={() => setPlaylistSheetTarget([...selectedWorkIds])}>
+          <button type="button" aria-label="批量加入播放列表" title="批量加入播放列表" disabled={selectedWorkIds.size === 0 || busy} onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([...selectedWorkIds]); }}>
             <ListPlus size={19} />
           </button>
-          <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds])}>
+          <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || busy || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds])}>
             <Sparkles size={19} />
           </button>
-          <button type="button" aria-label="退出多选" title="取消" onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); }}>
+          <button type="button" aria-label="退出多选" title="取消" disabled={busy} onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); }}>
             <X size={19} />
           </button>
         </div>
@@ -2514,13 +2755,15 @@ function App() {
           </button>
         </div>
       ) : (
-        <button className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} onClick={openPlayer}>
-          <Cover path={playback.coverPath} title={playback.title} revision={library?.revision} />
-          <span className="mini-info"><MarqueeText as="strong" text={playback.title} /><small>{playback.artist}</small></span>
-          <span className="mini-control" onClick={event => { event.stopPropagation(); control(playback.playing ? 'pause' : 'play'); }}>
+        <div className={`mini-player ${screen === 'work' ? 'in-work' : ''}`} role="group" aria-label="音频播放">
+          <button type="button" className="mini-player-main" onClick={openPlayer} aria-label="展开播放器">
+            <Cover path={playback.coverPath} title={playback.title} revision={activePlaybackRevision} />
+            <span className="mini-info"><MarqueeText as="strong" text={playback.title} /><small>{playback.artist}</small></span>
+          </button>
+          <button type="button" className="mini-control" aria-label={playback.playing ? '暂停' : '播放'} onClick={() => void control(playback.playing ? 'pause' : 'play')}>
             {playback.playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
-          </span>
-        </button>
+          </button>
+        </div>
       ))}
 
       {(screen === 'library' || screen === 'sources' || (screen === 'settings' && canReturnLibrary)) && !selectMode && (
@@ -2538,18 +2781,19 @@ function App() {
 
       {playlistDrawerOpen && screen === 'library' && (
         <div className="playlist-layer">
-          <button className="playlist-backdrop" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)} />
+          <button className="playlist-backdrop" aria-label="关闭播放列表" onClick={() => { setPlaylistError(''); setNewPlaylistName(''); setRenamingPlaylistId(null); setRenamingPlaylistValue(''); setConfirmDeleteDrawerPlaylistId(null); setPlaylistDrawerOpen(false); }} />
           <aside ref={playlistDrawer} className="playlist-drawer" role="dialog" aria-modal="true" aria-label="播放列表">
             <header>
               <div><ListMusic size={20} /><h2>播放列表</h2></div>
               <div className="drawer-header-actions">
-                <button type="button" className="icon-button" aria-label={librarySource === 'local' ? '切换为电脑局域网' : '切换为本地存储'} title={librarySource === 'local' ? '切换电脑局域网' : '切换本地存储'} onClick={() => { setPlaylistDrawerOpen(false); switchSource(librarySource === 'local' ? 'lan' : 'local'); }}>
+                <button type="button" className="icon-button" aria-label={librarySource === 'local' ? '切换为电脑局域网' : '切换为本地存储'} title={librarySource === 'local' ? '切换电脑局域网' : '切换本地存储'} onClick={() => { setPlaylistError(''); setNewPlaylistName(''); setRenamingPlaylistId(null); setRenamingPlaylistValue(''); setConfirmDeleteDrawerPlaylistId(null); setPlaylistDrawerOpen(false); switchSource(librarySource === 'local' ? 'lan' : 'local'); }}>
                   {librarySource === 'local' ? <Smartphone size={19} /> : <Wifi size={19} />}
                 </button>
-                <button ref={playlistClose} className="icon-button" aria-label="关闭播放列表" onClick={() => setPlaylistDrawerOpen(false)}><X size={22} /></button>
+                <button ref={playlistClose} className="icon-button" aria-label="关闭播放列表" onClick={() => { setPlaylistError(''); setNewPlaylistName(''); setRenamingPlaylistId(null); setRenamingPlaylistValue(''); setConfirmDeleteDrawerPlaylistId(null); setPlaylistDrawerOpen(false); }}><X size={22} /></button>
               </div>
             </header>
             <div className="playlist-drawer-content">
+              {playlistError && <p className="error-box" role="alert">{playlistError}</p>}
               <button className={`playlist-item ${shelf === 'all' ? 'selected' : ''}`} onClick={() => selectShelf('all')}>
                 <Disc3 size={19} /><span>全部作品</span><small>{library?.works.length ?? 0}</small>{shelf === 'all' && <Check size={17} />}
               </button>
@@ -2568,16 +2812,16 @@ function App() {
               <h3>我的播放列表</h3>
               <div className="drawer-playlist-create">
                 <input type="text" value={newPlaylistName} onChange={e => setNewPlaylistName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void createDrawerPlaylist(); }} placeholder="新建列表" maxLength={64} />
-                <button type="button" aria-label="创建播放列表" disabled={!newPlaylistName.trim()} onClick={() => void createDrawerPlaylist()}><Plus size={17} /></button>
+                <button type="button" aria-label="创建播放列表" disabled={busy || !newPlaylistName.trim()} onClick={() => void createDrawerPlaylist()}><Plus size={17} /></button>
               </div>
 
               {library?.playlists.length ? library.playlists.map(list => (
                 <div key={list.id} className="drawer-playlist-row">
                   {renamingPlaylistId === list.id ? (
                     <div className="drawer-playlist-rename">
-                      <input type="text" value={renamingPlaylistValue} onChange={e => setRenamingPlaylistValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void commitRenamePlaylist(); }} maxLength={64} />
-                      <button type="button" aria-label="确认重命名" onClick={() => void commitRenamePlaylist()}><Check size={16} /></button>
-                      <button type="button" aria-label="取消重命名" onClick={() => setRenamingPlaylistId(null)}><X size={16} /></button>
+                      <input type="text" value={renamingPlaylistValue} onChange={e => setRenamingPlaylistValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void commitRenamePlaylist(); else if (e.key === 'Escape') { e.stopPropagation(); setRenamingPlaylistId(null); setRenamingPlaylistValue(''); } }} maxLength={64} />
+                      <button type="button" aria-label="确认重命名" disabled={busy || !renamingPlaylistValue.trim()} onClick={() => void commitRenamePlaylist()}><Check size={16} /></button>
+                      <button type="button" aria-label="取消重命名" disabled={busy} onClick={() => { setRenamingPlaylistId(null); setRenamingPlaylistValue(''); }}><X size={16} /></button>
                     </div>
                   ) : (
                     <>
@@ -2585,12 +2829,25 @@ function App() {
                         <ListMusic size={19} /><span>{list.name}</span><small>{list.workIds.length}</small>{shelf === list.id && <Check size={17} />}
                       </button>
                       <div className="drawer-playlist-ops">
-                        <button type="button" className="icon-button" aria-label={`重命名 ${list.name}`} onClick={() => { setRenamingPlaylistId(list.id); setRenamingPlaylistValue(list.name); }}>
-                          <Pencil size={15} />
-                        </button>
-                        <button type="button" className="icon-button" aria-label={`删除 ${list.name}`} onClick={() => void deleteDrawerPlaylist(list.id)}>
-                          <Trash2 size={15} />
-                        </button>
+                        {confirmDeleteDrawerPlaylistId === list.id ? (
+                          <>
+                            <button type="button" className="icon-button playlist-delete-confirm" aria-label={`确认删除 ${list.name}`} disabled={busy} onClick={() => void deleteDrawerPlaylist(list.id)}>
+                              <Check size={15} />
+                            </button>
+                            <button type="button" className="icon-button" aria-label="取消删除" disabled={busy} onClick={() => setConfirmDeleteDrawerPlaylistId(null)}>
+                              <X size={15} />
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button type="button" className="icon-button" aria-label={`重命名 ${list.name}`} disabled={busy} onClick={() => { setConfirmDeleteDrawerPlaylistId(null); setRenamingPlaylistId(list.id); setRenamingPlaylistValue(list.name); }}>
+                              <Pencil size={15} />
+                            </button>
+                            <button type="button" className="icon-button" aria-label={`删除 ${list.name}`} disabled={busy} onClick={() => setConfirmDeleteDrawerPlaylistId(list.id)}>
+                              <Trash2 size={15} />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </>
                   )}
@@ -2608,8 +2865,8 @@ function App() {
         customMinutes={sleepCustomMinutes}
         onCustomMinutesChange={setSleepCustomMinutes}
         onSelect={(mode, minutes) => void applySleep(mode, minutes)}
-        onClose={() => setSleepSheetOpen(false)}
-        error={error}
+        onClose={() => { setSleepError(''); setSleepSheetOpen(false); }}
+        error={sleepError}
       />
 
       <PlaylistSheet
@@ -2617,10 +2874,11 @@ function App() {
         playlists={library?.playlists ?? []}
         targetWorkIds={playlistSheetTarget ?? []}
         busy={busy}
+        error={playlistError}
         onTogglePlaylist={(pid, inc) => void handlePlaylistSheetToggle(pid, inc)}
         onCreatePlaylist={name => handlePlaylistSheetCreate(name)}
         onDeletePlaylist={pid => void deleteDrawerPlaylist(pid)}
-        onClose={() => setPlaylistSheetTarget(null)}
+        onClose={() => { setPlaylistError(''); setPlaylistSheetTarget(null); }}
       />
 
       {toastMessage && <div className="mobile-toast" role="status" aria-live="polite">{toastMessage}</div>}
@@ -2645,8 +2903,13 @@ function App() {
         state={updateState}
         actionError={updateSheetError}
         onStart={() => {
+          if (updateActionInFlightRef.current) return;
+          updateActionInFlightRef.current = true;
           setUpdateSheetError('');
-          void native.startUpdate().then(setUpdateState).catch(failure => setUpdateSheetError(errorMessage(failure)));
+          void native.startUpdate()
+            .then(setUpdateState)
+            .catch(failure => setUpdateSheetError(errorMessage(failure)))
+            .finally(() => { updateActionInFlightRef.current = false; });
         }}
         onCancel={() => {
           setUpdateSheetError('');

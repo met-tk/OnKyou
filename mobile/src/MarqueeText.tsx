@@ -40,6 +40,7 @@ function MarqueeText({ text, as = 'span', className = '' }: MarqueeTextProps) {
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(update);
     observer.observe(box);
+    observer.observe(measure);
     return () => observer.disconnect();
   }, [text]);
 

@@ -7,6 +7,7 @@ interface PlaylistSheetProps {
   playlists: MobilePlaylist[];
   targetWorkIds: string[];
   busy: boolean;
+  error?: string;
   onTogglePlaylist: (playlistId: string, included: boolean) => void;
   onCreatePlaylist: (name: string) => Promise<boolean> | boolean | void;
   onDeletePlaylist: (playlistId: string) => void;
@@ -18,6 +19,7 @@ export default function PlaylistSheet({
   playlists,
   targetWorkIds,
   busy,
+  error = '',
   onTogglePlaylist,
   onCreatePlaylist,
   onDeletePlaylist,
@@ -26,7 +28,10 @@ export default function PlaylistSheet({
   const [newName, setNewName] = useState('');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   useEffect(() => {
-    if (!open) setConfirmDeleteId(null);
+    if (!open) {
+      setConfirmDeleteId(null);
+      setNewName('');
+    }
   }, [open]);
   if (!open) return null;
 
@@ -72,6 +77,7 @@ export default function PlaylistSheet({
               <Plus size={18} />
             </button>
           </div>
+          {error && <p className="error-box" role="alert">{error}</p>}
           <div className="playlist-pick-list">
             {playlists.length ? playlists.map(list => {
               const included = isSingle

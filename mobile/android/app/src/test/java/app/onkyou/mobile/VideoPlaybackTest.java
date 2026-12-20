@@ -26,8 +26,8 @@ public class VideoPlaybackTest {
         assertThrows(IllegalArgumentException.class, () -> VideoSource.fromRequest(path, "lan", "other", ""));
         assertThrows(IllegalArgumentException.class, () -> VideoSource.fromRequest(path, "lan", "", "other"));
         for (String invalid : new String[]{"file:///x", "content://files/1", "https://other" + path,
-                "/v1/works/a/tracks/b", path + "?token=1", path + "/../x", "local://video/x/a/b", ""}) {
-            assertThrows(IllegalArgumentException.class, () -> VideoSource.fromRequest(invalid, "", "", ""));
+                "/v1/works/a/tracks/b", path + "?token=1", path + "/../x", "local://video/x/a/b", "", null}) {
+            assertThrows(IllegalArgumentException.class, () -> VideoSource.fromRequest(invalid, null, null, null));
         }
     }
 

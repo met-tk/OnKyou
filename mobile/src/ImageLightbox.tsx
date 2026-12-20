@@ -18,12 +18,24 @@ function ImageLightbox({ images, index, revision, onChangeIndex, onClose }: Imag
   const [error, setError] = useState('');
   const [reloadKey, setReloadKey] = useState(0);
   const [zoomed, setZoomed] = useState(false);
-  const touchStartX = useRef<number | null>(null);
-  const lastTapAt = useRef(0);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const lastTapRef = useRef<{ at: number; x: number; y: number }>({ at: 0, x: 0, y: 0 });
 
   useEffect(() => {
     setZoomed(false);
-  }, [index]);
+    if (stageRef.current) {
+      stageRef.current.scrollLeft = 0;
+      stageRef.current.scrollTop = 0;
+    }
+  }, [index, current?.id]);
+
+  useEffect(() => {
+    if (!zoomed && stageRef.current) {
+      stageRef.current.scrollLeft = 0;
+      stageRef.current.scrollTop = 0;
+    }
+  }, [zoomed]);
 
   useEffect(() => {
     if (!current?.url) {
@@ -72,14 +84,15 @@ function ImageLightbox({ images, index, revision, onChangeIndex, onClose }: Imag
   const hasPrev = index > 0;
   const hasNext = index < images.length - 1;
 
-  const handleImageTap = () => {
+  const handleImageTap = (event: React.MouseEvent<HTMLDivElement>) => {
     const now = Date.now();
-    if (now - lastTapAt.current < 320) {
+    const prev = lastTapRef.current;
+    if (now - prev.at < 320 && Math.hypot(event.clientX - prev.x, event.clientY - prev.y) < 36) {
       setZoomed(value => !value);
-      lastTapAt.current = 0;
+      lastTapRef.current = { at: 0, x: 0, y: 0 };
       return;
     }
-    lastTapAt.current = now;
+    lastTapRef.current = { at: now, x: event.clientX, y: event.clientY };
   };
 
   return (
@@ -104,20 +117,25 @@ function ImageLightbox({ images, index, revision, onChangeIndex, onClose }: Imag
       </header>
 
       <div
+        ref={stageRef}
         className={`lightbox-stage ${zoomed ? 'is-zoomed' : ''}`}
         onTouchStart={event => {
           if (zoomed || event.touches.length !== 1) {
-            touchStartX.current = null;
+            touchStartRef.current = null;
             return;
           }
-          touchStartX.current = event.touches[0].clientX;
+          touchStartRef.current = { x: event.touches[0].clientX, y: event.touches[0].clientY };
         }}
+        onTouchCancel={() => { touchStartRef.current = null; }}
         onTouchEnd={event => {
-          if (zoomed || touchStartX.current === null || event.changedTouches.length !== 1) return;
-          const delta = event.changedTouches[0].clientX - touchStartX.current;
-          touchStartX.current = null;
-          if (delta > 56 && hasPrev) onChangeIndex(index - 1);
-          else if (delta < -56 && hasNext) onChangeIndex(index + 1);
+          const start = touchStartRef.current;
+          touchStartRef.current = null;
+          if (zoomed || !start || event.changedTouches.length !== 1) return;
+          const dx = event.changedTouches[0].clientX - start.x;
+          const dy = event.changedTouches[0].clientY - start.y;
+          if (Math.abs(dy) > Math.abs(dx)) return;
+          if (dx > 56 && hasPrev) onChangeIndex(index - 1);
+          else if (dx < -56 && hasNext) onChangeIndex(index + 1);
         }}
       >
         {loading && (
@@ -136,7 +154,14 @@ function ImageLightbox({ images, index, revision, onChangeIndex, onClose }: Imag
         )}
         {!loading && !error && source && (
           <div className={`lightbox-canvas ${zoomed ? 'is-zoomed' : ''}`} onClick={handleImageTap}>
-            <img src={source} alt={current.name} />
+            <img
+              src={source}
+              alt={current.name}
+              onError={() => {
+                setSource(null);
+                setError('图片解码失败或已无法读取。');
+              }}
+            />
           </div>
         )}
 

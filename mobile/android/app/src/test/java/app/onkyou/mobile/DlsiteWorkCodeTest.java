@@ -811,4 +811,343 @@ public class DlsiteWorkCodeTest {
         assertTrue("空搜索响应应报错而非吞掉异常: " + emptySearchErr.getMessage(),
                 emptySearchErr.getMessage().contains("空响应"));
     }
+
+    @Test
+    public void sevenDigitCodesPadLeadingZeroAcrossExtractManualFolderAndLookup() throws Exception {
+        assertEquals("RJ01050727", DlsiteMetadataClient.extractWorkCode("RJ1050727"));
+        assertEquals("RJ01084753", DlsiteMetadataClient.extractWorkCode("RJ1084753"));
+        assertEquals("RJ01174121", DlsiteMetadataClient.extractWorkCode("RJ1174121"));
+        assertEquals("RJ01339555", DlsiteMetadataClient.extractWorkCode("RJ1339555"));
+        assertEquals("BJ01050727", DlsiteMetadataClient.extractWorkCode("bj1050727"));
+        assertEquals("VJ01050727", DlsiteMetadataClient.extractWorkCode("vj1050727"));
+
+        assertEquals("RJ01050727", DlsiteMetadataClient.parseManualWorkCode("RJ1050727"));
+        assertEquals("BJ01050727", DlsiteMetadataClient.parseManualWorkCode("[bj1050727]"));
+        assertEquals("VJ01050727", DlsiteMetadataClient.parseManualWorkCode("（VJ1050727）"));
+
+        LocalLibraryStore.ParsedFolderName bare = LocalLibraryStore.parseFolderName("RJ1050727");
+        assertEquals("RJ01050727", bare.rjId);
+        assertEquals("RJ01050727", bare.title);
+
+        LocalLibraryStore.ParsedFolderName wrapped = LocalLibraryStore.parseFolderName("[RJ1050727] 治愈音声");
+        assertEquals("RJ01050727", wrapped.rjId);
+        assertEquals("治愈音声", wrapped.title);
+        assertFalse(wrapped.title.contains("RJ1050727"));
+
+        File cacheFile = new File(tempFolder.getRoot(), "pad7_cache.json");
+        List<String> requested = new ArrayList<>();
+        String okJson = new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01050727")
+                .put("work_name", "补零成功作品")
+                .put("maker_name", "补零社团")).toString();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            requested.add(req.url().toString());
+            if ("RJ01050727".equals(req.url().queryParameter("workno"))) return jsonResponse(req, okJson);
+            return jsonResponse(req, "[]");
+        }).build();
+        DlsiteMetadataClient dlsite = new DlsiteMetadataClient(cacheFile, client);
+        JSONObject info = dlsite.lookupById("RJ1050727", "zh_cn", false);
+        assertEquals("RJ01050727", info.getString("rjId"));
+        assertEquals("补零成功作品", info.getString("title"));
+        assertTrue(requested.get(0).contains("workno=RJ01050727"));
+    }
+
+    @Test
+    public void handlesNullJsonFieldsInfoAjaxBomAnd400MessageWithoutPermanentCache() throws Exception {
+        File cacheFile = new File(tempFolder.getRoot(), "info_bom_cache.json");
+        String introNullJson = new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01888881")
+                .put("work_name", "空字段测试")
+                .put("maker_name", JSONObject.NULL)
+                .put("intro_s", JSONObject.NULL)
+                .put("intro", "完整简介回退")).toString();
+        String bomInfoAjax = "\uFEFF" + new JSONObject().put("RJ01888882", new JSONObject()
+                .put("work_name", "InfoAjax BOM 作品")
+                .put("maker_name", "BOM 社团")).toString();
+
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            String workno = req.url().queryParameter("workno");
+            if ("RJ01888881".equals(workno)) return jsonResponse(req, introNullJson);
+            if (url.contains("/product/info/ajax")) {
+                if (url.contains("RJ01888882")) return jsonResponse(req, bomInfoAjax);
+                if (url.contains("RJ012345678")) {
+                    return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(400).message("Bad Request").body(ResponseBody.create("[]", null)).build();
+                }
+            }
+            return jsonResponse(req, "[]");
+        }).build();
+
+        DlsiteMetadataClient dlsite = new DlsiteMetadataClient(cacheFile, client);
+        JSONObject nullSafe = dlsite.lookupById("RJ01888881", "zh_cn", false);
+        assertEquals("", nullSafe.getString("circle"));
+        assertEquals("完整简介回退", nullSafe.getString("description"));
+
+        JSONObject infoFallback = dlsite.lookupById("RJ01888882", "zh_cn", false);
+        assertEquals("InfoAjax BOM 作品", infoFallback.getString("title"));
+        JSONObject cacheObj = cacheFile.exists() ? new JSONObject(readText(cacheFile)) : new JSONObject();
+        assertTrue(cacheObj.has("RJ01888881:zh_cn"));
+        assertFalse("info/ajax 回退结果不应永久写入缓存", cacheObj.has("RJ01888882:zh_cn"));
+
+        Exception err400 = assertThrows(Exception.class, () -> dlsite.lookupById("RJ012345678", "zh_cn", false));
+        assertTrue("位数异常 400 应给出明确说明: " + err400.getMessage(),
+                err400.getMessage().contains("位数异常或不存在"));
+    }
+
+    @Test
+    public void syncPreservesExistingFieldsOnPartialFallbackAndUpdateWorkResetsErrorOnRjChange() throws Exception {
+        File root = tempFolder.getRoot();
+        File stateFile = new File(root, "partial_library.json");
+        File coverDir = new File(root, "partial_covers");
+        File thumbDir = new File(root, "partial_thumbs");
+        File cacheFile = new File(root, "partial_cache.json");
+        String wid = "fedcba9876543210";
+
+        JSONObject initial = new JSONObject()
+                .put("revision", 1L)
+                .put("roots", new JSONArray())
+                .put("playlists", new JSONArray())
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", new JSONArray()
+                        .put(new JSONObject()
+                                .put("id", wid)
+                                .put("rootId", "r1")
+                                .put("title", "原有标题")
+                                .put("manualTitle", "")
+                                .put("rjId", "RJ01999999")
+                                .put("manualRjId", "")
+                                .put("circle", "原有社团")
+                                .put("cvs", new JSONArray())
+                                .put("tags", new JSONArray())
+                                .put("description", "原有简介")
+                                .put("makerId", "RG123")
+                                .put("seriesId", "SRI999")
+                                .put("seriesName", "保留系列")
+                                .put("releaseDate", "2026-01-15")
+                                .put("ageCategory", "adult")
+                                .put("coverEntryId", "")
+                                .put("coverCacheFile", "")
+                                .put("audioCount", 1)
+                                .put("videoCount", 0)
+                                .put("formats", new JSONArray().put("MP3"))
+                                .put("addedAt", "2026-01-01T00:00:00Z")
+                                .put("modifiedAt", "2026-01-01T00:00:00Z")
+                                .put("lastPlayedAt", JSONObject.NULL)
+                                .put("favorite", false)
+                                .put("metadataStatus", "failed")
+                                .put("metadataError", "旧错误提示")
+                                .put("entries", new JSONArray()))
+                        .put(new JSONObject()
+                                .put("id", "w_failed_reset")
+                                .put("rootId", "r1")
+                                .put("title", "失败作品")
+                                .put("manualTitle", "")
+                                .put("rjId", "RJ01999997")
+                                .put("manualRjId", "RJ01999997")
+                                .put("circle", "")
+                                .put("cvs", new JSONArray())
+                                .put("tags", new JSONArray())
+                                .put("description", "")
+                                .put("makerId", "")
+                                .put("seriesId", "")
+                                .put("seriesName", "")
+                                .put("releaseDate", "")
+                                .put("ageCategory", "")
+                                .put("coverEntryId", "")
+                                .put("coverCacheFile", "")
+                                .put("audioCount", 1)
+                                .put("videoCount", 0)
+                                .put("formats", new JSONArray().put("MP3"))
+                                .put("addedAt", "2026-01-01T00:00:00Z")
+                                .put("modifiedAt", "2026-01-01T00:00:00Z")
+                                .put("lastPlayedAt", JSONObject.NULL)
+                                .put("favorite", false)
+                                .put("metadataStatus", "failed")
+                                .put("metadataError", "DLsite 返回状态码 400")
+                                .put("entries", new JSONArray())));
+        writeText(stateFile, initial.toString());
+
+        String infoPartial = new JSONObject().put("RJ01999999", new JSONObject()
+                .put("work_name", "部分更新标题")
+                .put("maker_name", "新社团")).toString();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            if (req.url().toString().contains("/product/info/ajax")) return jsonResponse(req, infoPartial);
+            return jsonResponse(req, "[]");
+        }).build();
+
+        LocalLibraryStore store = new LocalLibraryStore(stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, client));
+        JSONObject synced = store.syncWorkMetadata(wid, true);
+        assertEquals("部分更新标题", synced.getString("title"));
+        assertEquals("保留系列", synced.getString("seriesName"));
+        assertEquals("SRI999", synced.getString("seriesId"));
+        assertEquals("2026-01-15", synced.getString("releaseDate"));
+        assertEquals("adult", synced.getString("ageCategory"));
+
+        JSONObject resetCheck = store.updateWork("w_failed_reset", new JSONObject().put("rjId", "RJ01999998"));
+        assertEquals("RJ01999998", resetCheck.getString("manualRjId"));
+        assertEquals("local", resetCheck.getString("metadataStatus"));
+        assertEquals("", resetCheck.getString("metadataError"));
+    }
+
+    @Test
+    public void naturalCompareIsTransitiveAcrossFullWidthDigits() {
+        List<String> items = Arrays.asList("１a", "100", "A", "2", "10", "１b", "B");
+        List<String> sorted = new ArrayList<>(items);
+        sorted.sort(LocalLibraryStore::naturalCompare);
+        for (int i = 0; i < sorted.size(); i++) {
+            for (int j = 0; j < sorted.size(); j++) {
+                int ij = Integer.signum(LocalLibraryStore.naturalCompare(sorted.get(i), sorted.get(j)));
+                int ji = Integer.signum(LocalLibraryStore.naturalCompare(sorted.get(j), sorted.get(i)));
+                assertEquals("反对称性违反: " + sorted.get(i) + " vs " + sorted.get(j), -ij, ji);
+                for (int k = 0; k < sorted.size(); k++) {
+                    int jk = Integer.signum(LocalLibraryStore.naturalCompare(sorted.get(j), sorted.get(k)));
+                    int ik = Integer.signum(LocalLibraryStore.naturalCompare(sorted.get(i), sorted.get(k)));
+                    if (ij <= 0 && jk <= 0) {
+                        assertTrue("传递性违反: " + sorted.get(i) + ", " + sorted.get(j) + ", " + sorted.get(k), ik <= 0);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void batchSyncAbortsEarlyOnFatalHostFailureAndSupportsEntitiesAndChildBackfill() throws Exception {
+        File root = tempFolder.getRoot();
+        File stateFile = new File(root, "fatal_batch_lib.json");
+        File coverDir = new File(root, "fatal_batch_covers");
+        File thumbDir = new File(root, "fatal_batch_thumbs");
+        File cacheFile = new File(root, "fatal_batch_cache.json");
+
+        JSONArray works = new JSONArray();
+        for (int i = 0; i < 4; i++) {
+            works.put(new JSONObject()
+                    .put("id", "fw_" + i)
+                    .put("rootId", "r1")
+                    .put("title", "作品" + i)
+                    .put("manualTitle", "")
+                    .put("rjId", "RJ0155555" + i)
+                    .put("manualRjId", "")
+                    .put("circle", "")
+                    .put("cvs", new JSONArray())
+                    .put("tags", new JSONArray())
+                    .put("description", "")
+                    .put("makerId", "")
+                    .put("seriesId", "")
+                    .put("seriesName", "")
+                    .put("releaseDate", "")
+                    .put("ageCategory", "")
+                    .put("coverEntryId", "")
+                    .put("coverCacheFile", "")
+                    .put("audioCount", 1)
+                    .put("videoCount", 0)
+                    .put("formats", new JSONArray().put("MP3"))
+                    .put("addedAt", "2026-01-01T00:00:00Z")
+                    .put("modifiedAt", "2026-01-01T00:00:00Z")
+                    .put("lastPlayedAt", JSONObject.NULL)
+                    .put("favorite", false)
+                    .put("metadataStatus", "local")
+                    .put("metadataError", "")
+                    .put("entries", new JSONArray()));
+        }
+        writeText(stateFile, new JSONObject()
+                .put("revision", 1L)
+                .put("roots", new JSONArray().put(new JSONObject().put("id", "r1").put("treeUri", "content://test/r1").put("name", "r1")))
+                .put("playlists", new JSONArray())
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", works).toString());
+
+        java.util.concurrent.atomic.AtomicInteger hits = new java.util.concurrent.atomic.AtomicInteger();
+        OkHttpClient client429 = new OkHttpClient.Builder().addInterceptor(chain -> {
+            hits.incrementAndGet();
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(429).message("Too Many Requests").body(ResponseBody.create("", null)).build();
+        }).build();
+
+        LocalLibraryStore store = new LocalLibraryStore(stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, client429));
+        JSONObject res = store.batchSyncMetadata(Collections.emptyList(), false, null);
+        assertEquals("遇到 HTTP 429 应提前中止剩余作品请求", 1, hits.get());
+        assertEquals(4, res.getInt("failed"));
+        assertEquals(4, res.getJSONArray("failures").length());
+        for (int i = 0; i < 4; i++) {
+            assertTrue(res.getJSONArray("failures").getJSONObject(i).getString("error").contains("429"));
+        }
+
+        assertEquals("A\u00d7B \u2014 \u201cC\u201d \u00a5100\n第二行\u2665",
+                DlsiteMetadataClient.stripHtmlEntities("A&times;B &mdash; &ldquo;C&rdquo; &yen;100<br>第二行&#X2665;", true));
+
+        // Verify is_child original_workno backfill when is_translation is absent.
+        File childCache = new File(root, "child_cache.json");
+        String childJson = new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01600002")
+                .put("work_name", "子版本作品")
+                .put("maker_name", "社团")
+                .put("translation_info", new JSONObject()
+                        .put("is_child", true)
+                        .put("original_workno", "RJ01600001"))).toString();
+        String origJson = new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01600001")
+                .put("work_name", "原版")
+                .put("maker_name", "社团")
+                .put("series_name", "原版系列")).toString();
+        OkHttpClient childClient = new OkHttpClient.Builder().addInterceptor(chain -> {
+            String w = chain.request().url().queryParameter("workno");
+            if ("RJ01600002".equals(w)) return jsonResponse(chain.request(), childJson);
+            if ("RJ01600001".equals(w)) return jsonResponse(chain.request(), origJson);
+            return jsonResponse(chain.request(), "[]");
+        }).build();
+        JSONObject childInfo = new DlsiteMetadataClient(childCache, childClient).lookupById("RJ01600002", "zh_cn", false);
+        assertEquals("原版系列", childInfo.getString("seriesName"));
+    }
+
+    @Test
+    public void addWorksToPlaylistIsAtomicAndRemoveRootPrunesOrphanCoversAndPlaylists() throws Exception {
+        File root = tempFolder.getRoot();
+        File stateFile = new File(root, "atomic_lib.json");
+        File coverDir = tempFolder.newFolder("atomic_covers");
+        File thumbDir = tempFolder.newFolder("atomic_thumbs");
+        File cacheFile = new File(root, "atomic_cache.json");
+
+        File orphanCover = new File(coverDir, "dl_w1_RJ01666661.jpg");
+        writeText(orphanCover, "img");
+
+        JSONObject initial = new JSONObject()
+                .put("revision", 5L)
+                .put("roots", new JSONArray()
+                        .put(new JSONObject().put("id", "r_rm").put("treeUri", "content://test/rm").put("name", "rm"))
+                        .put(new JSONObject().put("id", "r_keep").put("treeUri", "content://test/keep").put("name", "keep")))
+                .put("playlists", new JSONArray()
+                        .put(new JSONObject().put("id", "pl_1").put("name", "收藏夹").put("workIds", new JSONArray().put("w_rm"))))
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", new JSONArray()
+                        .put(new JSONObject().put("id", "w_rm").put("rootId", "r_rm").put("title", "待移出").put("coverCacheFile", orphanCover.getName()))
+                        .put(new JSONObject().put("id", "w_keep1").put("rootId", "r_keep").put("title", "保留1"))
+                        .put(new JSONObject().put("id", "w_keep2").put("rootId", "r_keep").put("title", "保留2")));
+        writeText(stateFile, initial.toString());
+
+        LocalLibraryStore store = new LocalLibraryStore(stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, new OkHttpClient()));
+        JSONObject afterAdd = store.addWorksToPlaylist("pl_1", Arrays.asList("w_keep1", "w_keep2", "w_keep1"));
+        assertEquals("批量加入播放列表只应递增一次 revision", 6L, afterAdd.getLong("revision"));
+        JSONArray plIds = afterAdd.getJSONArray("playlists").getJSONObject(0).getJSONArray("workIds");
+        assertEquals(3, plIds.length());
+
+        JSONObject afterRm = store.removeRoot("r_rm");
+        assertEquals(2, afterRm.getJSONArray("works").length());
+        JSONArray keptIds = afterRm.getJSONArray("playlists").getJSONObject(0).getJSONArray("workIds");
+        assertEquals(2, keptIds.length());
+        assertEquals("w_keep1", keptIds.getString(0));
+        assertEquals("w_keep2", keptIds.getString(1));
+        assertFalse("移出根目录应清理不再引用的封面文件", orphanCover.exists());
+
+        JSONObject oldNoCode = new JSONObject().put("id", "w_nc").put("rjId", JSONObject.NULL)
+                .put("manualRjId", "").put("metadataStatus", "missing").put("metadataError", "未匹配");
+        JSONObject scannedWithCode = new JSONObject().put("id", "w_nc").put("rjId", "RJ01777778")
+                .put("title", "新编号作品").put("metadataStatus", "local").put("metadataError", "");
+        JSONObject merged = LocalLibraryStore.mergeScannedWork(scannedWithCode, oldNoCode, coverDir);
+        assertEquals("local", merged.getString("metadataStatus"));
+        assertEquals("", merged.getString("metadataError"));
+    }
 }

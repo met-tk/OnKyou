@@ -86,7 +86,19 @@ export default function SubtitleView({
   useEffect(() => {
     if (userScrolling || scrollTargetIndex < 0) return;
     scrollToCue(scrollTargetIndex, true);
-  }, [scrollTargetIndex, userScrolling, cues.length]);
+  }, [scrollTargetIndex, userScrolling, cues.length, selectedId, content?.id]);
+
+  useEffect(() => {
+    const container = scrollRef.current;
+    if (!container) return;
+    const onScrollEnd = () => {
+      if (programmaticUntilRef.current > Date.now()) {
+        programmaticUntilRef.current = 0;
+      }
+    };
+    container.addEventListener('scrollend', onScrollEnd);
+    return () => container.removeEventListener('scrollend', onScrollEnd);
+  }, []);
 
   const markUserScrolling = () => {
     setUserScrolling(true);
@@ -121,6 +133,7 @@ export default function SubtitleView({
         }
         pointerDownRef.current = { x: event.clientX, y: event.clientY };
       }}
+      onPointerCancel={() => { pointerDownRef.current = null; }}
       onPointerUp={event => {
         const down = pointerDownRef.current;
         pointerDownRef.current = null;

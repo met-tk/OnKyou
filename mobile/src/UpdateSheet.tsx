@@ -163,8 +163,10 @@ function UpdateSheet({
 
             <div className="mobile-update-secondary">
               {!busy && <button type="button" className="mobile-update-later" onClick={onClose}>稍后</button>}
-              {state.phase === 'downloading' ? (
-                <button type="button" className="mobile-update-button danger" onClick={onCancel}><X size={16} />取消下载</button>
+              {state.phase === 'downloading' || state.phase === 'verifying' ? (
+                <button type="button" className="mobile-update-button danger" onClick={onCancel}>
+                  <X size={16} />{state.phase === 'verifying' ? '取消校验' : '取消下载'}
+                </button>
               ) : busy ? (
                 <button type="button" className="mobile-update-button" disabled><RefreshCw size={16} className="spin" />准备安装</button>
               ) : (

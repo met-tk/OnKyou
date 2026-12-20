@@ -30,9 +30,11 @@ final class SubtitleEngine {
     private static final Pattern SUFFIX_STRIP_RE = Pattern.compile(
             "(?i)(?:[._\\-\\s]+(?:zh[-_]?(?:cn|tw|hk)|chs|cht|cn|sc|tc|jp|ja|jpn|en|eng|ko|kor|dual|bilingual|raw|sub))+$");
     private static final Pattern LANG_PAREN_RE = Pattern.compile(
-            "(?i)(?:\\[[^\\]]*(?:字幕|双语|雙語|中字|日字|简体|繁体|chs|cht|bilingual)[^\\]]*]|\\([^)]*(?:字幕|双语|雙語|中字|日字|简体|繁体|chs|cht|bilingual)[^)]*\\))$");
+            "(?i)(?:\\[[^\\]]*(?:字幕|双语|雙語|雙语|双語|中字|日字|简体|繁體|繁体|簡体|chs|cht|bilingual)[^\\]]*]|【[^】]*(?:字幕|双语|雙語|雙语|双語|中字|日字|简体|繁體|繁体|簡体|chs|cht|bilingual)[^】]*]|\\([^)]*(?:字幕|双语|雙語|雙语|双語|中字|日字|简体|繁體|繁体|簡体|chs|cht|bilingual)[^)]*\\)|（[^）]*(?:字幕|双语|雙語|雙语|双語|中字|日字|简体|繁體|繁体|簡体|chs|cht|bilingual)[^）]*）)$");
+    private static final Pattern DISC_MARKER_RE = Pattern.compile(
+            "(?i)(?:^|[^a-z0-9])(?:disc|disk|cd|vol|part)[\\s._\\-]*\\d{1,3}(?=[^0-9]|$)");
     private static final Pattern TRACK_NUM_RE = Pattern.compile("(?:^|[^0-9])0*(\\d{1,3})(?=[^0-9]|$)");
-    private static final Pattern NON_ALNUM_CJK_RE = Pattern.compile("[\\s\\p{Punct}]+");
+    private static final Pattern NON_ALNUM_CJK_RE = Pattern.compile("[\\p{Z}\\s\\p{P}\\p{S}]+");
     private static final Pattern PARALLEL_SUB_DIR_RE = Pattern.compile("(?i)(?:^|/)(?:lrc|sub|subs|subtitle|subtitles|lyric|lyrics|字幕|歌词|歌詞)$");
 
     private SubtitleEngine() {}
@@ -68,23 +70,43 @@ final class SubtitleEngine {
             return strictUtf8;
         }
         List<String> candidates = new ArrayList<>();
-        if (Charset.isSupported("GB18030")) {
-            String decoded = decodeLenient(raw, Charset.forName("GB18030"));
-            if (decoded != null) candidates.add(decoded);
-        } else if (Charset.isSupported("GBK")) {
-            String decoded = decodeLenient(raw, Charset.forName("GBK"));
-            if (decoded != null) candidates.add(decoded);
-        }
+        List<Integer> bonus = new ArrayList<>();
         if (Charset.isSupported("Shift_JIS")) {
-            String decoded = decodeLenient(raw, Charset.forName("Shift_JIS"));
-            if (decoded != null) candidates.add(decoded);
+            Charset sjis = Charset.forName("Shift_JIS");
+            String strictSjis = decodeStrict(raw, sjis);
+            if (strictSjis != null) {
+                candidates.add(strictSjis);
+                bonus.add(4);
+            } else {
+                String decoded = decodeLenient(raw, sjis);
+                if (decoded != null) {
+                    candidates.add(decoded);
+                    bonus.add(0);
+                }
+            }
+        }
+        String gbName = Charset.isSupported("GB18030") ? "GB18030" : (Charset.isSupported("GBK") ? "GBK" : null);
+        if (gbName != null) {
+            Charset gb = Charset.forName(gbName);
+            String strictGb = decodeStrict(raw, gb);
+            if (strictGb != null) {
+                candidates.add(strictGb);
+                bonus.add(4);
+            } else {
+                String decoded = decodeLenient(raw, gb);
+                if (decoded != null) {
+                    candidates.add(decoded);
+                    bonus.add(0);
+                }
+            }
         }
         candidates.add(new String(raw, StandardCharsets.UTF_8));
+        bonus.add(0);
         String best = candidates.get(0);
-        int bestScore = scoreDecodedText(best);
+        int bestScore = scoreDecodedText(best) + bonus.get(0);
         for (int i = 1; i < candidates.size(); i++) {
             String cand = candidates.get(i);
-            int score = scoreDecodedText(cand);
+            int score = scoreDecodedText(cand) + bonus.get(i);
             if (score > bestScore) {
                 bestScore = score;
                 best = cand;
@@ -119,8 +141,10 @@ final class SubtitleEngine {
             char ch = text.charAt(i);
             if (ch == '\uFFFD') score -= 40;
             else if (ch < 32 && ch != '\n' && ch != '\r' && ch != '\t') score -= 12;
-            else if ((ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0x3040 && ch <= 0x30FF)) score += 4;
-            else if ((ch >= 0x3000 && ch <= 0x303F) || (ch >= 0xFF01 && ch <= 0xFF5E)) score += 2;
+            else if ((ch >= 0x3041 && ch <= 0x3096) || (ch >= 0x309D && ch <= 0x309F)
+                    || (ch >= 0x30A1 && ch <= 0x30FA) || (ch >= 0x30FC && ch <= 0x30FF)) score += 8;
+            else if (ch >= 0x4E00 && ch <= 0x9FFF) score += 4;
+            else if ((ch >= 0x3000 && ch <= 0x303F) || (ch >= 0xFF01 && ch <= 0xFF5E)) score += 3;
             else if (ch >= 0xFF61 && ch <= 0xFF9F) score -= 2;
             else if (ch >= 0x20 && ch <= 0x7E) score += 1;
         }
@@ -229,10 +253,11 @@ final class SubtitleEngine {
     }
 
     private static List<MutableCue> parseLrc(String text) {
-        List<MutableCue> result = new ArrayList<>();
+        List<Long> rawCueTs = new ArrayList<>();
+        List<String> rawCueBody = new ArrayList<>();
+        List<Long> rawEndAnchors = new ArrayList<>();
         long offsetMs = 0L;
         String[] lines = text.split("\n");
-        List<Long> pendingEndAnchors = new ArrayList<>();
         for (String line : lines) {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
@@ -259,47 +284,56 @@ final class SubtitleEngine {
                     else if (fracStr.length() == 2) msPart = Long.parseLong(fracStr) * 10L;
                     else msPart = Long.parseLong(fracStr.substring(0, 3));
                 }
-                long rawMs = (min * 60L + sec) * 1000L + msPart - offsetMs;
-                timestamps.add(Math.max(0L, rawMs));
+                timestamps.add((min * 60L + sec) * 1000L + msPart);
                 lastMatchEnd = tm.end();
             }
             if (timestamps.isEmpty()) continue;
             String body = stripInlineFormatting(trimmed.substring(lastMatchEnd).trim(), false);
             if (body.isEmpty()) {
-                pendingEndAnchors.addAll(timestamps);
+                rawEndAnchors.addAll(timestamps);
                 continue;
             }
             for (long ts : timestamps) {
-                result.add(new MutableCue(ts, null, body));
+                rawCueTs.add(ts);
+                rawCueBody.add(body);
             }
         }
-        if (!pendingEndAnchors.isEmpty() && !result.isEmpty()) {
+        List<MutableCue> result = new ArrayList<>(rawCueTs.size());
+        for (int i = 0; i < rawCueTs.size(); i++) {
+            result.add(new MutableCue(Math.max(0L, rawCueTs.get(i) - offsetMs), null, rawCueBody.get(i)));
+        }
+        if (!rawEndAnchors.isEmpty() && !result.isEmpty()) {
             Collections.sort(result, new Comparator<MutableCue>() {
                 @Override public int compare(MutableCue a, MutableCue b) {
                     return Long.compare(a.startMs, b.startMs);
                 }
             });
-            for (long endAnchor : pendingEndAnchors) {
-                for (int i = result.size() - 1; i >= 0; i--) {
-                    MutableCue cue = result.get(i);
-                    if (cue.startMs < endAnchor) {
-                        if (cue.endMs == null || endAnchor < cue.endMs) cue.endMs = endAnchor;
-                        break;
-                    }
+            List<Long> anchors = new ArrayList<>(rawEndAnchors.size());
+            for (long rawAnchor : rawEndAnchors) anchors.add(Math.max(0L, rawAnchor - offsetMs));
+            Collections.sort(anchors);
+            int cueIdx = 0;
+            for (long endAnchor : anchors) {
+                while (cueIdx < result.size() && result.get(cueIdx).startMs < endAnchor) {
+                    cueIdx++;
+                }
+                if (cueIdx > 0) {
+                    MutableCue prev = result.get(cueIdx - 1);
+                    if (prev.endMs == null || endAnchor < prev.endMs) prev.endMs = endAnchor;
                 }
             }
         }
         return result;
     }
 
+    private static final Pattern VTT_HEADER_BLOCK_RE = Pattern.compile("^(?:WEBVTT|NOTE|STYLE|REGION)(?:[\\s\\t\\n]|$)");
+
     private static List<MutableCue> parseSrtOrVtt(String text, boolean isVtt) {
         List<MutableCue> result = new ArrayList<>();
-        String[] blocks = text.split("\n{2,}");
+        String[] blocks = text.split("\n(?:[ \\t]*\n)+");
         for (String block : blocks) {
             String trimmedBlock = block.trim();
             if (trimmedBlock.isEmpty()) continue;
-            if (isVtt && (trimmedBlock.startsWith("WEBVTT") || trimmedBlock.startsWith("NOTE")
-                    || trimmedBlock.startsWith("STYLE") || trimmedBlock.startsWith("REGION"))) {
+            if (isVtt && VTT_HEADER_BLOCK_RE.matcher(trimmedBlock).find()) {
                 continue;
             }
             String[] lines = trimmedBlock.split("\n");
@@ -379,7 +413,7 @@ final class SubtitleEngine {
     }
 
     private static long parseTimestampMs(String token) {
-        if (token == null) return -1L;
+        if (token == null || token.indexOf('-') >= 0) return -1L;
         String clean = token.trim().replace(',', '.');
         String[] hms = clean.split(":");
         try {
@@ -405,6 +439,7 @@ final class SubtitleEngine {
                 else if (frac.length() == 2) ms = Long.parseLong(frac) * 10L;
                 else ms = Long.parseLong(frac.substring(0, 3));
             }
+            if (hours < 0 || minutes < 0 || sec < 0 || ms < 0) return -1L;
             return ((hours * 3600L) + (minutes * 60L) + sec) * 1000L + ms;
         } catch (Exception ignored) {
             return -1L;
@@ -417,17 +452,22 @@ final class SubtitleEngine {
         StringBuilder out = new StringBuilder(input.length());
         int n = input.length();
         int i = 0;
+        boolean noMoreCloseBrace = false;
         while (i < n) {
             char ch = input.charAt(i);
-            if (stripBraces && ch == '{') {
-                int close = findClosingBounded(input, i + 1, '}', 256);
+            if (stripBraces && ch == '{' && !noMoreCloseBrace) {
+                int close = input.indexOf('}', i + 1);
                 if (close > i) { i = close + 1; continue; }
+                noMoreCloseBrace = true;
             }
-            if (ch == '<') {
-                int close = findClosingBounded(input, i + 1, '>', 64);
-                if (close > i) {
-                    i = close + 1;
-                    continue;
+            if (ch == '<' && i + 1 < n) {
+                char next = input.charAt(i + 1);
+                if (next == '/' || (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z')) {
+                    int close = findClosingBounded(input, i + 1, '>', 64);
+                    if (close > i) {
+                        i = close + 1;
+                        continue;
+                    }
                 }
             }
             out.append(ch);
@@ -464,14 +504,17 @@ final class SubtitleEngine {
 
             int score = 0;
             boolean sameDir = trackParent.equals(subParent);
-            boolean parallelSubDir = PARALLEL_SUB_DIR_RE.matcher(subParent).find();
+            boolean parallelSubDir = !sameDir && isParallelSubDir(trackParent, subParent);
             if (!trackNorm.isEmpty() && trackNorm.equals(subNorm)) {
                 score += 500;
-            } else if (!trackNorm.isEmpty() && !subNorm.isEmpty() && (trackNorm.contains(subNorm) || subNorm.contains(trackNorm))) {
+            } else if (Math.min(trackNorm.length(), subNorm.length()) >= 4
+                    && (trackNorm.contains(subNorm) || subNorm.contains(trackNorm))) {
                 score += 220;
             }
             if (trackNum != null && subNum != null && trackNum.equals(subNum)) {
-                score += score > 0 ? 120 : 180;
+                if (score > 0) score += 120;
+                else if (sameDir || parallelSubDir) score += 180;
+                else score += 80;
             }
             if (score > 0 && sameDir) score += 120;
             else if (score > 0 && parallelSubDir) score += 60;
@@ -512,8 +555,12 @@ final class SubtitleEngine {
     }
 
     private static String stripLangSuffix(String stem) {
-        String s = LANG_PAREN_RE.matcher(stem).replaceAll("").trim();
-        s = SUFFIX_STRIP_RE.matcher(s).replaceAll("").trim();
+        String s = stem == null ? "" : stem.trim();
+        for (int i = 0; i < 4; i++) {
+            String next = SUFFIX_STRIP_RE.matcher(LANG_PAREN_RE.matcher(s).replaceAll("").trim()).replaceAll("").trim();
+            if (next.equals(s)) break;
+            s = next;
+        }
         return s;
     }
 
@@ -522,9 +569,23 @@ final class SubtitleEngine {
         return NON_ALNUM_CJK_RE.matcher(stem).replaceAll("").toLowerCase(Locale.ROOT);
     }
 
+    private static boolean isParallelSubDir(String trackParent, String subParent) {
+        if (subParent == null || subParent.isEmpty() || !PARALLEL_SUB_DIR_RE.matcher(subParent).find()) {
+            return false;
+        }
+        String tp = trackParent == null ? "" : trackParent;
+        int subSlash = subParent.lastIndexOf('/');
+        String subBaseParent = subSlash >= 0 ? subParent.substring(0, subSlash) : "";
+        if (subBaseParent.equals(tp)) return true;
+        int trackSlash = tp.lastIndexOf('/');
+        String trackBaseParent = trackSlash >= 0 ? tp.substring(0, trackSlash) : "";
+        return subBaseParent.equals(trackBaseParent);
+    }
+
     private static Integer extractTrackNumber(String stem) {
         if (stem == null) return null;
-        Matcher m = TRACK_NUM_RE.matcher(stem);
+        String cleaned = DISC_MARKER_RE.matcher(stem).replaceAll(" ");
+        Matcher m = TRACK_NUM_RE.matcher(cleaned);
         if (m.find()) {
             try { return Integer.parseInt(m.group(1)); } catch (Exception ignored) {}
         }

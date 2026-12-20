@@ -1,3 +1,17 @@
+# 音境 OnKyou 1.0.14
+
+## 修复 7 位 RJ 编号 400 报错与移动端稳定性全面加固
+
+- 修复双端对 7 位 `RJ / BJ / VJ` 编号（如 `RJ1050727`）缺少前导 `0` 导致 DLsite `info/ajax` 返回 HTTP 400 的问题：统一补零为 8 位（`RJ01050727`），并保留原编号用于目录标题剔除；若编号位数仍异常则返回明确中文提示。
+- 加固 Android 端元数据同步与本地库：`optCleanString` 防止 JSON 空字段变为 `"null"`；`info/ajax` 剥离 BOM 且不永久缓存；`lookupById` 保留致命错误原因链供批量匹配提前中止；`naturalCompare` 改用 ASCII 数字判断避免全角数字排序异常；`scanLock` 串行化扫描并保留并发新增目录，子目录查询失败或返回空游标时保留原有作品与封面；新增原子 `addWorksToPlaylist`、孤儿封面与悬空播放列表引用清理、缩略图生成并发互斥、两级格式/碟片目录折叠、`bmp`/`avif` 魔数识别与 HTML 实体扩展。
+- 加固移动端更新、网络、安全存储与系统栏：`AppUpdater` 修复领跑者降速后无法重新补发并发源及过早删除目标 APK；`OnKyouMobilePlugin` 用 `updateStateLock` 同步更新状态并防止销毁时误删待安装 APK；`LanClient` 拆分非幂等禁重试客户端与 `evictConnections()`/`close()`，避免播放期间误关 `OkHttpDataSource` 线程池；`PairingStore` 读取路径改为只读防止 KeyStore 瞬时异常误删有效密钥；`MainActivity` 依背景亮度自适应状态栏与导航栏图标。
+- 优化播放、视频、字幕与悬浮歌词：`SubtitleEngine` 修复 Shift_JIS 与 GB18030 识别、空白行正则、碟号/短文件名/跨目录误匹配、>256 字符 ASS 标签剥离、文末 LRC `[offset:]` 全局生效与 WebVTT 注释词边界；`FloatingLyricsService` 异常回滚前台服务状态、响应体 2MB 封顶、跳过无变化刷新并修复描边画笔恢复与转屏宽度钳制；`PlaybackService` 延迟发布 `activeInstance` 并在释放播放器后再关闭网络客户端；`VideoActivity` 将容器/解析错误 `3001..3004` 归为不可重试。
+- 优化移动端前端状态与交互：按页面/弹层拆分 `workError`、`sleepError`、`playlistError`；`refreshSource` 引入请求序号与配对代次防竞态；`openWork` 与 `syncSingleWork` 保护未保存草稿；支持跨源收藏与筛选、`UpdateSheet` 校验阶段取消、字幕切换清空旧内容与分离重试键、进度条取消拖拽与乐观定位、修复 `mini-player` 嵌套交互、`useCover` 切图闪烁及播放列表删除二次确认。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.14-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.13
 
 ## 手机端多源并发竞速更新与 DLsite 匹配失败原因透出

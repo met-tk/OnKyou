@@ -887,4 +887,77 @@ public class AppUpdaterTest {
             AppUpdater.clearRecentFailedMirrors();
         }
     }
+
+    @Test public void downloadReArmsHedgeWhenFirstHedgeFailsAndLeaderStallsAgain() throws Exception {
+        AppUpdater.clearRecentFailedMirrors();
+        try {
+            byte[] payload = new byte[4000];
+            Arrays.fill(payload, (byte) 0x55);
+            String sha = sha256Hex(payload);
+            AppUpdater.DownloadPolicy policy = new AppUpdater.DownloadPolicy(
+                    1000L, 2000L, 5000L, 1000L, 100L, 200L, 500L,
+                    1, 4, 180L, 320L, 600L, 1000L, 1000L, 120L, 200L);
+            AtomicInteger thirdHits = new AtomicInteger();
+
+            OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                Request req = chain.request();
+                String host = req.url().host();
+                if ("leader.one.example".equals(host)) {
+                    Source src = new Source() {
+                        private boolean burstDone = false;
+
+                        @Override public long read(Buffer sink, long byteCount) throws IOException {
+                            if (!burstDone) {
+                                burstDone = true;
+                                sink.write(payload, 0, 800);
+                                try { Thread.sleep(10L); } catch (InterruptedException ignored) {}
+                                return 800;
+                            }
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                            while (System.nanoTime() < deadline) {
+                                if (chain.call().isCanceled()) throw new IOException("canceled");
+                                try { Thread.sleep(15L); } catch (InterruptedException ignored) {
+                                    throw new IOException("interrupted");
+                                }
+                            }
+                            throw new IOException("stalled");
+                        }
+
+                        @Override public Timeout timeout() { return Timeout.NONE; }
+                        @Override public void close() {}
+                    };
+                    return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(200).message("OK")
+                            .body(new ResponseBody() {
+                                @Override public MediaType contentType() { return MediaType.parse("application/octet-stream"); }
+                                @Override public long contentLength() { return payload.length; }
+                                @Override public BufferedSource source() { return Okio.buffer(src); }
+                            }).build();
+                }
+                if ("failfast.two.example".equals(host)) {
+                    return response(req, 503, "").build();
+                }
+                if ("winner.three.example".equals(host)) {
+                    thirdHits.incrementAndGet();
+                    return bytesResponse(req, 200, payload);
+                }
+                return response(req, 503, "").build();
+            }).build();
+
+            File dir = tempFolder.newFolder("updates_rearm_hedge");
+            AppUpdater.UpdateInfo info = testDownloadInfo(payload, sha, Arrays.asList(
+                    "https://leader.one.example",
+                    "https://failfast.two.example",
+                    "https://winner.three.example",
+                    "https://spare.four.example"
+            ));
+            File out = AppUpdater.downloadVerifiedFile(
+                    dir, info, null, new AtomicBoolean(false), new AtomicReference<>(),
+                    client, Collections.emptyList(), Collections.emptyList(), policy);
+            assertArrayEquals(payload, Files.readAllBytes(out.toPath()));
+            assertEquals("首个补发源速败后应再次触发补发并由第三源完赛", 1, thirdHits.get());
+        } finally {
+            AppUpdater.clearRecentFailedMirrors();
+        }
+    }
 }

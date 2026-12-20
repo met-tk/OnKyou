@@ -1518,10 +1518,11 @@ final class AppUpdater {
                     if (!wonRace.compareAndSet(false, true)) {
                         throw new IOException("其他下载源已率先完成");
                     }
-                    if (finalFile.exists()) finalFile.delete();
                     if (!state.partFile.renameTo(finalFile)) {
-                        wonRace.set(false);
-                        throw new InvalidResponse("无法保存已校验的安装包");
+                        if (!finalFile.exists() || !finalFile.delete() || !state.partFile.renameTo(finalFile)) {
+                            wonRace.set(false);
+                            throw new InvalidResponse("无法保存已校验的安装包");
+                        }
                     }
                     promoted = true;
                 }
@@ -1579,7 +1580,7 @@ final class AppUpdater {
             DownloadPolicy policy
     ) throws Exception {
         if (updatesDir == null || info == null) throw new IllegalArgumentException("更新参数无效");
-        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+        if (!updatesDir.mkdirs() && !updatesDir.isDirectory()) {
             throw new IOException("无法创建临时更新目录");
         }
         DownloadPolicy effectivePolicy = policy != null ? policy : DEFAULT_DOWNLOAD_POLICY;
@@ -1707,15 +1708,25 @@ final class AppUpdater {
                     CandidateSource next = pollDistinctApex(healthyQueue, activeApexes);
                     if (next == null) next = healthyQueue.pollFirst();
                     if (next != null) {
-                        activeApexes.add(next.apex);
-                        if (launch.apply(next)) lastLaunchMs = monotonicNowMs();
+                        if (launch.apply(next)) {
+                            activeApexes.add(next.apex);
+                            lastLaunchMs = monotonicNowMs();
+                        } else if (GLOBAL_ACTIVE_RACERS.get() >= MAX_GLOBAL_RACER_THREADS) {
+                            healthyQueue.addFirst(next);
+                            break;
+                        }
                     }
                 } else if (inFlight.isEmpty() && !coolingQueue.isEmpty()) {
                     CandidateSource next = pollDistinctApex(coolingQueue, activeApexes);
                     if (next == null) next = coolingQueue.pollFirst();
                     if (next != null) {
-                        activeApexes.add(next.apex);
-                        if (launch.apply(next)) lastLaunchMs = monotonicNowMs();
+                        if (launch.apply(next)) {
+                            activeApexes.add(next.apex);
+                            lastLaunchMs = monotonicNowMs();
+                        } else if (GLOBAL_ACTIVE_RACERS.get() >= MAX_GLOBAL_RACER_THREADS) {
+                            coolingQueue.addFirst(next);
+                            break;
+                        }
                     }
                 } else {
                     break;
@@ -1846,9 +1857,16 @@ final class AppUpdater {
                     }
                 }
 
+                int liveCount = 0;
+                for (RacerState r : inFlight) {
+                    if (!r.workerCancelled.get()) liveCount++;
+                }
+
                 // Detect slow or stalled leader and re-open hedging WITHOUT killing the leader.
+                // Also re-arm hedging when only the leader remains alive even if an earlier hedge failed.
                 boolean leaderStruggling = false;
-                if (leader != null && loserCutActive && now >= rehedgeProtectUntilMs) {
+                if (leader != null && (loserCutActive || (hasValidProgress && liveCount == 1))
+                        && now >= rehedgeProtectUntilMs) {
                     long rate = leader.recentRateBps.get();
                     if (leaderIdleMs >= effectivePolicy.leaderStallMs) {
                         leaderStruggling = true;
@@ -1892,18 +1910,15 @@ final class AppUpdater {
                     dynamicDone = true;
                 }
 
-                int liveCount = 0;
-                for (RacerState r : inFlight) {
-                    if (!r.workerCancelled.get()) liveCount++;
-                }
-
                 int targetToLaunch = 0;
                 if (leaderStruggling) {
                     loserCutActive = false;
                     leader.recentRateBps.set(0L);
                     leader.slowSinceMs.set(0L);
                     rehedgeProtectUntilMs = now + effectivePolicy.hedgeDelayMs;
-                    targetToLaunch = Math.min(2, Math.max(0, effectivePolicy.maxConcurrency - inFlight.size()));
+                    int liveSlots = Math.max(0, effectivePolicy.maxConcurrency - liveCount);
+                    int totalCap = Math.max(0, (effectivePolicy.maxConcurrency + 2) - inFlight.size());
+                    targetToLaunch = Math.min(2, Math.min(liveSlots, totalCap));
                 } else if (liveCount == 0) {
                     targetToLaunch = Math.min(effectivePolicy.initialConcurrency,
                             Math.max(0, effectivePolicy.maxConcurrency - inFlight.size()));
@@ -2008,7 +2023,7 @@ final class AppUpdater {
             cleanupStaleUpdates(context);
             updatesDir = updatesRoot;
         }
-        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+        if (!updatesDir.mkdirs() && !updatesDir.isDirectory()) {
             throw new IOException("无法创建临时更新目录");
         }
 

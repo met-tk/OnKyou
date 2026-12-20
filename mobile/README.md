@@ -1,6 +1,6 @@
 # 音境 OnKyou（おんきょう）Android 版
 
-[下载 Android 1.0.13 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.13/OnKyou-1.0.13-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
+[下载 Android 1.0.14 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.14/OnKyou-1.0.14-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
 
 Android 7.0 及以上可用。手机既能单独管理本地文件，也能通过局域网播放电脑上的收藏。先按音声所在的位置选择入口，之后在「设置」的「音声数据源」中随时切换。
 
@@ -69,4 +69,4 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 在项目根目录运行 `node scripts/setup-android-toolchain.cjs`，使用便携 ZIP 准备项目 `.tools/` 内的 JDK 和 Android 命令行工具。再用项目内 `sdkmanager.bat` 安装 `platforms;android-36`、`build-tools;35.0.0`、`platform-tools` 并接受 SDK 许可证。项目编译目标为 API 36，构建工具采用 [Android Gradle 插件 8.13 的默认版本 35.0.0](https://developer.android.com/build/releases/agp-8-13-0-release-notes)。完成后在 `mobile/` 运行 `npm ci` 与 `npm run android:debug`。构建脚本只使用项目内的 JDK、SDK 与 Gradle 缓存，不修改系统 PATH、注册表或全局安装。
 
-构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.13-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.13/OnKyou-1.0.13-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。
+构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.14-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.14/OnKyou-1.0.14-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。

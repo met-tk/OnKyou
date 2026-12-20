@@ -37,8 +37,10 @@ final class PairingStore {
             if (encrypted.length <= 12) throw new IllegalArgumentException("Invalid pairing");
             byte[] iv = new byte[12];
             System.arraycopy(encrypted, 0, iv, 0, iv.length);
+            SecretKey secret = key(false);
+            if (secret == null) return null;
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, key(), new GCMParameterSpec(128, iv));
+            cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
             byte[] plaintext = cipher.doFinal(encrypted, iv.length, encrypted.length - iv.length);
             return new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
         } catch (BadPaddingException | IllegalBlockSizeException | InvalidKeyException | IllegalArgumentException | JSONException corrupted) {
@@ -51,7 +53,7 @@ final class PairingStore {
 
     void save(JSONObject pairing) throws Exception {
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key());
+        cipher.init(Cipher.ENCRYPT_MODE, key(true));
         byte[] iv = cipher.getIV();
         if (iv == null || iv.length != 12) throw new IllegalStateException("Unsupported pairing IV");
         byte[] ciphertext = cipher.doFinal(pairing.toString().getBytes(StandardCharsets.UTF_8));
@@ -65,10 +67,24 @@ final class PairingStore {
 
     void clear() { preferences.edit().remove("pairing").apply(); }
 
-    private SecretKey key() throws Exception {
+    private SecretKey key(boolean allowRegenerate) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
         store.load(null);
-        if (store.containsAlias(ALIAS)) return ((KeyStore.SecretKeyEntry) store.getEntry(ALIAS, null)).getSecretKey();
+        if (store.containsAlias(ALIAS)) {
+            try {
+                KeyStore.Entry entry = store.getEntry(ALIAS, null);
+                if (entry instanceof KeyStore.SecretKeyEntry) {
+                    SecretKey secret = ((KeyStore.SecretKeyEntry) entry).getSecretKey();
+                    if (secret != null) return secret;
+                }
+            } catch (java.security.UnrecoverableKeyException unrecoverable) {
+                if (!allowRegenerate) return null;
+            }
+            if (!allowRegenerate) return null;
+            try { store.deleteEntry(ALIAS); } catch (Exception ignored) {}
+        } else if (!allowRegenerate) {
+            return null;
+        }
         KeyGenerator generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         generator.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
