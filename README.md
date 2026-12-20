@@ -33,17 +33,17 @@
 
 ![Windows 音声库。左侧是最近收听、收藏和播放列表，右侧是当前作品与封面墙，底部是播放器](docs/screenshots/v1.0.2/desktop-library.png)
 
-> 本页下载链接指向 [1.0.12 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.12)。页面中的示例截图来自 1.0.2，图中的作品、封面和台词均为示例。
+> 本页下载链接指向 [1.0.13 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.13)。页面中的示例截图来自 1.0.2，图中的作品、封面和台词均为示例。
 
 ## 下载与安装
 
 | 选哪个版本 | 适合的场景 | 第一次打开 |
 | --- | --- | --- |
-| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.12/OnKyou-1.0.12-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
-| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.12/OnKyou-1.0.12-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
-| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.12/OnKyou-1.0.12-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
+| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.13/OnKyou-1.0.13-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
+| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.13/OnKyou-1.0.13-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
+| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.13/OnKyou-1.0.13-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
 
-电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.12/OnKyou-1.0.12-SHA256SUMS.txt) 核对三个下载文件。Android 包使用开发签名。
+电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.13/OnKyou-1.0.13-SHA256SUMS.txt) 核对三个下载文件。Android 包使用开发签名。
 
 **第一次在电脑上收听**，点右上角「添加文件夹」，选中存放作品的目录。扫描完成后，点一张封面，再点一条音轨就可以听。没有作品编号、联网资料或字幕也能播放本地文件。
 
@@ -312,7 +312,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 ### 旧版下载后退出，没有自动重启
 
-先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.12)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
+先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.13)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
 
 - **安装版**　退出音境，直接运行新版安装程序覆盖安装。同版本可用于修复，旧版本不能覆盖新版本。**不要先卸载**，卸载会清除本机的收藏、播放进度和设置。
 - **便携版**　退出旧版，备份 `data`，把新版 ZIP 解压到新的空目录，再把备份的 `data` 放到新 `OnKyou.exe` 旁。使用 0.17.0 或更早版本时，请先移出程序目录中的个人文件，旧版更新器可能清除同目录的其他文件。

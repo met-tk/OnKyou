@@ -265,6 +265,7 @@ function App() {
   const [work, setWork] = useState<MobileWork | null>(null);
   const activeWorkIdRef = useRef<string | null>(null);
   const workActionSeqRef = useRef(0);
+  const openWorkSeqRef = useRef(0);
   activeWorkIdRef.current = work?.id ?? null;
   const [entries, setEntries] = useState<MobileEntry[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -317,6 +318,8 @@ function App() {
   const [batchSyncing, setBatchSyncing] = useState(false);
   const [batchProgress, setBatchProgress] = useState<BatchSyncProgress | null>(null);
   const [batchSummary, setBatchSummary] = useState<string>('');
+  const [batchFailures, setBatchFailures] = useState<{ id: string; title: string; error: string }[]>([]);
+  const [batchDetailsOpen, setBatchDetailsOpen] = useState(false);
 
   // Playlist editing inside drawer
   const [newPlaylistName, setNewPlaylistName] = useState('');
@@ -922,6 +925,13 @@ function App() {
 
   const openWork = async (selected: MobileWork, activeEntryId?: string, overrideSource?: LibrarySource) => {
     const src = overrideSource ?? librarySource;
+    const openSeq = ++openWorkSeqRef.current;
+    const switchingWork = selected.id !== activeWorkIdRef.current;
+    if (!activeEntryId || switchingWork) {
+      workActionSeqRef.current += 1;
+      setWorkSyncing(false);
+      setError('');
+    }
     setLightboxIndex(null);
     setWorkTab('files');
     setWorkEditorOpen(false);
@@ -933,11 +943,11 @@ function App() {
       setEntries([]);
       setExpanded(new Set());
       setFocusEntryId(null);
-      setError('');
       setScreen('work');
     }
     try {
       const response = await fetchWorkEntries(src, selected.id);
+      if (openSeq !== openWorkSeqRef.current) return;
       setWork(selected);
       syncEditorFields(selected);
       setEntries(response.entries);
@@ -961,6 +971,7 @@ function App() {
       if (activeEntryId) setScreen('work');
       if (src === 'lan') setOnline(true);
     } catch (failure) {
+      if (openSeq !== openWorkSeqRef.current) return;
       if (src === 'lan') setOnline(false);
       setError(errorMessage(failure));
     }
@@ -1294,12 +1305,28 @@ function App() {
     if (librarySource !== 'local' || batchSyncing) return;
     setBatchSyncing(true);
     setBatchSummary('');
+    setBatchFailures([]);
+    setBatchDetailsOpen(false);
     setBatchProgress(null);
     setError('');
     try {
       const result = await native.localBatchSyncMetadata({ workIds, force: Boolean(workIds?.length) });
       setLocalLibrary(result.library);
+      const failures = Array.isArray(result.failures)
+        ? result.failures
+          .filter(item => item && (item.title || item.error))
+          .map(item => ({
+            id: item.id,
+            title: item.title || item.id,
+            error: (item.error || '').trim() || '未能从 DLsite 获取作品资料',
+          }))
+        : [];
       setBatchSummary(`匹配完成：成功 ${result.synced}，未匹配 ${result.skipped}，失败 ${result.failed}`);
+      setBatchFailures(failures);
+      if (failures.length > 0) {
+        const distinctErrors = new Set(failures.map(item => item.error));
+        setBatchDetailsOpen(distinctErrors.size > 1);
+      }
       if (workIds?.length) {
         setSelectMode(false);
         setSelectedWorkIds(new Set());
@@ -1774,7 +1801,7 @@ function App() {
           </div>
 
           {(batchSyncing || batchSummary) && (
-            <div className="batch-banner">
+            <div className={`batch-banner ${!batchSyncing && batchFailures.length > 0 ? 'has-failures' : ''}`} role={!batchSyncing && batchFailures.length > 0 ? 'alert' : 'status'}>
               {batchSyncing ? (
                 <div className="batch-progress-row">
                   <span>{batchProgress ? `${batchProgress.completed} / ${batchProgress.total} · ${batchProgress.title}` : '正在批量匹配资料…'}</span>
@@ -1783,12 +1810,56 @@ function App() {
                   </div>
                 </div>
               ) : (
-                <div className="batch-summary-row">
-                  <span>{batchSummary}</span>
-                  <button type="button" className="icon-button" aria-label="关闭匹配摘要" onClick={() => setBatchSummary('')}>
-                    <X size={16} />
-                  </button>
-                </div>
+                <>
+                  <div className="batch-summary-row">
+                    <span>{batchSummary}</span>
+                    <div className="batch-summary-actions">
+                      {batchFailures.length > 0 && (
+                        <button
+                          type="button"
+                          className="icon-button"
+                          aria-label={batchDetailsOpen ? '收起失败明细' : '展开失败明细'}
+                          aria-expanded={batchDetailsOpen}
+                          onClick={() => setBatchDetailsOpen(prev => !prev)}
+                        >
+                          <ChevronDown size={16} className={batchDetailsOpen ? 'is-rotated' : ''} />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-button"
+                        aria-label="关闭匹配摘要"
+                        onClick={() => {
+                          setBatchSummary('');
+                          setBatchFailures([]);
+                          setBatchDetailsOpen(false);
+                        }}
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  </div>
+                  {batchFailures.length > 0 && (() => {
+                    const uniqueErrors = Array.from(new Set(batchFailures.map(item => item.error)));
+                    return (
+                      <>
+                        {uniqueErrors.length === 1 && !batchDetailsOpen && (
+                          <p className="batch-failure-reason">{uniqueErrors[0]}</p>
+                        )}
+                        {batchDetailsOpen && (
+                          <ul className="batch-failure-list">
+                            {batchFailures.map((item, idx) => (
+                              <li key={`${item.id}-${idx}`}>
+                                <strong>{item.title}</strong>
+                                <span>{item.error}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </>
+                    );
+                  })()}
+                </>
               )}
             </div>
           )}
@@ -2229,7 +2300,9 @@ function App() {
                         <Check size={17} />
                       </button>
                     </div>
-                    {error && <p className="error-box" role="alert">{error}</p>}
+                    {(error || ((work.metadataStatus === 'failed' || work.metadataStatus === 'missing') && work.metadataError)) && (
+                      <p className="error-box" role="alert">{error || work.metadataError}</p>
+                    )}
                   </div>
                 )}
               </div>
@@ -2245,7 +2318,9 @@ function App() {
                     <button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button>
                   </div>
                 )}
-                {!workEditorOpen && error && <p className="error-box" role="alert">{error}</p>}
+                {!workEditorOpen && (error || ((work.metadataStatus === 'failed' || work.metadataStatus === 'missing') && work.metadataError)) && (
+                  <p className="error-box" role="alert">{error || work.metadataError}</p>
+                )}
                 {entries.length ? (workTab === 'images' && imageEntries.length > 0 ? (
                   <div className="work-image-grid">
                     {imageEntries.map((item, idx) => (

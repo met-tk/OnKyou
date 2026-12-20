@@ -11,8 +11,12 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayList;
@@ -29,10 +33,14 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import javax.net.ssl.SSLException;
+
 import okhttp3.HttpUrl;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
+
+import org.json.JSONException;
 
 final class DlsiteMetadataClient {
     static final List<String> SUPPORTED_LOCALES = Arrays.asList("ja_jp", "zh_cn", "zh_tw", "en_us", "ko_kr");
@@ -40,8 +48,8 @@ final class DlsiteMetadataClient {
     private static final Pattern STRICT_WORK_CODE_RE = Pattern.compile("(?i)^(?:RJ|BJ|VJ)\\d{6,10}$");
     private static final Pattern BRACKETED_WORK_CODE_RE = Pattern.compile("(?i)^[\\[\\(（【]\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*[\\]\\)）】]$");
     private static final Pattern FSR_ITEM_RE = Pattern.compile("(?i)<li\\b(?=[^>]*data-list_item_product_id=\"((?:RJ|BJ|VJ)\\d{6,10})\")[^>]*>");
-    private static final Pattern FSR_WORK_NAME_RE = Pattern.compile("(?is)<(?:dt|dd|div)\\b[^>]*class=\"[^\"]*\\bwork_name\\b[^\"]*\"[^>]*>.*?<a\\b[^>]*>(.*?)</a>");
-    private static final Pattern FSR_MAKER_NAME_RE = Pattern.compile("(?is)<(?:dd|div)\\b[^>]*class=\"[^\"]*\\bmaker_name\\b[^\"]*\"[^>]*>.*?<a\\b[^>]*>(.*?)</a>");
+    private static final Pattern FSR_WORK_NAME_RE = Pattern.compile("(?is)<(?:dt|dd|div)\\b[^>]*class=\"[^\"]*\\bwork_name\\b[^\"]*\"[^>]*>(?:(?!</(?:dt|dd|div)>).)*?<a\\b[^>]*>(.*?)</a>");
+    private static final Pattern FSR_MAKER_NAME_RE = Pattern.compile("(?is)<(?:dd|div)\\b[^>]*class=\"[^\"]*\\bmaker_name\\b[^\"]*\"[^>]*>(?:(?!</(?:dd|div)>).)*?<a\\b[^>]*>(.*?)</a>");
     private static final Pattern HTML_BR_RE = Pattern.compile("(?i)<br\\s*/?>");
     private static final Pattern HTML_TAG_RE = Pattern.compile("<[^>]+>");
     private static final Pattern HTML_ENTITY_RE = Pattern.compile("&(?:#(\\d+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos|nbsp|hearts|hellip));");
@@ -69,14 +77,145 @@ final class DlsiteMetadataClient {
         loadCache();
     }
 
+    static final class HttpStatusException extends IOException {
+        final int statusCode;
+
+        HttpStatusException(int statusCode) {
+            super(describeHttpStatus(statusCode));
+            this.statusCode = statusCode;
+        }
+    }
+
+    static final class ChallengeBlockedException extends IOException {
+        ChallengeBlockedException(String message) {
+            super(message);
+        }
+    }
+
     private static OkHttpClient buildDefaultHttpClient() {
         return new OkHttpClient.Builder()
-                .connectTimeout(12, TimeUnit.SECONDS)
-                .readTimeout(20, TimeUnit.SECONDS)
-                .callTimeout(20, TimeUnit.SECONDS)
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .callTimeout(15, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build();
+    }
+
+    private static String describeHttpStatus(int code) {
+        if (code == 403) return "DLsite 拒绝访问 (HTTP 403)";
+        if (code == 404) return "作品或接口不存在 (HTTP 404)";
+        if (code == 429) return "请求过于频繁被限流 (HTTP 429)";
+        if (code >= 500) return "DLsite 服务器异常 (HTTP " + code + ")";
+        return "DLsite 返回状态码 " + code;
+    }
+
+    static boolean isFatalHostFailure(Exception err) {
+        if (err instanceof ChallengeBlockedException) return true;
+        if (err instanceof UnknownHostException || err instanceof SSLException || err instanceof ConnectException) {
+            return true;
+        }
+        if (err instanceof HttpStatusException) {
+            int code = ((HttpStatusException) err).statusCode;
+            return code == 429;
+        }
+        return false;
+    }
+
+    static String describeFailure(Exception err) {
+        if (err == null) return "未知错误";
+        if (err instanceof HttpStatusException || err instanceof ChallengeBlockedException || err instanceof SecurityException) {
+            return err.getMessage() != null && !err.getMessage().isEmpty() ? err.getMessage() : "DLsite 请求被拒绝";
+        }
+        if (err instanceof UnknownHostException) {
+            return "域名解析失败，请检查 DNS 或网络连接";
+        }
+        if (err instanceof SocketTimeoutException) {
+            return "请求超时，请检查网络或代理设置";
+        }
+        if (err instanceof InterruptedIOException) {
+            String msg = err.getMessage() == null ? "" : err.getMessage().toLowerCase(Locale.ROOT);
+            if (msg.contains("timeout") || msg.contains("timed out")) {
+                return "请求超时，请检查网络或代理设置";
+            }
+        }
+        if (err instanceof SSLException) {
+            return "HTTPS/TLS 握手失败，请检查网络环境或系统时间";
+        }
+        if (err instanceof ConnectException) {
+            return "网络连接被拒绝或不可达，请检查网络或代理状态";
+        }
+        if (err instanceof JSONException) {
+            return "DLsite 返回内容不是有效 JSON（可能被拦截页或验证页替代）";
+        }
+        String raw = err.getMessage();
+        if (raw == null || raw.trim().isEmpty()) return err.getClass().getSimpleName();
+        return raw.replaceAll("[\\x00-\\x1f\\x7f]", " ").trim();
+    }
+
+    private static String formatAttemptSummary(List<String> attempts, String fallback) {
+        if (attempts == null || attempts.isEmpty()) return fallback;
+        LinkedHashSet<String> uniqueDetails = new LinkedHashSet<>();
+        for (String item : attempts) {
+            int idx = item.indexOf(": ");
+            uniqueDetails.add(idx >= 0 ? item.substring(idx + 2) : item);
+        }
+        String joined;
+        if (uniqueDetails.size() == 1) {
+            joined = uniqueDetails.iterator().next();
+        } else {
+            StringBuilder sb = new StringBuilder();
+            for (String item : attempts) {
+                if (sb.length() > 0) sb.append("；");
+                sb.append(item);
+                if (sb.length() >= 240) break;
+            }
+            joined = sb.toString();
+        }
+        if (joined.length() > 240) {
+            int end = 240;
+            if (Character.isHighSurrogate(joined.charAt(end - 1))) end--;
+            return joined.substring(0, end) + "…";
+        }
+        return joined;
+    }
+
+    private static String stripBomAndTrim(String body) {
+        if (body == null) return "";
+        String s = body;
+        if (!s.isEmpty() && s.charAt(0) == '\uFEFF') s = s.substring(1);
+        return s.trim();
+    }
+
+    private static void validateJsonText(String body) throws IOException {
+        String trimmed = stripBomAndTrim(body);
+        if (trimmed.isEmpty()) return;
+        char first = trimmed.charAt(0);
+        if (first == '{' || first == '[') return;
+        String lower = trimmed.substring(0, Math.min(trimmed.length(), 1024)).toLowerCase(Locale.ROOT);
+        if (first == '<' && (lower.contains("cloudflare") || lower.contains("cf-challenge")
+                || lower.contains("just a moment") || lower.contains("attention required")
+                || lower.contains("captcha") || lower.contains("turnstile"))) {
+            throw new ChallengeBlockedException("DLsite 返回验证拦截页（可能触发风控或需要代理）");
+        }
+        if (first == '<') {
+            throw new IOException("DLsite 返回 HTML 页面而非 JSON（可能被拦截或重定向至验证页）");
+        }
+        throw new IOException("DLsite 返回内容不是有效 JSON");
+    }
+
+    private static String siteReferer(String url) {
+        HttpUrl parsed = HttpUrl.parse(url);
+        if (parsed == null) return "https://www.dlsite.com/";
+        List<String> segs = parsed.pathSegments();
+        if (!segs.isEmpty()) {
+            String first = segs.get(0);
+            if ("maniax".equals(first) || "home".equals(first) || "girls".equals(first)
+                    || "books".equals(first) || "pro".equals(first) || "bl".equals(first)) {
+                return "https://www.dlsite.com/" + first + "/";
+            }
+        }
+        return "https://www.dlsite.com/";
     }
 
     static String normalizeLocale(String locale) {
@@ -143,28 +282,60 @@ final class DlsiteMetadataClient {
         }
 
         JSONObject parsed = null;
-        Exception lastFailure = null;
+        List<String> attempts = new ArrayList<>();
+        boolean abortAll = false;
+        int consecutiveTimeouts = 0;
         for (String site : targetSitesForCode(code)) {
             try {
                 parsed = fetchProductJson(site, code, normLocale);
                 if (parsed != null) break;
+                consecutiveTimeouts = 0;
             } catch (Exception failure) {
-                lastFailure = failure;
+                attempts.add(site + "/product.json: " + describeFailure(failure));
+                if (isFatalHostFailure(failure)) {
+                    abortAll = true;
+                    break;
+                }
+                if (failure instanceof SocketTimeoutException
+                        || (failure instanceof InterruptedIOException
+                        && String.valueOf(failure.getMessage()).toLowerCase(Locale.ROOT).contains("time"))) {
+                    consecutiveTimeouts++;
+                    if (consecutiveTimeouts >= 2) {
+                        abortAll = true;
+                        break;
+                    }
+                } else {
+                    consecutiveTimeouts = 0;
+                }
             }
         }
-        if (parsed == null) {
+        if (parsed == null && !abortAll) {
             for (String site : targetSitesForCode(code)) {
                 try {
                     parsed = fetchInfoAjax(site, code, normLocale);
                     if (parsed != null) break;
+                    consecutiveTimeouts = 0;
                 } catch (Exception failure) {
-                    lastFailure = failure;
+                    attempts.add(site + "/info/ajax: " + describeFailure(failure));
+                    if (isFatalHostFailure(failure)) {
+                        break;
+                    }
+                    if (failure instanceof SocketTimeoutException
+                            || (failure instanceof InterruptedIOException
+                            && String.valueOf(failure.getMessage()).toLowerCase(Locale.ROOT).contains("time"))) {
+                        consecutiveTimeouts++;
+                        if (consecutiveTimeouts >= 2) break;
+                    } else {
+                        consecutiveTimeouts = 0;
+                    }
                 }
             }
         }
         if (parsed == null) {
-            if (lastFailure != null) throw lastFailure;
-            throw new IOException("DLsite 未找到作品 " + code);
+            String msg = formatAttemptSummary(
+                    attempts,
+                    "DLsite 未返回作品 " + code + " 的资料（可能已下架、地区受限或编号不存在）");
+            throw new IOException(msg);
         }
 
         String originalWorkno = parsed.optString("originalWorkno", "");
@@ -230,18 +401,40 @@ final class DlsiteMetadataClient {
         }
 
         boolean anySucceeded = false;
-        Exception lastFailure = null;
+        List<String> attempts = new ArrayList<>();
+        int consecutiveTimeouts = 0;
         for (String url : urls) {
             try {
                 String body = fetchVerifiedString(url, MAX_JSON_BYTES * 2, normLocale, false);
+                validateJsonText(body);
+                String cleanBody = stripBomAndTrim(body);
+                if (cleanBody.isEmpty()) {
+                    throw new IOException("DLsite 搜索返回空响应");
+                }
+                String matched = parseUniqueSearchMatch(cleanBody, targetExact, targetLoose, targetCircleExact, targetCircleLoose);
                 anySucceeded = true;
-                String matched = parseUniqueSearchMatch(body, targetExact, targetLoose, targetCircleExact, targetCircleLoose);
+                consecutiveTimeouts = 0;
                 if (matched != null) return matched;
             } catch (Exception failure) {
-                lastFailure = failure;
+                attempts.add(describeFailure(failure));
+                if (isFatalHostFailure(failure)) {
+                    throw new IOException(describeFailure(failure), failure);
+                }
+                if (failure instanceof SocketTimeoutException
+                        || (failure instanceof InterruptedIOException
+                        && String.valueOf(failure.getMessage()).toLowerCase(Locale.ROOT).contains("time"))) {
+                    consecutiveTimeouts++;
+                    if (consecutiveTimeouts >= 2) {
+                        throw new IOException(describeFailure(failure), failure);
+                    }
+                } else {
+                    consecutiveTimeouts = 0;
+                }
             }
         }
-        if (!anySucceeded && lastFailure != null) throw lastFailure;
+        if (!anySucceeded && !attempts.isEmpty()) {
+            throw new IOException(formatAttemptSummary(attempts, "DLsite 搜索请求失败"));
+        }
         return null;
     }
 
@@ -341,24 +534,63 @@ final class DlsiteMetadataClient {
         return fileName;
     }
 
+    private static String extractProductRecordCode(JSONObject item) {
+        if (item == null) return null;
+        String workno = extractWorkCode(item.optString("workno", ""));
+        if (workno != null) return workno;
+        return extractWorkCode(item.optString("product_id", ""));
+    }
+
     private JSONObject fetchProductJson(String site, String code, String locale) throws Exception {
         String url = "https://www.dlsite.com/" + site + "/api/=/product.json?workno="
                 + URLEncoder.encode(code, "UTF-8")
                 + "&locale=" + URLEncoder.encode(locale, "UTF-8");
         String body = fetchVerifiedString(url, MAX_JSON_BYTES, locale);
-        String trimmed = body.trim();
-        if (trimmed.isEmpty() || "[]".equals(trimmed) || "null".equals(trimmed)) return null;
+        validateJsonText(body);
+        String trimmed = stripBomAndTrim(body);
+        if (trimmed.isEmpty() || "[]".equals(trimmed) || "null".equals(trimmed) || "{}".equals(trimmed)) return null;
 
-        JSONObject work;
+        JSONObject work = null;
+        boolean matchedByObjectKey = false;
         if (trimmed.startsWith("[")) {
             JSONArray arr = new JSONArray(trimmed);
             if (arr.length() == 0) return null;
-            work = arr.getJSONObject(0);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject item = arr.optJSONObject(i);
+                if (item == null) continue;
+                String itemCode = extractProductRecordCode(item);
+                if (code.equals(itemCode)) {
+                    work = item;
+                    break;
+                }
+            }
+            if (work == null) return null;
         } else {
-            work = new JSONObject(trimmed);
+            JSONObject root = new JSONObject(trimmed);
+            JSONObject keyed = root.optJSONObject(code);
+            if (keyed == null) {
+                Iterator<String> keys = root.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    if (code.equalsIgnoreCase(k)) {
+                        keyed = root.optJSONObject(k);
+                        break;
+                    }
+                }
+            }
+            if (keyed != null) {
+                work = keyed;
+                matchedByObjectKey = true;
+            } else {
+                work = root;
+            }
         }
-        String returnedWorkno = extractWorkCode(work.optString("workno", ""));
-        if (returnedWorkno == null || !returnedWorkno.equals(code)) return null;
+        String returnedWorkno = extractProductRecordCode(work);
+        if (returnedWorkno != null && !returnedWorkno.equals(code)) return null;
+        if (returnedWorkno == null) {
+            if (!matchedByObjectKey) return null;
+            returnedWorkno = code;
+        }
 
         String title = work.optString("work_name", "").trim();
         if (title.isEmpty()) return null;
@@ -413,9 +645,12 @@ final class DlsiteMetadataClient {
 
     private JSONObject fetchInfoAjax(String site, String code, String locale) throws Exception {
         String url = "https://www.dlsite.com/" + site + "/product/info/ajax?product_id="
-                + URLEncoder.encode(code, "UTF-8") + "&cdn_cache_min=1";
-        String body = fetchVerifiedString(url, MAX_JSON_BYTES, locale);
-        JSONObject root = new JSONObject(body);
+                + URLEncoder.encode(code, "UTF-8");
+        String body = fetchVerifiedString(url, MAX_JSON_BYTES, locale, false);
+        validateJsonText(body);
+        String trimmed = body.trim();
+        if (trimmed.isEmpty() || "[]".equals(trimmed) || "null".equals(trimmed) || "{}".equals(trimmed)) return null;
+        JSONObject root = new JSONObject(trimmed);
         JSONObject entry = root.optJSONObject(code);
         if (entry == null) {
             Iterator<String> keys = root.keys();
@@ -464,23 +699,30 @@ final class DlsiteMetadataClient {
     private byte[] fetchVerifiedBytes(String startUrl, long maxBytes, String locale, boolean sendLocaleCookie) throws Exception {
         String cookieLocale = normalizeLocale(locale).replace('_', '-');
         String cookieHeader = sendLocaleCookie ? ("adultchecked=1; locale=" + cookieLocale) : "adultchecked=1";
-        String acceptHeader = sendLocaleCookie ? "application/json, */*;q=0.1" : "application/json, text/html;q=0.9, */*;q=0.1";
+        String acceptHeader = sendLocaleCookie ? "application/json, */*;q=0.1" : "application/json, text/javascript, */*;q=0.1";
         String acceptLangHeader = sendLocaleCookie ? "zh-CN,zh;q=0.9,ja;q=0.8" : "ja,zh-CN;q=0.9,en;q=0.8";
         String userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OnKyou/" + BuildConfig.VERSION_NAME;
+        String referer = siteReferer(startUrl);
+        boolean isAjax = startUrl.contains("/ajax");
         String currentUrl = startUrl;
         for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
             HttpUrl parsed = HttpUrl.parse(currentUrl);
-            if (parsed == null || !"https".equalsIgnoreCase(parsed.scheme()) || !isAllowedDlsiteHost(parsed.host())) {
+            if (parsed == null || !"https".equalsIgnoreCase(parsed.scheme())
+                    || parsed.port() != 443
+                    || !parsed.username().isEmpty() || !parsed.password().isEmpty()
+                    || !isAllowedDlsiteHost(parsed.host())) {
                 throw new SecurityException("已拦截非可信 DLsite 域名请求");
             }
-            Request request = new Request.Builder()
+            Request.Builder reqBuilder = new Request.Builder()
                     .url(parsed)
                     .header("User-Agent", userAgent)
                     .header("Cookie", cookieHeader)
                     .header("Accept", acceptHeader)
                     .header("Accept-Language", acceptLangHeader)
-                    .get()
-                    .build();
+                    .header("Referer", referer)
+                    .get();
+            if (isAjax) reqBuilder.header("X-Requested-With", "XMLHttpRequest");
+            Request request = reqBuilder.build();
             try (Response response = http.newCall(request).execute()) {
                 int code = response.code();
                 if (code >= 300 && code < 400) {
@@ -492,7 +734,7 @@ final class DlsiteMetadataClient {
                     continue;
                 }
                 if (!response.isSuccessful() || response.body() == null) {
-                    throw new IOException("DLsite 返回状态码 " + code);
+                    throw new HttpStatusException(code);
                 }
                 long cl = response.body().contentLength();
                 if (cl > maxBytes) throw new IOException("DLsite 响应体积过大");

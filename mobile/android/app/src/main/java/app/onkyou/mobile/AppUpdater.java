@@ -22,10 +22,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -39,10 +41,13 @@ import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -98,11 +103,15 @@ final class AppUpdater {
     private static final int MAX_DYNAMIC_MIRRORS = 12;
     private static final int MAX_DOWNLOAD_MIRRORS = 10;
     private static final int MAX_DYNAMIC_DOWNLOAD_MIRRORS = 6;
+    private static final int MAX_GLOBAL_RACER_THREADS = 24;
     private static final long FAILED_MIRROR_COOLDOWN_MS = 5L * 60_000L;
     private static final long PROGRESS_THROTTLE_MS = 120L;
     private static final ConcurrentHashMap<String, Long> RECENT_FAILED_MIRRORS = new ConcurrentHashMap<>();
+    private static final AtomicInteger GLOBAL_ACTIVE_RACERS = new AtomicInteger(0);
+    private static final Pattern HEX_SHA256_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
     static final DownloadPolicy DEFAULT_DOWNLOAD_POLICY = new DownloadPolicy(
-            6_000L, 10_000L, 20_000L, 10_000L, 4_000L, 4_000L, 32L * 1024L);
+            6_000L, 10_000L, 20_000L, 10_000L, 4_000L, 4_000L, 32L * 1024L,
+            4, 6, 2_000L, 64L * 1024L, 512L * 1024L, 192L * 1024L, 64L * 1024L, 2_000L, 5_000L);
     private static final Pattern SEMVER_PATTERN = Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)$");
     private static final Pattern SHA256_DIGEST = Pattern.compile("^sha256:([0-9a-fA-F]{64})$");
     private static final Pattern SHA256_LINE_PATTERN = Pattern.compile("^([0-9a-fA-F]{64})\\s+\\*?(.+)$");
@@ -197,6 +206,15 @@ final class AppUpdater {
         final long lowSpeedGraceMs;
         final long lowSpeedWindowMs;
         final long minBytesPerSec;
+        final int initialConcurrency;
+        final int maxConcurrency;
+        final long hedgeDelayMs;
+        final long validProgressBytes;
+        final long fastLeaderMinBytes;
+        final long fastLeaderRateBps;
+        final long slowLeaderRateBps;
+        final long slowLeaderWindowMs;
+        final long leaderStallMs;
 
         DownloadPolicy(
                 long connectTimeoutMs,
@@ -207,6 +225,36 @@ final class AppUpdater {
                 long lowSpeedWindowMs,
                 long minBytesPerSec
         ) {
+            this(connectTimeoutMs, readTimeoutMs, finalReadTimeoutMs, responseHeaderTimeoutMs,
+                    lowSpeedGraceMs, lowSpeedWindowMs, minBytesPerSec,
+                    4, 6,
+                    Math.max(250L, Math.min(2_000L, responseHeaderTimeoutMs / 2L)),
+                    64L * 1024L,
+                    512L * 1024L,
+                    Math.max(minBytesPerSec * 2L, 1L),
+                    Math.max(minBytesPerSec, 1L),
+                    Math.max(200L, Math.min(2_000L, lowSpeedWindowMs)),
+                    Math.max(400L, Math.min(5_000L, readTimeoutMs)));
+        }
+
+        DownloadPolicy(
+                long connectTimeoutMs,
+                long readTimeoutMs,
+                long finalReadTimeoutMs,
+                long responseHeaderTimeoutMs,
+                long lowSpeedGraceMs,
+                long lowSpeedWindowMs,
+                long minBytesPerSec,
+                int initialConcurrency,
+                int maxConcurrency,
+                long hedgeDelayMs,
+                long validProgressBytes,
+                long fastLeaderMinBytes,
+                long fastLeaderRateBps,
+                long slowLeaderRateBps,
+                long slowLeaderWindowMs,
+                long leaderStallMs
+        ) {
             this.connectTimeoutMs = connectTimeoutMs;
             this.readTimeoutMs = readTimeoutMs;
             this.finalReadTimeoutMs = finalReadTimeoutMs;
@@ -214,6 +262,50 @@ final class AppUpdater {
             this.lowSpeedGraceMs = lowSpeedGraceMs;
             this.lowSpeedWindowMs = lowSpeedWindowMs;
             this.minBytesPerSec = minBytesPerSec;
+            this.initialConcurrency = Math.max(1, initialConcurrency);
+            this.maxConcurrency = Math.max(this.initialConcurrency, maxConcurrency);
+            this.hedgeDelayMs = Math.max(50L, hedgeDelayMs);
+            this.validProgressBytes = Math.max(1L, validProgressBytes);
+            this.fastLeaderMinBytes = Math.max(1L, fastLeaderMinBytes);
+            this.fastLeaderRateBps = Math.max(1L, fastLeaderRateBps);
+            this.slowLeaderRateBps = Math.max(1L, slowLeaderRateBps);
+            this.slowLeaderWindowMs = Math.max(50L, slowLeaderWindowMs);
+            this.leaderStallMs = Math.max(100L, leaderStallMs);
+        }
+    }
+
+    static final class DownloadCancelGroup {
+        private final AtomicBoolean cancelled;
+        private final Set<Call> calls = Collections.newSetFromMap(new ConcurrentHashMap<>());
+
+        DownloadCancelGroup(AtomicBoolean cancelled) {
+            this.cancelled = cancelled != null ? cancelled : new AtomicBoolean(false);
+        }
+
+        boolean isCancelled() {
+            return cancelled.get();
+        }
+
+        void register(Call call) {
+            if (call == null) return;
+            calls.add(call);
+            if (cancelled.get()) {
+                call.cancel();
+                calls.remove(call);
+            }
+        }
+
+        void unregister(Call call) {
+            if (call != null) calls.remove(call);
+        }
+
+        void cancelAll() {
+            cancelled.set(true);
+            List<Call> snapshot = new ArrayList<>(calls);
+            calls.clear();
+            for (Call call : snapshot) {
+                call.cancel();
+            }
         }
     }
 
@@ -223,10 +315,6 @@ final class AppUpdater {
 
     private static long monotonicNowMs() {
         return System.nanoTime() / 1_000_000L;
-    }
-
-    private static final class SlowDownloadException extends IOException {
-        SlowDownloadException(String message) { super(message); }
     }
 
     private static final class ChecksumMismatchException extends SecurityException {
@@ -586,9 +674,25 @@ final class AppUpdater {
             UrlValidator validator,
             AtomicBoolean cancelled
     ) throws IOException {
+        return executeWithRedirects(client, startUrl, accept, userAgent, activeCall, candidateCall, null, validator, cancelled);
+    }
+
+    private static Response executeWithRedirects(
+            OkHttpClient client,
+            String startUrl,
+            String accept,
+            String userAgent,
+            AtomicReference<Call> activeCall,
+            AtomicReference<Call> candidateCall,
+            DownloadCancelGroup cancelGroup,
+            UrlValidator validator,
+            AtomicBoolean cancelled
+    ) throws IOException {
         String current = validator.validate(startUrl);
         for (int redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
-            if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+            if ((cancelled != null && cancelled.get())
+                    || (cancelGroup != null && cancelGroup.isCancelled())
+                    || Thread.currentThread().isInterrupted()) {
                 throw new IOException("更新请求已取消");
             }
             Request request = new Request.Builder()
@@ -600,16 +704,29 @@ final class AppUpdater {
             Call call = client.newCall(request);
             if (candidateCall != null) candidateCall.set(call);
             if (activeCall != null) activeCall.set(call);
-            if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+            if (cancelGroup != null) cancelGroup.register(call);
+            if ((cancelled != null && cancelled.get())
+                    || (cancelGroup != null && cancelGroup.isCancelled())
+                    || Thread.currentThread().isInterrupted()) {
                 call.cancel();
+                if (cancelGroup != null) cancelGroup.unregister(call);
                 throw new IOException("更新请求已取消");
             }
-            Response response = call.execute();
+            Response response;
+            try {
+                response = call.execute();
+            } catch (IOException err) {
+                if (cancelGroup != null) cancelGroup.unregister(call);
+                throw err;
+            }
             int code = response.code();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String location = response.header("Location");
                 response.close();
-                if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                if (cancelGroup != null) cancelGroup.unregister(call);
+                if ((cancelled != null && cancelled.get())
+                        || (cancelGroup != null && cancelGroup.isCancelled())
+                        || Thread.currentThread().isInterrupted()) {
                     throw new IOException("更新请求已取消");
                 }
                 if (location == null || location.trim().isEmpty()) {
@@ -622,6 +739,7 @@ final class AppUpdater {
             }
             if (!response.isSuccessful()) {
                 response.close();
+                if (cancelGroup != null) cancelGroup.unregister(call);
                 if (code == 403 || code == 429) {
                     throw new IOException("GitHub 接口请求受限 (HTTP " + code + ")");
                 }
@@ -719,26 +837,47 @@ final class AppUpdater {
             AtomicReference<Call> activeCall,
             AtomicBoolean cancelled
     ) {
+        return fetchDynamicMirrors(listClient, mirrorListUrls, currentVersion, excludedApexes, activeCall, null, cancelled);
+    }
+
+    private static List<String> fetchDynamicMirrors(
+            OkHttpClient listClient,
+            List<String> mirrorListUrls,
+            String currentVersion,
+            Set<String> excludedApexes,
+            AtomicReference<Call> activeCall,
+            DownloadCancelGroup cancelGroup,
+            AtomicBoolean cancelled
+    ) {
         for (String listUrl : mirrorListUrls) {
-            if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+            if ((cancelled != null && cancelled.get())
+                    || (cancelGroup != null && cancelGroup.isCancelled())
+                    || Thread.currentThread().isInterrupted()) {
                 return Collections.emptyList();
             }
+            AtomicReference<Call> callRef = new AtomicReference<>();
             try (Response res = executeWithRedirects(
                     listClient,
                     listUrl,
                     "application/json",
                     "OnKyou-Android/" + currentVersion,
                     activeCall,
-                    null,
+                    callRef,
+                    cancelGroup,
                     AppUpdater::trustedJsDelivrUrl,
                     cancelled)) {
                 JSONObject json = new JSONObject(new String(readLimitedBytes(res, MAX_MIRROR_LIST_BYTES), StandardCharsets.UTF_8));
                 List<String> nodes = parseMirrorHubNodes(json, excludedApexes);
                 if (!nodes.isEmpty()) return nodes;
             } catch (Exception ignored) {
-                if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                if ((cancelled != null && cancelled.get())
+                        || (cancelGroup != null && cancelGroup.isCancelled())
+                        || Thread.currentThread().isInterrupted()) {
                     return Collections.emptyList();
                 }
+            } finally {
+                Call c = callRef.get();
+                if (c != null && cancelGroup != null) cancelGroup.unregister(c);
             }
         }
         return Collections.emptyList();
@@ -988,215 +1127,427 @@ final class AppUpdater {
         return null;
     }
 
-    private static void downloadFromCandidate(
+    private static final class CandidateSource {
+        final String mirrorBase;
+        final String url;
+        final String apex;
+        final UrlValidator validator;
+        final boolean isOfficial;
+        final boolean cooling;
+
+        CandidateSource(String mirrorBase, String url, String apex, UrlValidator validator, boolean isOfficial, boolean cooling) {
+            this.mirrorBase = mirrorBase;
+            this.url = url;
+            this.apex = apex;
+            this.validator = validator;
+            this.isOfficial = isOfficial;
+            this.cooling = cooling;
+        }
+    }
+
+    private static final class RacerState {
+        final int slot;
+        final CandidateSource source;
+        final File partFile;
+        final AtomicBoolean workerCancelled = new AtomicBoolean(false);
+        final AtomicBoolean headersValid = new AtomicBoolean(false);
+        final AtomicBoolean finished = new AtomicBoolean(false);
+        final AtomicBoolean headerTimedOut = new AtomicBoolean(false);
+        final AtomicBoolean readTimedOut = new AtomicBoolean(false);
+        final AtomicReference<Call> activeCall = new AtomicReference<>();
+        final AtomicLong headerDeadlineMs = new AtomicLong(0L);
+        final AtomicLong lastProgressMs = new AtomicLong(0L);
+        final AtomicLong receivedBytes = new AtomicLong(0L);
+        final AtomicLong totalBytes = new AtomicLong(0L);
+        final AtomicLong recentRateBps = new AtomicLong(0L);
+        final AtomicLong slowSinceMs = new AtomicLong(0L);
+
+        RacerState(int slot, CandidateSource source, File partFile, long initialHeaderDeadlineMs) {
+            this.slot = slot;
+            this.source = source;
+            this.partFile = partFile;
+            this.headerDeadlineMs.set(initialHeaderDeadlineMs);
+        }
+
+        void cancel() {
+            workerCancelled.set(true);
+            Call c = activeCall.get();
+            if (c != null) c.cancel();
+        }
+    }
+
+    private static final class RaceEvent {
+        static final int HEADER_VALID = 1;
+        static final int PROGRESS = 2;
+        static final int SUCCEEDED = 3;
+        static final int FAILED = 4;
+        static final int DYNAMIC_READY = 5;
+
+        final int type;
+        final RacerState racer;
+        final Exception error;
+        final List<String> dynamicBases;
+
+        RaceEvent(int type, RacerState racer, Exception error, List<String> dynamicBases) {
+            this.type = type;
+            this.racer = racer;
+            this.error = error;
+            this.dynamicBases = dynamicBases;
+        }
+    }
+
+    private static void validateApkResponseHeader(Response apkRes, long expectedAssetSize) throws IOException {
+        if (apkRes.body() == null) throw new InvalidResponse("安装包响应内容为空");
+        String contentType = apkRes.header("Content-Type", "");
+        if (contentType != null) {
+            String media = contentType.toLowerCase(Locale.ROOT);
+            int semi = media.indexOf(';');
+            if (semi >= 0) media = media.substring(0, semi);
+            media = media.trim();
+            if (media.startsWith("text/")
+                    || "application/json".equals(media)
+                    || "application/xml".equals(media)
+                    || "application/xhtml+xml".equals(media)) {
+                throw new InvalidResponse("下载源返回了非安装包内容 (" + media + ")");
+            }
+        }
+        long headerLen = apkRes.body().contentLength();
+        if (headerLen > MAX_APK_BYTES) {
+            throw new InvalidResponse("APK 安装包体积超出安全限制");
+        }
+        if (headerLen >= 0L && expectedAssetSize > 0L && headerLen != expectedAssetSize) {
+            throw new InvalidResponse("安装包体积与发布清单不匹配");
+        }
+    }
+
+    private static String fetchOfficialChecksum(
             OkHttpClient client,
             ScheduledExecutorService watchdog,
             DownloadPolicy policy,
-            boolean allowLowSpeedAbort,
-            File partFile,
-            File finalFile,
-            String assetName,
-            long assetSize,
-            String assetUrl,
-            String checksumUrl,
-            String knownSha,
-            AtomicReference<String> resolvedShaRef,
+            UpdateInfo info,
             String userAgent,
-            UrlValidator validator,
-            ProgressCallback progressCallback,
             AtomicBoolean cancelled,
-            AtomicReference<Call> activeCall
+            AtomicReference<Call> activeCall,
+            DownloadCancelGroup cancelGroup
     ) throws Exception {
-        if (partFile.exists()) partFile.delete();
-        if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
-
-        long effectiveReadTimeoutMs = allowLowSpeedAbort ? policy.readTimeoutMs : policy.finalReadTimeoutMs;
-        long tickMs = Math.max(20L, Math.min(250L, Math.min(policy.responseHeaderTimeoutMs, effectiveReadTimeoutMs) / 4L));
-
-        AtomicReference<Call> candidateCall = new AtomicReference<>();
-        AtomicBoolean headersReady = new AtomicBoolean(false);
-        AtomicBoolean streamFinished = new AtomicBoolean(false);
+        if (info.checksumUrl == null || info.checksumUrl.isEmpty()) {
+            throw new IOException("缺少安装包 SHA-256 校验值");
+        }
+        AtomicReference<Call> callRef = new AtomicReference<>();
         AtomicBoolean headerTimedOut = new AtomicBoolean(false);
-        AtomicBoolean readTimedOut = new AtomicBoolean(false);
-        AtomicBoolean slowAborted = new AtomicBoolean(false);
-        java.util.concurrent.atomic.AtomicLong headerDeadlineMs = new java.util.concurrent.atomic.AtomicLong(
-                monotonicNowMs() + policy.responseHeaderTimeoutMs);
-        java.util.concurrent.atomic.AtomicLong streamStartMs = new java.util.concurrent.atomic.AtomicLong(0L);
-        java.util.concurrent.atomic.AtomicLong lastReadMs = new java.util.concurrent.atomic.AtomicLong(0L);
-        java.util.concurrent.atomic.AtomicLong totalBytesRead = new java.util.concurrent.atomic.AtomicLong(0L);
-        java.util.concurrent.atomic.AtomicLong windowStartMs = new java.util.concurrent.atomic.AtomicLong(0L);
-        java.util.concurrent.atomic.AtomicLong windowStartBytes = new java.util.concurrent.atomic.AtomicLong(0L);
+        AtomicBoolean done = new AtomicBoolean(false);
+        long deadline = monotonicNowMs() + policy.responseHeaderTimeoutMs;
+        long tickMs = Math.max(20L, Math.min(250L, policy.responseHeaderTimeoutMs / 4L));
+        ScheduledFuture<?> guard = watchdog.scheduleAtFixedRate(() -> {
+            if (done.get()) return;
+            if (cancelGroup.isCancelled()) {
+                Call c = callRef.get();
+                if (c != null) c.cancel();
+                return;
+            }
+            if (monotonicNowMs() >= deadline) {
+                headerTimedOut.set(true);
+                Call c = callRef.get();
+                if (c != null) c.cancel();
+            }
+        }, tickMs, tickMs, TimeUnit.MILLISECONDS);
+        try (Response sumRes = executeWithRedirects(client, info.checksumUrl, "*/*", userAgent,
+                activeCall, callRef, cancelGroup, AppUpdater::trustedUpdateUrl, cancelled)) {
+            if (headerTimedOut.get()) throw new IOException("下载源连接超时");
+            byte[] sumBytes = readLimitedBytes(sumRes, MAX_CHECKSUMS_BYTES);
+            String sha = parseSha256Sums(new String(sumBytes, StandardCharsets.UTF_8), info.assetName);
+            if (sha == null) {
+                throw new IOException("校验清单中缺少 APK 的 SHA-256 校验值");
+            }
+            return sha;
+        } catch (IOException err) {
+            if (cancelGroup.isCancelled()) throw err;
+            if (headerTimedOut.get()) throw new IOException("下载源连接超时", err);
+            throw err;
+        } finally {
+            done.set(true);
+            guard.cancel(false);
+            Call c = callRef.get();
+            if (c != null) {
+                cancelGroup.unregister(c);
+                if (activeCall != null) activeCall.compareAndSet(c, null);
+            }
+        }
+    }
 
-        ScheduledFuture<?> guardTask = watchdog.scheduleAtFixedRate(() -> {
-            if (streamFinished.get()) return;
-            if (cancelled != null && cancelled.get()) {
-                Call c = candidateCall.get();
+    private static boolean isCoolingMirror(String base, long now) {
+        Long failedAt = RECENT_FAILED_MIRRORS.get(base);
+        if (failedAt == null) return false;
+        if (now - failedAt < FAILED_MIRROR_COOLDOWN_MS) return true;
+        RECENT_FAILED_MIRRORS.remove(base, failedAt);
+        return false;
+    }
+
+    private static void addMirrorCandidates(
+            List<String> rawBases,
+            int maxMirrors,
+            String assetUrl,
+            long now,
+            Set<String> seenUrls,
+            Set<String> seenApexes,
+            List<CandidateSource> healthyOut,
+            List<CandidateSource> coolingOut
+    ) {
+        if (assetUrl == null || assetUrl.isEmpty()) return;
+        int added = 0;
+        for (String raw : rawBases) {
+            if (added >= maxMirrors) break;
+            String base;
+            try { base = validateMirrorBase(raw); } catch (Exception ignored) { continue; }
+            String fullUrl = base + "/" + assetUrl;
+            if (!seenUrls.add(fullUrl)) continue;
+            HttpUrl parsed = HttpUrl.parse(base);
+            String apex = parsed != null ? mirrorApex(parsed.host()) : base;
+            seenApexes.add(apex);
+            final String capturedBase = base;
+            boolean cooling = isCoolingMirror(base, now);
+            CandidateSource src = new CandidateSource(
+                    capturedBase, fullUrl, apex,
+                    target -> trustedMirrorRequestUrl(target, capturedBase),
+                    false, cooling);
+            if (cooling) coolingOut.add(src);
+            else healthyOut.add(src);
+            added++;
+        }
+    }
+
+    private static void buildCandidateQueues(
+            UpdateInfo info,
+            List<String> safeBuiltIns,
+            Deque<CandidateSource> healthyQueue,
+            Deque<CandidateSource> coolingQueue,
+            Set<String> seenUrls,
+            Set<String> seenApexes
+    ) {
+        long now = monotonicNowMs();
+        if (RECENT_FAILED_MIRRORS.size() > 128) {
+            RECENT_FAILED_MIRRORS.entrySet().removeIf(entry -> now - entry.getValue() >= FAILED_MIRROR_COOLDOWN_MS);
+        }
+        List<CandidateSource> healthyMirrors = new ArrayList<>();
+        List<CandidateSource> coolingMirrors = new ArrayList<>();
+        boolean hasOfficial = info.assetUrl != null && !info.assetUrl.isEmpty();
+        CandidateSource official = hasOfficial
+                ? new CandidateSource(null, info.assetUrl, "github.com", AppUpdater::trustedUpdateUrl, true, false)
+                : null;
+
+        if (!info.mirrorBases.isEmpty()) {
+            List<String> combined = new ArrayList<>(info.mirrorBases);
+            combined.addAll(safeBuiltIns);
+            addMirrorCandidates(combined, MAX_DOWNLOAD_MIRRORS, info.assetUrl, now,
+                    seenUrls, seenApexes, healthyMirrors, coolingMirrors);
+            healthyQueue.addAll(healthyMirrors);
+            if (official != null && seenUrls.add(official.url)) {
+                healthyQueue.add(official);
+            }
+            coolingQueue.addAll(coolingMirrors);
+        } else {
+            if (official != null && seenUrls.add(official.url)) {
+                healthyQueue.add(official);
+            }
+            addMirrorCandidates(safeBuiltIns, MAX_DOWNLOAD_MIRRORS, info.assetUrl, now,
+                    seenUrls, seenApexes, healthyMirrors, coolingMirrors);
+            healthyQueue.addAll(healthyMirrors);
+            coolingQueue.addAll(coolingMirrors);
+        }
+    }
+
+    private static CandidateSource pollNextCandidate(
+            Deque<CandidateSource> healthyQueue,
+            Deque<CandidateSource> coolingQueue,
+            Set<String> activeApexes,
+            boolean preferDistinctApex
+    ) {
+        if (preferDistinctApex) {
+            CandidateSource distinctHealthy = pollDistinctApex(healthyQueue, activeApexes);
+            if (distinctHealthy != null) return distinctHealthy;
+            CandidateSource distinctCooling = pollDistinctApex(coolingQueue, activeApexes);
+            if (distinctCooling != null) return distinctCooling;
+        }
+        if (!healthyQueue.isEmpty()) return healthyQueue.pollFirst();
+        if (!coolingQueue.isEmpty()) return coolingQueue.pollFirst();
+        return null;
+    }
+
+    private static CandidateSource pollDistinctApex(Deque<CandidateSource> queue, Set<String> activeApexes) {
+        if (queue.isEmpty()) return null;
+        CandidateSource chosen = null;
+        List<CandidateSource> skipped = new ArrayList<>();
+        while (!queue.isEmpty()) {
+            CandidateSource c = queue.pollFirst();
+            if (!activeApexes.contains(c.apex)) {
+                chosen = c;
+                break;
+            }
+            skipped.add(c);
+        }
+        for (int i = skipped.size() - 1; i >= 0; i--) {
+            queue.addFirst(skipped.get(i));
+        }
+        return chosen;
+    }
+
+    private static void runRacer(
+            OkHttpClient client,
+            ScheduledExecutorService watchdog,
+            DownloadPolicy policy,
+            RacerState state,
+            File finalFile,
+            long expectedAssetSize,
+            String expectedSha,
+            String userAgent,
+            DownloadCancelGroup cancelGroup,
+            AtomicBoolean wonRace,
+            AtomicBoolean raceClosed,
+            Object promotionLock,
+            LinkedBlockingQueue<RaceEvent> events
+    ) {
+        long tickMs = Math.max(20L, Math.min(250L, Math.min(policy.responseHeaderTimeoutMs, policy.finalReadTimeoutMs) / 4L));
+        ScheduledFuture<?> guard = watchdog.scheduleAtFixedRate(() -> {
+            if (state.finished.get()) return;
+            if (cancelGroup.isCancelled() || state.workerCancelled.get()) {
+                Call c = state.activeCall.get();
                 if (c != null) c.cancel();
                 return;
             }
             long now = monotonicNowMs();
-            if (!headersReady.get()) {
-                if (now >= headerDeadlineMs.get()) {
-                    headerTimedOut.set(true);
-                    Call c = candidateCall.get();
+            if (!state.headersValid.get()) {
+                if (now >= state.headerDeadlineMs.get()) {
+                    state.headerTimedOut.set(true);
+                    Call c = state.activeCall.get();
                     if (c != null) c.cancel();
                 }
                 return;
             }
-            if (now - lastReadMs.get() >= effectiveReadTimeoutMs) {
-                readTimedOut.set(true);
-                Call c = candidateCall.get();
+            if (now - state.lastProgressMs.get() >= policy.finalReadTimeoutMs) {
+                state.readTimedOut.set(true);
+                Call c = state.activeCall.get();
                 if (c != null) c.cancel();
-                return;
-            }
-            if (allowLowSpeedAbort && policy.minBytesPerSec > 0L) {
-                long started = streamStartMs.get();
-                if (started > 0L && now - started >= policy.lowSpeedGraceMs) {
-                    long ws = windowStartMs.get();
-                    if (ws == 0L) {
-                        windowStartMs.set(now);
-                        windowStartBytes.set(totalBytesRead.get());
-                    } else {
-                        long elapsed = now - ws;
-                        if (elapsed >= policy.lowSpeedWindowMs) {
-                            long bytesInWindow = totalBytesRead.get() - windowStartBytes.get();
-                            long bytesPerSec = (bytesInWindow * 1000L) / Math.max(1L, elapsed);
-                            if (bytesPerSec < policy.minBytesPerSec) {
-                                slowAborted.set(true);
-                                Call c = candidateCall.get();
-                                if (c != null) c.cancel();
-                            } else {
-                                windowStartMs.set(now);
-                                windowStartBytes.set(totalBytesRead.get());
-                            }
-                        }
-                    }
-                }
             }
         }, tickMs, tickMs, TimeUnit.MILLISECONDS);
 
+        boolean promoted = false;
         try {
-            String expectedSha = knownSha;
-            if (expectedSha == null) {
-                if (checksumUrl == null || checksumUrl.isEmpty()) {
-                    throw new IOException("缺少安装包 SHA-256 校验值");
-                }
-                headerDeadlineMs.set(monotonicNowMs() + policy.responseHeaderTimeoutMs);
-                try (Response sumRes = executeWithRedirects(client, checksumUrl, "*/*", userAgent,
-                        activeCall, candidateCall, validator, cancelled)) {
-                    if (headerTimedOut.get()) throw new IOException("下载源连接超时");
-                    byte[] sumBytes = readLimitedBytes(sumRes, MAX_CHECKSUMS_BYTES);
-                    expectedSha = parseSha256Sums(new String(sumBytes, StandardCharsets.UTF_8), assetName);
-                    if (expectedSha == null) {
-                        throw new IOException("校验清单中缺少 APK 的 SHA-256 校验值");
-                    }
-                    if (resolvedShaRef != null) resolvedShaRef.set(expectedSha);
-                } catch (IOException err) {
-                    if (cancelled != null && cancelled.get()) throw err;
-                    if (headerTimedOut.get()) throw new IOException("下载源连接超时", err);
-                    throw err;
-                }
+            if (state.partFile.exists()) state.partFile.delete();
+            if (cancelGroup.isCancelled() || state.workerCancelled.get()) {
+                throw new IOException("更新请求已取消");
             }
+            try (Response apkRes = executeWithRedirects(client, state.source.url, "*/*", userAgent,
+                    null, state.activeCall, cancelGroup, state.source.validator, state.workerCancelled)) {
+                if (state.headerTimedOut.get()) throw new IOException("下载源连接超时");
+                if (cancelGroup.isCancelled() || state.workerCancelled.get()) {
+                    throw new IOException("更新请求已取消");
+                }
+                validateApkResponseHeader(apkRes, expectedAssetSize);
 
-            if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
-            headerDeadlineMs.set(monotonicNowMs() + policy.responseHeaderTimeoutMs);
-            if (progressCallback != null) {
-                progressCallback.onProgress(0L, Math.max(0L, assetSize), null);
-            }
-
-            try (Response apkRes = executeWithRedirects(client, assetUrl, "*/*", userAgent,
-                    activeCall, candidateCall, validator, cancelled)) {
-                if (headerTimedOut.get()) throw new IOException("下载源连接超时");
-                if (apkRes.body() == null) throw new InvalidResponse("安装包响应内容为空");
                 long headerLen = apkRes.body().contentLength();
-                long totalBytes = headerLen > 0 ? headerLen : Math.max(0L, assetSize);
-                if (totalBytes > MAX_APK_BYTES) {
-                    throw new InvalidResponse("APK 安装包体积超出安全限制");
-                }
+                long totalBytes = headerLen > 0L ? headerLen : Math.max(0L, expectedAssetSize);
+                long nowInit = monotonicNowMs();
+                state.totalBytes.set(totalBytes);
+                state.lastProgressMs.set(nowInit);
+                state.headersValid.set(true);
+                events.offer(new RaceEvent(RaceEvent.HEADER_VALID, state, null, null));
 
                 MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                long nowInit = monotonicNowMs();
-                streamStartMs.set(nowInit);
-                lastReadMs.set(nowInit);
-                headersReady.set(true);
-
-                if (cancelled != null && cancelled.get()) {
-                    throw new IOException("用户取消更新");
-                }
                 long received = 0L;
+                long sampleStartMs = nowInit;
+                long sampleStartBytes = 0L;
                 long lastEmitMs = 0L;
+                long rateSampleWindowMs = Math.max(150L, Math.min(1_000L, policy.slowLeaderWindowMs / 2L));
+
                 try (InputStream in = apkRes.body().byteStream();
-                     FileOutputStream out = new FileOutputStream(partFile)) {
+                     FileOutputStream out = new FileOutputStream(state.partFile)) {
                     byte[] buffer = new byte[32 * 1024];
                     int count;
                     while ((count = in.read(buffer)) != -1) {
-                        if (cancelled != null && cancelled.get()) {
-                            throw new IOException("用户取消更新");
+                        if (cancelGroup.isCancelled() || state.workerCancelled.get()) {
+                            throw new IOException("更新请求已取消");
                         }
-                        if (slowAborted.get()) {
-                            throw new SlowDownloadException("下载源速度过慢，正在切换");
-                        }
-                        if (readTimedOut.get()) {
+                        if (state.readTimedOut.get()) {
                             throw new IOException("下载源响应停滞");
                         }
                         received += count;
-                        totalBytesRead.set(received);
                         long now = monotonicNowMs();
-                        lastReadMs.set(now);
+                        state.receivedBytes.set(received);
+                        state.lastProgressMs.set(now);
                         if (received > MAX_APK_BYTES) {
                             throw new InvalidResponse("APK 安装包体积超出安全限制");
                         }
+                        long sampleElapsed = now - sampleStartMs;
+                        if (sampleElapsed >= rateSampleWindowMs) {
+                            long bps = ((received - sampleStartBytes) * 1000L) / Math.max(1L, sampleElapsed);
+                            state.recentRateBps.set(bps);
+                            sampleStartMs = now;
+                            sampleStartBytes = received;
+                        } else if (sampleStartBytes == 0L && now > nowInit) {
+                            long bps = (received * 1000L) / Math.max(1L, now - nowInit);
+                            state.recentRateBps.set(bps);
+                        }
                         digest.update(buffer, 0, count);
                         out.write(buffer, 0, count);
-
-                        if (progressCallback != null && (lastEmitMs == 0L || now - lastEmitMs >= PROGRESS_THROTTLE_MS)) {
+                        if (lastEmitMs == 0L || now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
                             lastEmitMs = now;
-                            Integer pct = totalBytes > 0 ? Math.min(99, (int) Math.round((received * 100.0) / totalBytes)) : null;
-                            progressCallback.onProgress(received, totalBytes, pct);
+                            events.offer(new RaceEvent(RaceEvent.PROGRESS, state, null, null));
                         }
                     }
-                    if (cancelled != null && cancelled.get()) {
-                        throw new IOException("用户取消更新");
+                    if (cancelGroup.isCancelled() || state.workerCancelled.get()) {
+                        throw new IOException("更新请求已取消");
                     }
-                    if (slowAborted.get()) {
-                        throw new SlowDownloadException("下载源速度过慢，正在切换");
-                    }
-                    if (readTimedOut.get()) {
+                    if (state.readTimedOut.get()) {
                         throw new IOException("下载源响应停滞");
                     }
                     out.getFD().sync();
                 }
 
-                streamFinished.set(true);
-                if (progressCallback != null) {
-                    progressCallback.onProgress(received, totalBytes > 0 ? totalBytes : received, 100);
+                if (expectedAssetSize > 0L && received != expectedAssetSize) {
+                    throw new InvalidResponse("安装包下载不完整");
                 }
-
                 byte[] actualBytes = digest.digest();
                 byte[] expectedBytes = hexToBytes(expectedSha);
                 if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
                     throw new ChecksumMismatchException("安装包 SHA-256 校验失败，文件可能已损坏");
                 }
+                synchronized (promotionLock) {
+                    if (cancelGroup.isCancelled() || state.workerCancelled.get() || raceClosed.get()) {
+                        throw new IOException("更新请求已取消");
+                    }
+                    if (!wonRace.compareAndSet(false, true)) {
+                        throw new IOException("其他下载源已率先完成");
+                    }
+                    if (finalFile.exists()) finalFile.delete();
+                    if (!state.partFile.renameTo(finalFile)) {
+                        wonRace.set(false);
+                        throw new InvalidResponse("无法保存已校验的安装包");
+                    }
+                    promoted = true;
+                }
+                state.finished.set(true);
+                events.offer(new RaceEvent(RaceEvent.SUCCEEDED, state, null, null));
             } catch (IOException err) {
-                if (cancelled != null && cancelled.get()) throw err;
-                if (slowAborted.get()) throw new SlowDownloadException("下载源速度过慢，正在切换");
-                if (readTimedOut.get()) throw new IOException("下载源响应停滞", err);
-                if (headerTimedOut.get()) throw new IOException("下载源连接超时", err);
+                if (state.headerTimedOut.get() && !cancelGroup.isCancelled() && !state.workerCancelled.get()) {
+                    throw new IOException("下载源连接超时", err);
+                }
+                if (state.readTimedOut.get() && !cancelGroup.isCancelled() && !state.workerCancelled.get()) {
+                    throw new IOException("下载源响应停滞", err);
+                }
                 throw err;
             }
-
-            if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
-            if (finalFile.exists()) finalFile.delete();
-            if (!partFile.renameTo(finalFile)) {
-                throw new InvalidResponse("无法保存已校验的安装包");
-            }
+        } catch (Exception err) {
+            state.finished.set(true);
+            events.offer(new RaceEvent(RaceEvent.FAILED, state, err, null));
         } finally {
-            streamFinished.set(true);
-            guardTask.cancel(false);
-            if (activeCall != null) {
-                Call c = candidateCall.get();
-                if (c != null) activeCall.compareAndSet(c, null);
+            state.finished.set(true);
+            guard.cancel(false);
+            Call c = state.activeCall.get();
+            if (c != null) cancelGroup.unregister(c);
+            if (!promoted && state.partFile.exists()) {
+                state.partFile.delete();
             }
+            GLOBAL_ACTIVE_RACERS.decrementAndGet();
         }
     }
 
@@ -1211,11 +1562,28 @@ final class AppUpdater {
             List<String> mirrorListUrls,
             DownloadPolicy policy
     ) throws Exception {
+        return downloadVerifiedFile(updatesDir, info, progressCallback, cancelled, activeCall, null,
+                client, builtInMirrors, mirrorListUrls, policy);
+    }
+
+    static File downloadVerifiedFile(
+            File updatesDir,
+            UpdateInfo info,
+            ProgressCallback progressCallback,
+            AtomicBoolean cancelled,
+            AtomicReference<Call> activeCall,
+            DownloadCancelGroup externalCancelGroup,
+            OkHttpClient client,
+            List<String> builtInMirrors,
+            List<String> mirrorListUrls,
+            DownloadPolicy policy
+    ) throws Exception {
         if (updatesDir == null || info == null) throw new IllegalArgumentException("更新参数无效");
         if (!updatesDir.exists() && !updatesDir.mkdirs()) {
             throw new IOException("无法创建临时更新目录");
         }
         DownloadPolicy effectivePolicy = policy != null ? policy : DEFAULT_DOWNLOAD_POLICY;
+        DownloadCancelGroup cancelGroup = externalCancelGroup != null ? externalCancelGroup : new DownloadCancelGroup(cancelled);
         OkHttpClient downloadClient = client.newBuilder()
                 .connectTimeout(effectivePolicy.connectTimeoutMs, TimeUnit.MILLISECONDS)
                 .readTimeout(effectivePolicy.finalReadTimeoutMs, TimeUnit.MILLISECONDS)
@@ -1230,10 +1598,21 @@ final class AppUpdater {
             t.setDaemon(true);
             return t;
         });
+        AtomicInteger threadSeq = new AtomicInteger(1);
+        ExecutorService racerPool = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "onkyou-update-racer-" + threadSeq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
 
         String userAgent = "OnKyou-Android/" + info.currentVersion;
+        List<RacerState> inFlight = new ArrayList<>();
+        final Object promotionLock = new Object();
+        final AtomicBoolean raceClosed = new AtomicBoolean(false);
+        File finalFile = null;
+        boolean won = false;
         try {
-            if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
+            if (cancelGroup.isCancelled()) throw new IOException("用户取消更新");
 
             if (info.assetName == null || info.assetName.isEmpty()
                     || info.assetName.contains("/") || info.assetName.contains("\\")
@@ -1241,169 +1620,344 @@ final class AppUpdater {
                 throw new SecurityException("非法安装包文件名");
             }
             String canonicalDir = updatesDir.getCanonicalPath() + File.separator;
-            File partFile = new File(updatesDir, info.assetName + ".part");
-            File finalFile = new File(updatesDir, info.assetName);
-            if (!partFile.getCanonicalPath().startsWith(canonicalDir)
-                    || !finalFile.getCanonicalPath().startsWith(canonicalDir)) {
+            finalFile = new File(updatesDir, info.assetName);
+            if (!finalFile.getCanonicalPath().startsWith(canonicalDir)) {
                 throw new SecurityException("非法安装包文件名");
             }
+            if (finalFile.exists()) finalFile.delete();
+
+            if (progressCallback != null) {
+                progressCallback.onProgress(0L, Math.max(0L, info.assetSize), null);
+            }
+
+            // If manifest omits assetSha256, fetch official checksum first so mirror races remain cryptographically pinned.
+            String expectedSha = info.assetSha256;
+            if (expectedSha == null) {
+                expectedSha = fetchOfficialChecksum(downloadClient, watchdog, effectivePolicy,
+                        info, userAgent, cancelled, activeCall, cancelGroup);
+            }
+            if (expectedSha == null || !HEX_SHA256_PATTERN.matcher(expectedSha).matches()) {
+                throw new SecurityException("安装包 SHA-256 校验值格式无效");
+            }
+            if (cancelGroup.isCancelled()) throw new IOException("用户取消更新");
 
             List<String> safeBuiltIns = builtInMirrors != null ? builtInMirrors : Collections.emptyList();
             List<String> safeMirrorLists = mirrorListUrls != null ? mirrorListUrls : Collections.emptyList();
             boolean hasMirrorLists = !safeMirrorLists.isEmpty();
 
-            if (!info.mirrorBases.isEmpty()) {
-                List<String> combined = new ArrayList<>(info.mirrorBases);
-                combined.addAll(safeBuiltIns);
-                List<String> primary = orderMirrorsByHealth(combined);
-                Set<String> triedApexes = new HashSet<>();
-                AtomicReference<String> lastSlowMirrorRef = new AtomicReference<>();
-                Exception lastMirrorError = null;
-                boolean canTryOfficialLast = info.assetUrl != null && !info.assetUrl.isEmpty();
+            Deque<CandidateSource> healthyQueue = new ArrayDeque<>();
+            Deque<CandidateSource> coolingQueue = new ArrayDeque<>();
+            Set<String> seenUrls = new HashSet<>();
+            Set<String> seenApexes = new HashSet<>();
+            buildCandidateQueues(info, safeBuiltIns, healthyQueue, coolingQueue, seenUrls, seenApexes);
+
+            if (healthyQueue.isEmpty() && coolingQueue.isEmpty() && !hasMirrorLists) {
+                throw new IOException("缺少可用的下载源");
+            }
+
+            LinkedBlockingQueue<RaceEvent> events = new LinkedBlockingQueue<>();
+            AtomicBoolean wonRace = new AtomicBoolean(false);
+            AtomicInteger slotSeq = new AtomicInteger(0);
+            String pinnedSha = expectedSha;
+
+            boolean dynamicStarted = false;
+            boolean dynamicDone = !hasMirrorLists;
+            Exception lastFailure = null;
+            RacerState leader = null;
+            boolean loserCutActive = false;
+            long raceStartMs = monotonicNowMs();
+            long lastLaunchMs = raceStartMs;
+            long rehedgeProtectUntilMs = 0L;
+            long maxEmittedBytes = 0L;
+            Integer maxEmittedPercent = null;
+            long lastProgressEmitMs = 0L;
+            boolean hasValidProgress = false;
+
+            java.util.function.Function<CandidateSource, Boolean> launch = src -> {
+                if (GLOBAL_ACTIVE_RACERS.get() >= MAX_GLOBAL_RACER_THREADS) {
+                    return Boolean.FALSE;
+                }
+                int slot = slotSeq.getAndIncrement();
+                File partFile = new File(updatesDir, info.assetName + ".r" + slot + ".part");
                 try {
-                    tryMirrorDownloads(downloadClient, watchdog, effectivePolicy, partFile, finalFile, info,
-                            info.assetSha256, primary, MAX_DOWNLOAD_MIRRORS, hasMirrorLists || canTryOfficialLast,
-                            triedApexes, lastSlowMirrorRef, userAgent, progressCallback, cancelled, activeCall);
-                    return finalFile;
-                } catch (Exception primaryError) {
-                    if (cancelled != null && cancelled.get()) throw primaryError;
-                    lastMirrorError = primaryError;
+                    if (!partFile.getCanonicalPath().startsWith(canonicalDir)) return Boolean.FALSE;
+                } catch (IOException ignored) {
+                    return Boolean.FALSE;
                 }
-                if (info.assetSha256 != null && hasMirrorLists && (cancelled == null || !cancelled.get())) {
-                    List<String> dynamicBases = orderMirrorsByHealth(
-                            fetchDynamicMirrors(listClient, safeMirrorLists, info.currentVersion, triedApexes, activeCall, cancelled));
-                    if (!dynamicBases.isEmpty()) {
+                RacerState state = new RacerState(slot, src, partFile,
+                        monotonicNowMs() + effectivePolicy.responseHeaderTimeoutMs);
+                inFlight.add(state);
+                GLOBAL_ACTIVE_RACERS.incrementAndGet();
+                try {
+                    racerPool.execute(() -> runRacer(downloadClient, watchdog, effectivePolicy, state,
+                            finalFileRef(updatesDir, info.assetName), info.assetSize, pinnedSha,
+                            userAgent, cancelGroup, wonRace, raceClosed, promotionLock, events));
+                    return Boolean.TRUE;
+                } catch (RuntimeException rejected) {
+                    GLOBAL_ACTIVE_RACERS.decrementAndGet();
+                    inFlight.remove(state);
+                    return Boolean.FALSE;
+                }
+            };
+
+            Set<String> activeApexes = new HashSet<>();
+            for (int i = 0; i < effectivePolicy.initialConcurrency; i++) {
+                // Only launch healthy sources in the initial wave when healthy sources exist.
+                if (!healthyQueue.isEmpty()) {
+                    CandidateSource next = pollDistinctApex(healthyQueue, activeApexes);
+                    if (next == null) next = healthyQueue.pollFirst();
+                    if (next != null) {
+                        activeApexes.add(next.apex);
+                        if (launch.apply(next)) lastLaunchMs = monotonicNowMs();
+                    }
+                } else if (inFlight.isEmpty() && !coolingQueue.isEmpty()) {
+                    CandidateSource next = pollDistinctApex(coolingQueue, activeApexes);
+                    if (next == null) next = coolingQueue.pollFirst();
+                    if (next != null) {
+                        activeApexes.add(next.apex);
+                        if (launch.apply(next)) lastLaunchMs = monotonicNowMs();
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if (inFlight.isEmpty() && hasMirrorLists && !cancelGroup.isCancelled()
+                    && GLOBAL_ACTIVE_RACERS.get() < MAX_GLOBAL_RACER_THREADS) {
+                dynamicStarted = true;
+                Set<String> excludeSnapshot = new HashSet<>(seenApexes);
+                GLOBAL_ACTIVE_RACERS.incrementAndGet();
+                try {
+                    racerPool.execute(() -> {
                         try {
-                            tryMirrorDownloads(downloadClient, watchdog, effectivePolicy, partFile, finalFile, info,
-                                    info.assetSha256, dynamicBases, MAX_DYNAMIC_DOWNLOAD_MIRRORS, canTryOfficialLast,
-                                    triedApexes, lastSlowMirrorRef, userAgent, progressCallback, cancelled, activeCall);
-                            return finalFile;
-                        } catch (Exception dynError) {
-                            if (cancelled != null && cancelled.get()) throw dynError;
-                            lastMirrorError = dynError;
+                            List<String> nodes = fetchDynamicMirrors(listClient, safeMirrorLists, info.currentVersion,
+                                    excludeSnapshot, null, cancelGroup, cancelled);
+                            events.offer(new RaceEvent(RaceEvent.DYNAMIC_READY, null, null, nodes));
+                        } finally {
+                            GLOBAL_ACTIVE_RACERS.decrementAndGet();
+                        }
+                    });
+                } catch (RuntimeException rejected) {
+                    GLOBAL_ACTIVE_RACERS.decrementAndGet();
+                    dynamicDone = true;
+                }
+            } else if (inFlight.isEmpty() && GLOBAL_ACTIVE_RACERS.get() >= MAX_GLOBAL_RACER_THREADS) {
+                throw new IOException("网络请求繁忙，请稍后重试");
+            }
+
+            while (!inFlight.isEmpty() || !healthyQueue.isEmpty() || !coolingQueue.isEmpty() || !dynamicDone) {
+                if (cancelGroup.isCancelled()) throw new IOException("用户取消更新");
+
+                RaceEvent event = events.poll(120L, TimeUnit.MILLISECONDS);
+                List<RaceEvent> batch = new ArrayList<>();
+                if (event != null) {
+                    batch.add(event);
+                    events.drainTo(batch);
+                }
+
+                for (RaceEvent ev : batch) {
+                    if (ev.type == RaceEvent.DYNAMIC_READY) {
+                        dynamicDone = true;
+                        if (ev.dynamicBases != null && !ev.dynamicBases.isEmpty()) {
+                            List<CandidateSource> dynHealthy = new ArrayList<>();
+                            List<CandidateSource> dynCooling = new ArrayList<>();
+                            addMirrorCandidates(ev.dynamicBases, MAX_DYNAMIC_DOWNLOAD_MIRRORS, info.assetUrl,
+                                    monotonicNowMs(), seenUrls, seenApexes, dynHealthy, dynCooling);
+                            healthyQueue.addAll(dynHealthy);
+                            coolingQueue.addAll(dynCooling);
+                        }
+                    } else if (ev.type == RaceEvent.SUCCEEDED) {
+                        if (cancelGroup.isCancelled()) {
+                            throw new IOException("用户取消更新");
+                        }
+                        won = true;
+                        if (!ev.racer.source.isOfficial && ev.racer.source.mirrorBase != null) {
+                            RECENT_FAILED_MIRRORS.remove(ev.racer.source.mirrorBase);
+                        }
+                        for (RacerState other : inFlight) {
+                            if (other != ev.racer) other.cancel();
+                        }
+                        if (progressCallback != null) {
+                            long total = Math.max(ev.racer.receivedBytes.get(), info.assetSize);
+                            progressCallback.onProgress(total, total, 100);
+                        }
+                        return finalFile;
+                    } else if (ev.type == RaceEvent.FAILED) {
+                        inFlight.remove(ev.racer);
+                        if (ev.racer == leader) {
+                            leader = null;
+                            loserCutActive = false;
+                        }
+                        if (!ev.racer.workerCancelled.get() && !cancelGroup.isCancelled()) {
+                            lastFailure = ev.error != null ? ev.error : new IOException("下载源失败");
+                            if (!ev.racer.source.isOfficial && ev.racer.source.mirrorBase != null) {
+                                RECENT_FAILED_MIRRORS.put(ev.racer.source.mirrorBase, monotonicNowMs());
+                            }
                         }
                     }
                 }
-                if (canTryOfficialLast && (cancelled == null || !cancelled.get())) {
-                    downloadClient.connectionPool().evictAll();
-                    if (progressCallback != null) {
-                        progressCallback.onProgress(0L, Math.max(0L, info.assetSize), null);
-                    }
-                    try {
-                        downloadFromCandidate(downloadClient, watchdog, effectivePolicy, false,
-                                partFile, finalFile, info.assetName, info.assetSize, info.assetUrl, info.checksumUrl,
-                                info.assetSha256, null, userAgent, AppUpdater::trustedUpdateUrl,
-                                progressCallback, cancelled, activeCall);
-                        return finalFile;
-                    } catch (Exception officialLastError) {
-                        if (cancelled != null && cancelled.get()) throw officialLastError;
-                        if (lastMirrorError != null) officialLastError.addSuppressed(lastMirrorError);
-                        lastMirrorError = officialLastError;
-                    }
-                }
-                String slowRetry = lastSlowMirrorRef.get();
-                if (slowRetry != null && info.assetSha256 != null && (cancelled == null || !cancelled.get())) {
-                    downloadClient.connectionPool().evictAll();
-                    if (progressCallback != null) {
-                        progressCallback.onProgress(0L, Math.max(0L, info.assetSize), null);
-                    }
-                    try {
-                        downloadFromCandidate(downloadClient, watchdog, effectivePolicy, false,
-                                partFile, finalFile, info.assetName, info.assetSize,
-                                slowRetry + "/" + info.assetUrl, null, info.assetSha256, null, userAgent,
-                                target -> trustedMirrorRequestUrl(target, slowRetry),
-                                progressCallback, cancelled, activeCall);
-                        RECENT_FAILED_MIRRORS.remove(slowRetry);
-                        return finalFile;
-                    } catch (Exception retryErr) {
-                        if (cancelled != null && cancelled.get()) throw retryErr;
-                        if (lastMirrorError != null) retryErr.addSuppressed(lastMirrorError);
-                        throw retryErr;
-                    }
-                }
-                throw lastMirrorError != null ? lastMirrorError : new IOException("所有下载源均失败");
-            }
 
-            List<String> orderedBuiltIns = orderMirrorsByHealth(safeBuiltIns);
-            boolean hasMirrorTargets = !orderedBuiltIns.isEmpty() || hasMirrorLists;
-            boolean allowOfficialLowSpeed = hasMirrorTargets && info.assetSha256 != null;
-            AtomicReference<String> resolvedShaRef = new AtomicReference<>(info.assetSha256);
+                if (cancelGroup.isCancelled()) throw new IOException("用户取消更新");
 
-            if (progressCallback != null) {
-                progressCallback.onProgress(0L, Math.max(0L, info.assetSize), null);
-            }
-            try {
-                downloadFromCandidate(downloadClient, watchdog, effectivePolicy, allowOfficialLowSpeed,
-                        partFile, finalFile, info.assetName, info.assetSize, info.assetUrl, info.checksumUrl,
-                        info.assetSha256, resolvedShaRef, userAgent, AppUpdater::trustedUpdateUrl,
-                        progressCallback, cancelled, activeCall);
-                return finalFile;
-            } catch (Exception officialError) {
-                String fallbackSha = resolvedShaRef.get();
-                boolean isFallbackableError = (officialError instanceof IOException)
-                        || (officialError instanceof ChecksumMismatchException);
-                boolean canMirrorFallback = isFallbackableError
-                        && (cancelled == null || !cancelled.get())
-                        && fallbackSha != null
-                        && hasMirrorTargets;
-                if (!canMirrorFallback) throw officialError;
-                downloadClient.connectionPool().evictAll();
-                Set<String> triedApexes = new HashSet<>();
-                AtomicReference<String> lastSlowMirrorRef = new AtomicReference<>();
-                Exception lastMirrorError = null;
-                boolean triedDynamic = false;
-                if (!orderedBuiltIns.isEmpty()) {
-                    try {
-                        tryMirrorDownloads(downloadClient, watchdog, effectivePolicy, partFile, finalFile, info,
-                                fallbackSha, orderedBuiltIns, MAX_DOWNLOAD_MIRRORS, hasMirrorLists,
-                                triedApexes, lastSlowMirrorRef, userAgent, progressCallback, cancelled, activeCall);
-                        return finalFile;
-                    } catch (Exception mirrorError) {
-                        if (cancelled != null && cancelled.get()) throw mirrorError;
-                        lastMirrorError = mirrorError;
-                    }
-                }
-                if (hasMirrorLists && (cancelled == null || !cancelled.get())) {
-                    List<String> dynamicBases = orderMirrorsByHealth(
-                            fetchDynamicMirrors(listClient, safeMirrorLists, info.currentVersion, triedApexes, activeCall, cancelled));
-                    if (!dynamicBases.isEmpty()) {
-                        triedDynamic = true;
-                        try {
-                            tryMirrorDownloads(downloadClient, watchdog, effectivePolicy, partFile, finalFile, info,
-                                    fallbackSha, dynamicBases, MAX_DYNAMIC_DOWNLOAD_MIRRORS, false,
-                                    triedApexes, lastSlowMirrorRef, userAgent, progressCallback, cancelled, activeCall);
-                            return finalFile;
-                        } catch (Exception dynError) {
-                            if (cancelled != null && cancelled.get()) throw dynError;
-                            lastMirrorError = dynError;
+                long now = monotonicNowMs();
+                activeApexes.clear();
+                RacerState best = null;
+                for (RacerState r : inFlight) {
+                    if (r.workerCancelled.get()) continue;
+                    activeApexes.add(r.source.apex);
+                    if (r.headersValid.get()) {
+                        long bytes = r.receivedBytes.get();
+                        if (bytes >= Math.min(effectivePolicy.validProgressBytes, Math.max(1L, info.assetSize))) {
+                            hasValidProgress = true;
+                        }
+                        if (best == null || bytes > best.receivedBytes.get()) {
+                            best = r;
                         }
                     }
                 }
-                String slowRetry = !triedDynamic ? lastSlowMirrorRef.get() : null;
-                if (slowRetry != null && (cancelled == null || !cancelled.get())) {
-                    downloadClient.connectionPool().evictAll();
-                    if (progressCallback != null) {
-                        progressCallback.onProgress(0L, Math.max(0L, info.assetSize), null);
-                    }
-                    try {
-                        downloadFromCandidate(downloadClient, watchdog, effectivePolicy, false,
-                                partFile, finalFile, info.assetName, info.assetSize,
-                                slowRetry + "/" + info.assetUrl, null, fallbackSha, null, userAgent,
-                                target -> trustedMirrorRequestUrl(target, slowRetry),
-                                progressCallback, cancelled, activeCall);
-                        RECENT_FAILED_MIRRORS.remove(slowRetry);
-                        return finalFile;
-                    } catch (Exception retryErr) {
-                        if (cancelled != null && cancelled.get()) throw retryErr;
-                        lastMirrorError = retryErr;
+                if (best != null) leader = best;
+
+                // Monotonic progress updates from the current validated leader (never jump backwards, max 99% until SHA-256 passes).
+                if (progressCallback != null && leader != null && leader.headersValid.get()) {
+                    long rec = leader.receivedBytes.get();
+                    long total = Math.max(leader.totalBytes.get(), info.assetSize);
+                    if (rec > maxEmittedBytes && (lastProgressEmitMs == 0L || now - lastProgressEmitMs >= PROGRESS_THROTTLE_MS)) {
+                        maxEmittedBytes = rec;
+                        lastProgressEmitMs = now;
+                        Integer pct = total > 0L ? Math.min(99, (int) Math.round((rec * 100.0) / total)) : null;
+                        if (pct != null && (maxEmittedPercent == null || pct > maxEmittedPercent)) {
+                            maxEmittedPercent = pct;
+                        }
+                        progressCallback.onProgress(maxEmittedBytes, total, maxEmittedPercent);
                     }
                 }
-                if (lastMirrorError != null) officialError.addSuppressed(lastMirrorError);
-                throw officialError;
+
+                // Cut lagging losers once the leader is actively advancing with meaningful progress and strong speed.
+                long leaderIdleMs = leader != null ? (now - leader.lastProgressMs.get()) : 0L;
+                if (leader != null && !loserCutActive
+                        && leaderIdleMs < effectivePolicy.leaderStallMs
+                        && now >= rehedgeProtectUntilMs
+                        && leader.receivedBytes.get() >= effectivePolicy.fastLeaderMinBytes
+                        && leader.recentRateBps.get() >= effectivePolicy.fastLeaderRateBps) {
+                    loserCutActive = true;
+                    leader.slowSinceMs.set(0L);
+                    for (RacerState other : inFlight) {
+                        if (other != leader) other.cancel();
+                    }
+                }
+
+                // Detect slow or stalled leader and re-open hedging WITHOUT killing the leader.
+                boolean leaderStruggling = false;
+                if (leader != null && loserCutActive && now >= rehedgeProtectUntilMs) {
+                    long rate = leader.recentRateBps.get();
+                    if (leaderIdleMs >= effectivePolicy.leaderStallMs) {
+                        leaderStruggling = true;
+                    } else if (rate > 0L && rate < effectivePolicy.slowLeaderRateBps) {
+                        long slowStart = leader.slowSinceMs.get();
+                        if (slowStart == 0L) {
+                            leader.slowSinceMs.set(now);
+                        } else if (now - slowStart >= effectivePolicy.slowLeaderWindowMs) {
+                            leaderStruggling = true;
+                        }
+                    } else {
+                        leader.slowSinceMs.set(0L);
+                    }
+                }
+
+                boolean needDynamic = hasMirrorLists && !dynamicStarted && (
+                        (inFlight.isEmpty() && healthyQueue.isEmpty() && coolingQueue.isEmpty())
+                                || (!hasValidProgress && (now - raceStartMs >= effectivePolicy.hedgeDelayMs || healthyQueue.isEmpty()))
+                                || leaderStruggling
+                );
+                if (needDynamic && GLOBAL_ACTIVE_RACERS.get() < MAX_GLOBAL_RACER_THREADS) {
+                    dynamicStarted = true;
+                    Set<String> excludeSnapshot = new HashSet<>(seenApexes);
+                    GLOBAL_ACTIVE_RACERS.incrementAndGet();
+                    try {
+                        racerPool.execute(() -> {
+                            try {
+                                List<String> nodes = fetchDynamicMirrors(listClient, safeMirrorLists, info.currentVersion,
+                                        excludeSnapshot, null, cancelGroup, cancelled);
+                                events.offer(new RaceEvent(RaceEvent.DYNAMIC_READY, null, null, nodes));
+                            } finally {
+                                GLOBAL_ACTIVE_RACERS.decrementAndGet();
+                            }
+                        });
+                    } catch (RuntimeException rejected) {
+                        GLOBAL_ACTIVE_RACERS.decrementAndGet();
+                        dynamicDone = true;
+                    }
+                } else if (needDynamic) {
+                    dynamicStarted = true;
+                    dynamicDone = true;
+                }
+
+                int liveCount = 0;
+                for (RacerState r : inFlight) {
+                    if (!r.workerCancelled.get()) liveCount++;
+                }
+
+                int targetToLaunch = 0;
+                if (leaderStruggling) {
+                    loserCutActive = false;
+                    leader.recentRateBps.set(0L);
+                    leader.slowSinceMs.set(0L);
+                    rehedgeProtectUntilMs = now + effectivePolicy.hedgeDelayMs;
+                    targetToLaunch = Math.min(2, Math.max(0, effectivePolicy.maxConcurrency - inFlight.size()));
+                } else if (liveCount == 0) {
+                    targetToLaunch = Math.min(effectivePolicy.initialConcurrency,
+                            Math.max(0, effectivePolicy.maxConcurrency - inFlight.size()));
+                } else if (!hasValidProgress && !loserCutActive
+                        && now - lastLaunchMs >= effectivePolicy.hedgeDelayMs
+                        && inFlight.size() < effectivePolicy.maxConcurrency) {
+                    targetToLaunch = 1;
+                } else if (!hasValidProgress && !loserCutActive
+                        && liveCount < effectivePolicy.initialConcurrency
+                        && !healthyQueue.isEmpty()
+                        && inFlight.size() < effectivePolicy.maxConcurrency) {
+                    targetToLaunch = 1;
+                }
+
+                for (int i = 0; i < targetToLaunch; i++) {
+                    boolean allowCooling = liveCount == 0 || !hasValidProgress || leaderStruggling;
+                    CandidateSource next = allowCooling
+                            ? pollNextCandidate(healthyQueue, coolingQueue, activeApexes, true)
+                            : pollDistinctApex(healthyQueue, activeApexes);
+                    if (next == null && !healthyQueue.isEmpty()) next = healthyQueue.pollFirst();
+                    if (next == null) break;
+                    if (!launch.apply(next)) {
+                        if (next.cooling) coolingQueue.addFirst(next);
+                        else healthyQueue.addFirst(next);
+                        break;
+                    }
+                    activeApexes.add(next.apex);
+                    liveCount++;
+                    lastLaunchMs = monotonicNowMs();
+                }
+                if (inFlight.isEmpty() && GLOBAL_ACTIVE_RACERS.get() >= MAX_GLOBAL_RACER_THREADS
+                        && (!healthyQueue.isEmpty() || !coolingQueue.isEmpty())) {
+                    throw new IOException("网络请求繁忙，请稍后重试");
+                }
             }
+
+            throw lastFailure != null ? lastFailure : new IOException("所有下载源均失败");
         } finally {
+            for (RacerState r : inFlight) {
+                r.cancel();
+            }
+            synchronized (promotionLock) {
+                raceClosed.set(true);
+                if (!won && finalFile != null && finalFile.exists()) {
+                    finalFile.delete();
+                }
+            }
+            racerPool.shutdownNow();
             watchdog.shutdownNow();
         }
+    }
+
+    private static File finalFileRef(File dir, String name) {
+        return new File(dir, name);
     }
 
     static File downloadAndVerifyApk(
@@ -1434,6 +1988,7 @@ final class AppUpdater {
             Context context,
             UpdateInfo info,
             ProgressCallback progressCallback,
+            DownloadCancelGroup cancelGroup,
             AtomicBoolean cancelled,
             AtomicReference<Call> activeCall,
             OkHttpClient client,
@@ -1460,7 +2015,7 @@ final class AppUpdater {
         OkHttpClient effectiveClient = client != null ? client : buildHttpClient();
         boolean success = false;
         try {
-            File finalFile = downloadVerifiedFile(updatesDir, info, progressCallback, cancelled, activeCall,
+            File finalFile = downloadVerifiedFile(updatesDir, info, progressCallback, cancelled, activeCall, cancelGroup,
                     effectiveClient, builtInMirrors, mirrorListUrls, policy);
 
             PackageManager pm = context.getPackageManager();
@@ -1475,9 +2030,6 @@ final class AppUpdater {
             return finalFile;
         } finally {
             if (!success) {
-                if (cancelled == null || !cancelled.get()) {
-                    effectiveClient.connectionPool().evictAll();
-                }
                 if (updateSubdirName != null && !updateSubdirName.isEmpty()) {
                     cleanupUpdateSubdir(context, updateSubdirName);
                 } else {
@@ -1487,85 +2039,20 @@ final class AppUpdater {
         }
     }
 
-    private static List<String> orderMirrorsByHealth(List<String> rawBases) {
-        long now = monotonicNowMs();
-        if (RECENT_FAILED_MIRRORS.size() > 128) {
-            RECENT_FAILED_MIRRORS.entrySet().removeIf(entry -> now - entry.getValue() >= FAILED_MIRROR_COOLDOWN_MS);
-        }
-        Set<String> seen = new LinkedHashSet<>();
-        List<String> healthy = new ArrayList<>();
-        List<String> cooling = new ArrayList<>();
-        for (String raw : rawBases) {
-            String base;
-            try { base = validateMirrorBase(raw); } catch (Exception ignored) { continue; }
-            if (!seen.add(base)) continue;
-            Long failedAt = RECENT_FAILED_MIRRORS.get(base);
-            if (failedAt != null) {
-                if (now - failedAt < FAILED_MIRROR_COOLDOWN_MS) {
-                    cooling.add(base);
-                    continue;
-                }
-                RECENT_FAILED_MIRRORS.remove(base, failedAt);
-            }
-            healthy.add(base);
-        }
-        healthy.addAll(cooling);
-        return healthy;
-    }
-
-    private static void tryMirrorDownloads(
-            OkHttpClient client,
-            ScheduledExecutorService watchdog,
-            DownloadPolicy policy,
-            File partFile,
-            File finalFile,
+    static File downloadAndVerifyApk(
+            Context context,
             UpdateInfo info,
-            String expectedSha,
-            List<String> mirrorBases,
-            int maxAttempts,
-            boolean hasMoreFallbacksAfterList,
-            Set<String> triedApexes,
-            AtomicReference<String> lastSlowMirrorRef,
-            String userAgent,
             ProgressCallback progressCallback,
             AtomicBoolean cancelled,
-            AtomicReference<Call> activeCall
+            AtomicReference<Call> activeCall,
+            OkHttpClient client,
+            List<String> builtInMirrors,
+            List<String> mirrorListUrls,
+            DownloadPolicy policy,
+            String updateSubdirName
     ) throws Exception {
-        if (expectedSha == null) throw new SecurityException("镜像下载缺少官方 SHA-256 校验值");
-        List<String> validList = new ArrayList<>();
-        for (String rawBase : mirrorBases) {
-            if (validList.size() >= maxAttempts) break;
-            try { validList.add(validateMirrorBase(rawBase)); } catch (Exception ignored) {}
-        }
-        Exception lastError = new IOException("所有镜像源下载均失败");
-        for (int i = 0; i < validList.size(); i++) {
-            if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
-            String mirrorBase = validList.get(i);
-            HttpUrl parsedBase = HttpUrl.parse(mirrorBase);
-            if (parsedBase != null && triedApexes != null) triedApexes.add(mirrorApex(parsedBase.host()));
-            boolean allowLowSpeedAbort = hasMoreFallbacksAfterList || (i + 1 < validList.size());
-            if (progressCallback != null) {
-                progressCallback.onProgress(0L, Math.max(0L, info.assetSize), null);
-            }
-            try {
-                downloadFromCandidate(client, watchdog, policy, allowLowSpeedAbort,
-                        partFile, finalFile, info.assetName, info.assetSize,
-                        mirrorBase + "/" + info.assetUrl, null, expectedSha, null, userAgent,
-                        target -> trustedMirrorRequestUrl(target, mirrorBase), progressCallback, cancelled, activeCall);
-                RECENT_FAILED_MIRRORS.remove(mirrorBase);
-                return;
-            } catch (Exception err) {
-                if (cancelled != null && cancelled.get()) throw err;
-                if (err instanceof SlowDownloadException && lastSlowMirrorRef != null) {
-                    lastSlowMirrorRef.set(mirrorBase);
-                }
-                RECENT_FAILED_MIRRORS.put(mirrorBase, monotonicNowMs());
-                if (partFile.exists()) partFile.delete();
-                client.connectionPool().evictAll();
-                lastError = err;
-            }
-        }
-        throw lastError;
+        return downloadAndVerifyApk(context, info, progressCallback, null, cancelled, activeCall,
+                client, builtInMirrors, mirrorListUrls, policy, updateSubdirName);
     }
 
     static Intent buildInstallIntent(Context context, File apkFile) {

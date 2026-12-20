@@ -808,12 +808,18 @@ final class LocalLibraryStore {
                 }
             }
 
-            for (SearchCandidate candidate : candidates) {
+            for (int i = 0; i < candidates.size() && i < 4; i++) {
+                SearchCandidate candidate = candidates.get(i);
                 try {
                     code = dlsite.searchUniqueWorkCodeByTitle(candidate.title, candidate.circle, locale);
                     if (code != null) break;
                 } catch (Exception failure) {
                     searchFailure = failure;
+                    if (DlsiteMetadataClient.isFatalHostFailure(failure)
+                            || (failure instanceof DlsiteMetadataClient.HttpStatusException
+                            && ((DlsiteMetadataClient.HttpStatusException) failure).statusCode == 403)) {
+                        break;
+                    }
                 }
             }
         }
@@ -823,7 +829,7 @@ final class LocalLibraryStore {
                 if (work != null) {
                     if (searchFailure != null) {
                         work.put("metadataStatus", "failed");
-                        String msg = searchFailure.getMessage();
+                        String msg = DlsiteMetadataClient.describeFailure(searchFailure);
                         work.put("metadataError", msg != null && !msg.isEmpty() ? msg : "DLsite 搜索请求失败");
                     } else {
                         work.put("metadataStatus", "missing");
@@ -846,7 +852,8 @@ final class LocalLibraryStore {
                 JSONObject work = findWorkLocked(workId);
                 if (work != null) {
                     work.put("metadataStatus", "failed");
-                    work.put("metadataError", failure.getMessage() != null ? failure.getMessage() : "DLsite 请求失败");
+                    String msg = DlsiteMetadataClient.describeFailure(failure);
+                    work.put("metadataError", msg != null && !msg.isEmpty() ? msg : "DLsite 请求失败");
                     bumpRevisionLocked();
                     saveStateLocked();
                     return sanitizeWork(work);
@@ -945,15 +952,20 @@ final class LocalLibraryStore {
                     synced++;
                 } else if ("missing".equals(st)) {
                     skipped++;
-                    failures.put(new JSONObject().put("id", id).put("title", title).put("error", updated.optString("metadataError")));
+                    String errText = updated.optString("metadataError", "").trim();
+                    if (errText.isEmpty()) errText = "未能从名称或编号匹配到唯一的 DLsite 作品";
+                    failures.put(new JSONObject().put("id", id).put("title", title).put("error", errText));
                 } else {
                     failed++;
-                    failures.put(new JSONObject().put("id", id).put("title", title).put("error", updated.optString("metadataError")));
+                    String errText = updated.optString("metadataError", "").trim();
+                    if (errText.isEmpty()) errText = "DLsite 请求失败";
+                    failures.put(new JSONObject().put("id", id).put("title", title).put("error", errText));
                 }
                 if (listener != null) listener.onProgress(i + 1, total, id, updated.optString("title", title), st);
             } catch (Exception err) {
                 failed++;
-                failures.put(new JSONObject().put("id", id).put("title", title).put("error", err.getMessage()));
+                String errText = DlsiteMetadataClient.describeFailure(err);
+                failures.put(new JSONObject().put("id", id).put("title", title).put("error", errText));
                 if (listener != null) listener.onProgress(i + 1, total, id, title, "failed");
             }
             if (i + 1 < total && sleepMs > 0) {
@@ -1295,7 +1307,11 @@ final class LocalLibraryStore {
                     && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
                 merged.put("coverCacheFile", coverCacheFile);
             } else if (coverCacheFile.startsWith("dl_") && coverDir != null) {
-                new File(coverDir, new File(coverCacheFile).getName()).delete();
+                File target = new File(coverDir, new File(coverCacheFile).getName());
+                String dirPrefix = coverDir.getCanonicalPath() + File.separator;
+                if (target.getName().startsWith("dl_") && target.getCanonicalPath().startsWith(dirPrefix)) {
+                    target.delete();
+                }
             }
             return merged;
         }

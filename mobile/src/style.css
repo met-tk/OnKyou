@@ -376,11 +376,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .icon-chip-btn.wide { width: 44px; height: 40px; }
 .icon-pill-action { display: grid; place-items: center; width: 48px; height: 48px; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-ink); box-shadow: 0 8px 18px var(--shadow); }
 .batch-banner { margin: 0 20px 16px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: 12px; color: var(--text); }
+.batch-banner.has-failures { background: var(--error-bg); border-color: var(--error-border); color: var(--error-text); }
 .batch-progress-row { display: flex; flex-direction: column; gap: 8px; }
 .batch-progress-row span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .batch-progress-bar { width: 100%; height: 4px; border-radius: 999px; background: var(--raised); overflow: hidden; }
 .batch-progress-bar > span { display: block; height: 100%; background: var(--accent); transition: width .2s ease-out; }
 .batch-summary-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.batch-summary-actions { display: flex; align-items: center; gap: 2px; flex: none; }
+.batch-summary-actions .is-rotated { transform: rotate(180deg); }
+.batch-failure-reason { margin: 6px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
+.batch-failure-list { margin: 8px 0 0; padding: 8px 0 0; border-top: 1px solid var(--error-border); list-style: none; display: flex; flex-direction: column; gap: 6px; max-height: 168px; overflow-y: auto; }
+.batch-failure-list li { display: flex; flex-direction: column; gap: 2px; line-height: 1.45; }
+.batch-failure-list strong { font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
+.batch-failure-list span { font-size: 11px; opacity: .9; overflow-wrap: anywhere; }
 .featured-card { width: calc(100% - 40px); margin: 0 20px 18px; padding: 10px; display: flex; align-items: center; gap: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); color: var(--text); text-align: left; }
 .featured-card .cover { width: 56px; height: 56px; flex: none; border-radius: 8px; }
 .featured-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }

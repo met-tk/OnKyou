@@ -77,9 +77,11 @@ public final class OnKyouMobilePlugin extends Plugin {
     private final ExecutorService updateDownloadIo = Executors.newCachedThreadPool();
     private final Object coverCacheLock = new Object();
     private final Object rediscoverLock = new Object();
+    private final Object updateStateLock = new Object();
     private volatile AtomicBoolean activeUpdateCancelled = new AtomicBoolean(false);
     private final AtomicReference<Call> activeCheckCall = new AtomicReference<>();
     private volatile AtomicReference<Call> activeDownloadCall = new AtomicReference<>();
+    private volatile AppUpdater.DownloadCancelGroup activeDownloadCancelGroup = null;
     private volatile long activeDownloadGen = 0L;
     private volatile AppUpdater.UpdateInfo activeUpdateInfo;
     private volatile File pendingInstallApk;
@@ -693,36 +695,60 @@ public final class OnKyouMobilePlugin extends Plugin {
             call.resolve(buildUpdateStateJson());
             return;
         }
-        final long gen = updateGeneration.incrementAndGet();
+        final long gen;
         final AtomicBoolean taskCancelled = new AtomicBoolean(false);
         final AtomicReference<Call> taskCall = new AtomicReference<>();
+        final AppUpdater.DownloadCancelGroup taskCancelGroup = new AppUpdater.DownloadCancelGroup(taskCancelled);
+        final File verified;
+        synchronized (updateStateLock) {
+            if ("checking".equals(updatePhase) || "downloading".equals(updatePhase)
+                    || "verifying".equals(updatePhase) || "installing".equals(updatePhase)) {
+                call.resolve(buildUpdateStateJson());
+                return;
+            }
+            if (activeUpdateInfo == null) {
+                emitUpdateState("error", 0L, 0L, null, "暂无可下载的更新");
+                call.resolve(buildUpdateStateJson());
+                return;
+            }
+            gen = updateGeneration.incrementAndGet();
+            activeUpdateCancelled = taskCancelled;
+            activeDownloadCall = taskCall;
+            activeDownloadCancelGroup = taskCancelGroup;
+            activeDownloadGen = gen;
+            verified = pendingInstallApk;
+            if (verified != null && verified.isFile()) {
+                emitUpdateState("installing", 0L, 0L, 100, "");
+            } else {
+                pendingInstallApk = null;
+                emitUpdateState("downloading", 0L, activeUpdateInfo.assetSize, null, "");
+            }
+        }
         final String subdir = "gen-" + gen;
-        activeUpdateCancelled = taskCancelled;
-        activeDownloadCall = taskCall;
-        activeDownloadGen = gen;
-        File verified = pendingInstallApk;
         if (verified != null && verified.isFile()) {
-            emitUpdateState("installing", 0L, 0L, 100, "");
             handler.post(() -> launchApkInstallerOrRequestPerm(call, verified, gen, taskCancelled));
             return;
         }
-        pendingInstallApk = null;
-        emitUpdateState("downloading", 0L, target.assetSize, null, "");
         updateDownloadIo.execute(() -> {
-            if (gen != updateGeneration.get() || taskCancelled.get()) {
-                handler.post(() -> call.resolve(buildUpdateStateJson()));
-                return;
+            synchronized (updateStateLock) {
+                if (gen != updateGeneration.get() || taskCancelled.get()) {
+                    handler.post(() -> call.resolve(buildUpdateStateJson()));
+                    return;
+                }
             }
             try {
                 File apk = AppUpdater.downloadAndVerifyApk(
                         getContext(),
                         target,
                         (received, total, percent) -> {
-                            if (gen == updateGeneration.get() && !taskCancelled.get()) {
-                                emitUpdateState(Integer.valueOf(100).equals(percent) ? "verifying" : "downloading",
-                                        received, total, percent, "");
+                            synchronized (updateStateLock) {
+                                if (gen == updateGeneration.get() && !taskCancelled.get()) {
+                                    emitUpdateState(Integer.valueOf(100).equals(percent) ? "verifying" : "downloading",
+                                            received, total, percent, "");
+                                }
                             }
                         },
+                        taskCancelGroup,
                         taskCancelled,
                         taskCall,
                         null,
@@ -731,26 +757,30 @@ public final class OnKyouMobilePlugin extends Plugin {
                         AppUpdater.DEFAULT_DOWNLOAD_POLICY,
                         subdir
                 );
-                if (gen != updateGeneration.get() || taskCancelled.get()) {
-                    AppUpdater.cleanupUpdateSubdir(getContext(), subdir);
-                    handler.post(() -> call.resolve(buildUpdateStateJson()));
-                    return;
+                synchronized (updateStateLock) {
+                    if (gen != updateGeneration.get() || taskCancelled.get()) {
+                        AppUpdater.cleanupUpdateSubdir(getContext(), subdir);
+                        handler.post(() -> call.resolve(buildUpdateStateJson()));
+                        return;
+                    }
+                    pendingInstallApk = apk;
                 }
-                pendingInstallApk = apk;
                 handler.post(() -> launchApkInstallerOrRequestPerm(call, apk, gen, taskCancelled));
             } catch (Exception err) {
-                if (gen != updateGeneration.get()) {
-                    AppUpdater.cleanupUpdateSubdir(getContext(), subdir);
-                    handler.post(() -> call.resolve(buildUpdateStateJson()));
-                    return;
-                }
-                if (taskCancelled.get()) {
-                    emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
-                } else {
-                    String msg = err.getMessage() != null && !err.getMessage().isEmpty()
-                            ? err.getMessage()
-                            : "更新下载失败";
-                    emitUpdateState("error", 0L, 0L, null, msg);
+                synchronized (updateStateLock) {
+                    if (gen != updateGeneration.get()) {
+                        AppUpdater.cleanupUpdateSubdir(getContext(), subdir);
+                        handler.post(() -> call.resolve(buildUpdateStateJson()));
+                        return;
+                    }
+                    if (taskCancelled.get()) {
+                        emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
+                    } else {
+                        String msg = err.getMessage() != null && !err.getMessage().isEmpty()
+                                ? err.getMessage()
+                                : "更新下载失败";
+                        emitUpdateState("error", 0L, 0L, null, msg);
+                    }
                 }
                 handler.post(() -> call.resolve(buildUpdateStateJson()));
             }
@@ -758,23 +788,31 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     @PluginMethod public void cancelUpdate(PluginCall call) {
-        if (!"downloading".equals(updatePhase) && !"verifying".equals(updatePhase)) {
-            call.resolve(buildUpdateStateJson());
-            return;
+        final long prevGen;
+        final AppUpdater.DownloadCancelGroup prevGroup;
+        final AtomicBoolean prevCancelled;
+        final AtomicReference<Call> prevCallRef;
+        synchronized (updateStateLock) {
+            if (!"downloading".equals(updatePhase) && !"verifying".equals(updatePhase)) {
+                call.resolve(buildUpdateStateJson());
+                return;
+            }
+            prevGen = activeDownloadGen;
+            updateGeneration.incrementAndGet();
+            prevGroup = activeDownloadCancelGroup;
+            prevCancelled = activeUpdateCancelled;
+            prevCallRef = activeDownloadCall;
+            pendingInstallApk = null;
+            emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
         }
-        final long prevGen = activeDownloadGen;
-        updateGeneration.incrementAndGet();
-        AtomicBoolean prevCancelled = activeUpdateCancelled;
+        if (prevGroup != null) prevGroup.cancelAll();
         if (prevCancelled != null) prevCancelled.set(true);
-        AtomicReference<Call> prevCallRef = activeDownloadCall;
         Call activeCall = prevCallRef != null ? prevCallRef.getAndSet(null) : null;
         if (activeCall != null) activeCall.cancel();
-        pendingInstallApk = null;
         if (prevGen > 0L) {
             final String staleSubdir = "gen-" + prevGen;
             updateCheckIo.execute(() -> AppUpdater.cleanupUpdateSubdir(getContext(), staleSubdir));
         }
-        emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
         call.resolve(buildUpdateStateJson());
     }
 

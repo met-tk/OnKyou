@@ -355,9 +355,10 @@ public class AppUpdaterTest {
                     AppUpdater.DEFAULT_DOWNLOAD_POLICY
             );
             assertArrayEquals(goodPayload, Files.readAllBytes(file.toPath()));
-            assertEquals(Arrays.asList("github.com", "bad1.one.example", "corrupt.two.example", "good.three.example"), attempts);
+            assertEquals(new HashSet<>(Arrays.asList("github.com", "bad1.one.example", "corrupt.two.example", "good.three.example")),
+                    new HashSet<>(attempts));
 
-            // 第二次下载时，近期失败的镜像应排在健康镜像之后
+            // 第二次下载时，健康镜像应优先独占首发，近期失败的镜像不会被启动
             List<String> secondOrder = new CopyOnWriteArrayList<>();
             OkHttpClient healthyClient = new OkHttpClient.Builder().addInterceptor(chain -> {
                 Request req = chain.request();
@@ -370,7 +371,9 @@ public class AppUpdaterTest {
                     updatesDir, mirrorInfo, null, new AtomicBoolean(false), new AtomicReference<>(),
                     healthyClient, Collections.emptyList(), Collections.emptyList(), AppUpdater.DEFAULT_DOWNLOAD_POLICY);
             assertArrayEquals(goodPayload, Files.readAllBytes(secondFile.toPath()));
-            assertEquals(Collections.singletonList("good.three.example"), secondOrder);
+            assertTrue("健康镜像应参与首发", secondOrder.contains("good.three.example"));
+            assertFalse("冷却中的坏镜像不应在有健康源时被首发", secondOrder.contains("bad1.one.example"));
+            assertFalse("冷却中的损坏镜像不应在有健康源时被首发", secondOrder.contains("corrupt.two.example"));
         } finally {
             AppUpdater.clearRecentFailedMirrors();
         }
@@ -392,6 +395,9 @@ public class AppUpdaterTest {
                 Request req = chain.request();
                 String host = req.url().host();
                 hosts.add(host);
+                if ("github.com".equals(host)) {
+                    return response(req, 503, "").build();
+                }
                 if ("slow.one.example".equals(host)) {
                     return trickleResponse(req, payload, 200, 50L, chain.call(), slowCanceled);
                 }
@@ -404,8 +410,9 @@ public class AppUpdaterTest {
                     dirA, multiInfo, null, new AtomicBoolean(false), new AtomicReference<>(),
                     switchClient, Collections.emptyList(), Collections.emptyList(), fastPolicy);
             assertArrayEquals(payload, Files.readAllBytes(resultA.toPath()));
-            assertTrue("慢速源应被自动中止", slowCanceled.get());
-            assertEquals(Arrays.asList("slow.one.example", "fast.two.example"), hosts);
+            assertTrue("慢速源应被并发获胜源取消", waitUntilTrue(slowCanceled, 500L));
+            assertTrue(hosts.contains("slow.one.example"));
+            assertTrue(hosts.contains("fast.two.example"));
 
             // 单源保底场景：同样慢速滴流但没有备选源，不应因低速被误杀
             byte[] smallPayload = new byte[1200];
@@ -467,7 +474,7 @@ public class AppUpdaterTest {
             long elapsedMs = System.nanoTime() / 1_000_000L - startMs;
 
             assertArrayEquals(payload, Files.readAllBytes(out.toPath()));
-            assertTrue("卡死响应头源应被看门狗取消", sawStallCancel.get());
+            assertTrue("卡死响应头源应被并发获胜源取消", waitUntilTrue(sawStallCancel, 500L));
             assertTrue("切源耗时过长: " + elapsedMs + "ms", elapsedMs < 2000L);
             assertTrue("建连与切源期间应发出不确定进度 null", percents.contains(null));
             assertEquals(Integer.valueOf(100), percents.get(percents.size() - 1));
@@ -550,17 +557,16 @@ public class AppUpdaterTest {
                     Collections.singletonList(AppUpdater.MIRRORHUB_LIST_URLS.get(0)),
                     fastPolicy);
             assertArrayEquals(payload, Files.readAllBytes(out.toPath()));
-            assertEquals("动态节点为空时应对慢速源无低速限制重试一次", 2, slowAttempts.get());
+            assertEquals("无其他可用源时不应杀掉并重下唯一的慢速源", 1, slowAttempts.get());
 
             // 取消标志置位后，不应继续请求动态节点列表
             AtomicInteger listHitsAfterCancel = new AtomicInteger();
-            AtomicBoolean cancelled = new AtomicBoolean(false);
+            AtomicBoolean cancelled = new AtomicBoolean(true);
             OkHttpClient cancelClient = new OkHttpClient.Builder().addInterceptor(chain -> {
                 Request req = chain.request();
                 if (AppUpdater.MIRRORHUB_LIST_URLS.get(0).equals(req.url().toString())) {
                     listHitsAfterCancel.incrementAndGet();
                 }
-                cancelled.set(true);
                 throw new UnknownHostException("offline");
             }).build();
             File cancelDir = tempFolder.newFolder("updates_cancel_stop");
@@ -571,6 +577,312 @@ public class AppUpdaterTest {
                     Collections.singletonList(AppUpdater.MIRRORHUB_LIST_URLS.get(0)),
                     fastPolicy));
             assertEquals(0, listHitsAfterCancel.get());
+        } finally {
+            AppUpdater.clearRecentFailedMirrors();
+        }
+    }
+
+    private static boolean waitUntilTrue(AtomicBoolean flag, long timeoutMs) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() < deadline) {
+            if (flag.get()) return true;
+            Thread.sleep(10L);
+        }
+        return flag.get();
+    }
+
+    @Test public void downloadDoesNotStallOnBlockedDnsFakeHtmlOrWrongSize() throws Exception {
+        AppUpdater.clearRecentFailedMirrors();
+        try {
+            byte[] payload = "clean-concurrent-winner-apk-payload".getBytes(StandardCharsets.UTF_8);
+            String sha = sha256Hex(payload);
+            byte[] wrongSizePayload = "short".getBytes(StandardCharsets.UTF_8);
+            byte[] htmlPayload = "<html><body>blocked</body></html>".getBytes(StandardCharsets.UTF_8);
+
+            OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                Request req = chain.request();
+                String host = req.url().host();
+                if ("dns-blocked.one.example".equals(host)) {
+                    // Simulate OS DNS lookup ignoring call.cancel().
+                    try { Thread.sleep(4_000L); } catch (InterruptedException ignored) {}
+                    throw new UnknownHostException("dns timeout");
+                }
+                if ("fake-html.two.example".equals(host)) {
+                    return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(200).message("OK")
+                            .header("Content-Type", "text/html; charset=utf-8")
+                            .body(ResponseBody.create(htmlPayload, MediaType.parse("text/html; charset=utf-8")))
+                            .build();
+                }
+                if ("wrong-size.three.example".equals(host)) {
+                    return bytesResponse(req, 200, wrongSizePayload);
+                }
+                if ("fast.four.example".equals(host)) {
+                    return bytesResponse(req, 200, payload);
+                }
+                return response(req, 503, "").build();
+            }).build();
+
+            File dir = tempFolder.newFolder("updates_concurrent_guard");
+            AppUpdater.UpdateInfo info = testDownloadInfo(payload, sha, Arrays.asList(
+                    "https://dns-blocked.one.example",
+                    "https://fake-html.two.example",
+                    "https://wrong-size.three.example",
+                    "https://fast.four.example"
+            ));
+            long startMs = System.nanoTime() / 1_000_000L;
+            File out = AppUpdater.downloadVerifiedFile(
+                    dir, info, null, new AtomicBoolean(false), new AtomicReference<>(),
+                    client, Collections.emptyList(), Collections.emptyList(), AppUpdater.DEFAULT_DOWNLOAD_POLICY);
+            long elapsedMs = System.nanoTime() / 1_000_000L - startMs;
+
+            assertArrayEquals(payload, Files.readAllBytes(out.toPath()));
+            assertTrue("不应被阻塞 DNS 源拖住: " + elapsedMs + "ms", elapsedMs < 1_500L);
+        } finally {
+            AppUpdater.clearRecentFailedMirrors();
+        }
+    }
+
+    @Test public void downloadOvertakesSlowLeaderWithHedgedRacerWithoutKillingLeaderEarly() throws Exception {
+        AppUpdater.clearRecentFailedMirrors();
+        try {
+            byte[] payload = new byte[4000];
+            Arrays.fill(payload, (byte) 0x55);
+            String sha = sha256Hex(payload);
+            AppUpdater.DownloadPolicy hedgePolicy = new AppUpdater.DownloadPolicy(
+                    1000L, 2000L, 5000L, 1000L, 100L, 200L, 1000L,
+                    1, 3, 2000L, 400L, 800L, 1000L, 3000L, 150L, 300L);
+
+            AtomicBoolean fastStarted = new AtomicBoolean(false);
+            AtomicBoolean leaderKilledBeforeFastStart = new AtomicBoolean(false);
+            AtomicBoolean leaderCanceled = new AtomicBoolean(false);
+
+            OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                Request req = chain.request();
+                String host = req.url().host();
+                if ("leader.one.example".equals(host)) {
+                    Source src = new Source() {
+                        private int offset = 0;
+                        private boolean burstDone = false;
+
+                        @Override public long read(Buffer sink, long byteCount) throws IOException {
+                            if (offset >= payload.length) return -1;
+                            if (chain.call().isCanceled()) {
+                                if (!fastStarted.get()) leaderKilledBeforeFastStart.set(true);
+                                leaderCanceled.set(true);
+                                throw new IOException("canceled");
+                            }
+                            if (!burstDone) {
+                                burstDone = true;
+                                int len = 1200;
+                                sink.write(payload, offset, len);
+                                offset += len;
+                                try { Thread.sleep(20L); } catch (InterruptedException ignored) {}
+                                return len;
+                            }
+                            try {
+                                Thread.sleep(220L);
+                            } catch (InterruptedException ignored) {
+                                if (!fastStarted.get()) leaderKilledBeforeFastStart.set(true);
+                                leaderCanceled.set(true);
+                                throw new IOException("interrupted");
+                            }
+                            if (chain.call().isCanceled()) {
+                                if (!fastStarted.get()) leaderKilledBeforeFastStart.set(true);
+                                leaderCanceled.set(true);
+                                throw new IOException("canceled");
+                            }
+                            int len = Math.min(100, payload.length - offset);
+                            sink.write(payload, offset, len);
+                            offset += len;
+                            return len;
+                        }
+
+                        @Override public Timeout timeout() { return Timeout.NONE; }
+                        @Override public void close() {}
+                    };
+                    return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(200).message("OK")
+                            .body(new ResponseBody() {
+                                @Override public MediaType contentType() { return MediaType.parse("application/octet-stream"); }
+                                @Override public long contentLength() { return payload.length; }
+                                @Override public BufferedSource source() { return Okio.buffer(src); }
+                            }).build();
+                }
+                if ("fast.two.example".equals(host)) {
+                    fastStarted.set(true);
+                    return bytesResponse(req, 200, payload);
+                }
+                return response(req, 503, "").build();
+            }).build();
+
+            File dir = tempFolder.newFolder("updates_hedge_overtake");
+            AppUpdater.UpdateInfo info = testDownloadInfo(payload, sha,
+                    Arrays.asList("https://leader.one.example", "https://fast.two.example"));
+            File out = AppUpdater.downloadVerifiedFile(
+                    dir, info, null, new AtomicBoolean(false), new AtomicReference<>(),
+                    client, Collections.emptyList(), Collections.emptyList(), hedgePolicy);
+
+            assertArrayEquals(payload, Files.readAllBytes(out.toPath()));
+            assertTrue("慢速领跑者应触发并发补发 fast.two.example", fastStarted.get());
+            assertFalse("触发补发前不得提前杀死领跑者", leaderKilledBeforeFastStart.get());
+            assertTrue("快速源完赛后应取消落后的原领跑者", waitUntilTrue(leaderCanceled, 500L));
+        } finally {
+            AppUpdater.clearRecentFailedMirrors();
+        }
+    }
+
+    @Test public void cancelGroupAbortsAllConcurrentRacersImmediately() throws Exception {
+        AppUpdater.clearRecentFailedMirrors();
+        try {
+            byte[] payload = new byte[1024];
+            String sha = sha256Hex(payload);
+            AtomicInteger started = new AtomicInteger();
+            AtomicInteger canceled = new AtomicInteger();
+            AtomicBoolean cancelled = new AtomicBoolean(false);
+            AppUpdater.DownloadCancelGroup cancelGroup = new AppUpdater.DownloadCancelGroup(cancelled);
+
+            OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                started.incrementAndGet();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (System.nanoTime() < deadline) {
+                    if (chain.call().isCanceled()) {
+                        canceled.incrementAndGet();
+                        throw new IOException("canceled");
+                    }
+                    try { Thread.sleep(15L); } catch (InterruptedException ignored) {
+                        canceled.incrementAndGet();
+                        throw new IOException("interrupted");
+                    }
+                }
+                throw new IOException("timeout");
+            }).build();
+
+            Thread killer = new Thread(() -> {
+                try {
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+                    while (started.get() < 3 && System.nanoTime() < deadline) {
+                        Thread.sleep(10L);
+                    }
+                    cancelGroup.cancelAll();
+                } catch (InterruptedException ignored) {}
+            });
+            killer.start();
+
+            File dir = tempFolder.newFolder("updates_cancel_group");
+            AppUpdater.UpdateInfo info = testDownloadInfo(payload, sha, Arrays.asList(
+                    "https://hang1.one.example",
+                    "https://hang2.two.example",
+                    "https://hang3.three.example"
+            ));
+            long startMs = System.nanoTime() / 1_000_000L;
+            assertThrows(IOException.class, () -> AppUpdater.downloadVerifiedFile(
+                    dir, info, null, cancelled, new AtomicReference<>(), cancelGroup,
+                    client, Collections.emptyList(), Collections.emptyList(), AppUpdater.DEFAULT_DOWNLOAD_POLICY));
+            long elapsedMs = System.nanoTime() / 1_000_000L - startMs;
+
+            killer.join(1000L);
+            long waitDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500L);
+            while (canceled.get() < 4 && System.nanoTime() < waitDeadline) Thread.sleep(10L);
+            assertEquals("所有并发竞速请求（含官方源与镜像）均应被取消", 4, canceled.get());
+            assertTrue("取消耗时过长: " + elapsedMs + "ms", elapsedMs < 1500L);
+        } finally {
+            AppUpdater.clearRecentFailedMirrors();
+        }
+    }
+
+    @Test public void downloadOvertakesStalledLeaderWithoutKillingHedgedRacers() throws Exception {
+        AppUpdater.clearRecentFailedMirrors();
+        try {
+            byte[] payload = new byte[4000];
+            Arrays.fill(payload, (byte) 0x66);
+            String sha = sha256Hex(payload);
+            AppUpdater.DownloadPolicy stallPolicy = new AppUpdater.DownloadPolicy(
+                    1000L, 2000L, 5000L, 1000L, 100L, 200L, 500L,
+                    1, 4, 250L, 400L, 800L, 1000L, 1000L, 150L, 220L);
+
+            AtomicBoolean hedgeCanceledEarly = new AtomicBoolean(false);
+            AtomicBoolean hedgeCompleted = new AtomicBoolean(false);
+            AtomicBoolean backupTouched = new AtomicBoolean(false);
+            AtomicBoolean leaderCanceled = new AtomicBoolean(false);
+
+            OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+                Request req = chain.request();
+                String host = req.url().host();
+                if ("stalled-leader.one.example".equals(host)) {
+                    Source src = new Source() {
+                        private boolean burstDone = false;
+
+                        @Override public long read(Buffer sink, long byteCount) throws IOException {
+                            if (!burstDone) {
+                                burstDone = true;
+                                sink.write(payload, 0, 1200);
+                                try { Thread.sleep(10L); } catch (InterruptedException ignored) {}
+                                return 1200;
+                            }
+                            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                            while (System.nanoTime() < deadline) {
+                                if (chain.call().isCanceled()) {
+                                    leaderCanceled.set(true);
+                                    throw new IOException("canceled");
+                                }
+                                try { Thread.sleep(15L); } catch (InterruptedException ignored) {
+                                    leaderCanceled.set(true);
+                                    throw new IOException("interrupted");
+                                }
+                            }
+                            throw new IOException("stalled");
+                        }
+
+                        @Override public Timeout timeout() { return Timeout.NONE; }
+                        @Override public void close() {}
+                    };
+                    return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                            .code(200).message("OK")
+                            .body(new ResponseBody() {
+                                @Override public MediaType contentType() { return MediaType.parse("application/octet-stream"); }
+                                @Override public long contentLength() { return payload.length; }
+                                @Override public BufferedSource source() { return Okio.buffer(src); }
+                            }).build();
+                }
+                if ("hedge.two.example".equals(host)) {
+                    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(180L);
+                    while (System.nanoTime() < deadline) {
+                        if (chain.call().isCanceled()) {
+                            hedgeCanceledEarly.set(true);
+                            throw new IOException("killed by stale leader rate");
+                        }
+                        try { Thread.sleep(10L); } catch (InterruptedException ignored) {
+                            hedgeCanceledEarly.set(true);
+                            throw new IOException("interrupted");
+                        }
+                    }
+                    hedgeCompleted.set(true);
+                    return bytesResponse(req, 200, payload);
+                }
+                if ("extra.four.example".equals(host)) {
+                    backupTouched.set(true);
+                    return response(req, 503, "").build();
+                }
+                return response(req, 503, "").build();
+            }).build();
+
+            File dir = tempFolder.newFolder("updates_stalled_leader_hedge");
+            AppUpdater.UpdateInfo info = testDownloadInfo(payload, sha, Arrays.asList(
+                    "https://stalled-leader.one.example",
+                    "https://hedge.two.example",
+                    "https://backup.three.example",
+                    "https://extra.four.example"
+            ));
+            File out = AppUpdater.downloadVerifiedFile(
+                    dir, info, null, new AtomicBoolean(false), new AtomicReference<>(),
+                    client, Collections.emptyList(), Collections.emptyList(), stallPolicy);
+
+            assertArrayEquals(payload, Files.readAllBytes(out.toPath()));
+            assertFalse("停顿领跑者不得用陈旧速率秒杀补发源", hedgeCanceledEarly.get());
+            assertTrue("补发源应顺利完赛", hedgeCompleted.get());
+            assertFalse("不应无谓耗尽未动用的备选源", backupTouched.get());
+            assertTrue("补发源获胜后应取消停顿领跑者", waitUntilTrue(leaderCanceled, 500L));
         } finally {
             AppUpdater.clearRecentFailedMirrors();
         }

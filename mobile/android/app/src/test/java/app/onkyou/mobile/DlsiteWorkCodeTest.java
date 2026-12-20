@@ -586,4 +586,229 @@ public class DlsiteWorkCodeTest {
         assertEquals("missing", resMiss.getString("metadataStatus"));
         assertFalse(resMiss.getString("metadataError").isEmpty());
     }
+
+    @Test
+    public void fetchProductJsonSupportsProductIdObjectMapAndRejectsHtmlChallenge() throws Exception {
+        File cacheFile = new File(tempFolder.getRoot(), "compat_cache.json");
+        String productIdArray = new JSONArray().put(new JSONObject()
+                .put("product_id", "RJ01669388")
+                .put("work_name", "仅含 product_id 作品")
+                .put("maker_name", "社团X")).toString();
+        String keyedObject = new JSONObject().put("RJ01669389", new JSONObject()
+                .put("work_name", "对象映射作品")
+                .put("maker_name", "社团Y")).toString();
+        String cfHtml = "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>cloudflare cf-challenge</body></html>";
+
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String workno = req.url().queryParameter("workno");
+            if ("RJ01669388".equals(workno)) return jsonResponse(req, productIdArray);
+            if ("RJ01669389".equals(workno)) return jsonResponse(req, keyedObject);
+            if ("RJ01669390".equals(workno)) {
+                return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                        .code(200).message("OK")
+                        .header("Content-Type", "text/html; charset=utf-8")
+                        .body(ResponseBody.create(cfHtml, null))
+                        .build();
+            }
+            return jsonResponse(req, "[]");
+        }).build();
+
+        DlsiteMetadataClient dlsite = new DlsiteMetadataClient(cacheFile, client);
+        JSONObject p1 = dlsite.lookupById("RJ01669388", "zh_cn", false);
+        assertEquals("RJ01669388", p1.getString("rjId"));
+        assertEquals("仅含 product_id 作品", p1.getString("title"));
+
+        JSONObject p2 = dlsite.lookupById("RJ01669389", "zh_cn", false);
+        assertEquals("RJ01669389", p2.getString("rjId"));
+        assertEquals("对象映射作品", p2.getString("title"));
+
+        Exception cfErr = assertThrows(Exception.class, () -> dlsite.lookupById("RJ01669390", "zh_cn", false));
+        assertTrue("应给出可读的验证拦截页提示: " + cfErr.getMessage(), cfErr.getMessage().contains("验证拦截页"));
+    }
+
+    @Test
+    public void lookupByIdPreservesRealFailureFailsFastAndUsesCleanInfoAjax() throws Exception {
+        File cacheFile = new File(tempFolder.getRoot(), "diag_cache.json");
+        List<String> urls403 = new ArrayList<>();
+        OkHttpClient client403 = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            urls403.add(req.url().toString());
+            if (req.url().toString().contains("/maniax/api/=/product.json")) {
+                return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                        .code(403).message("Forbidden").body(ResponseBody.create("", null)).build();
+            }
+            return new Response.Builder().request(req).protocol(Protocol.HTTP_1_1)
+                    .code(404).message("Not Found").body(ResponseBody.create("", null)).build();
+        }).build();
+        DlsiteMetadataClient d403 = new DlsiteMetadataClient(cacheFile, client403);
+        Exception err403 = assertThrows(Exception.class, () -> d403.lookupById("RJ01111111", "zh_cn", false));
+        assertTrue("不得被后续 404 覆盖 403 错误: " + err403.getMessage(), err403.getMessage().contains("403"));
+
+        List<String> urls429 = new ArrayList<>();
+        OkHttpClient client429 = new OkHttpClient.Builder().addInterceptor(chain -> {
+            urls429.add(chain.request().url().toString());
+            return new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                    .code(429).message("Too Many Requests").body(ResponseBody.create("", null)).build();
+        }).build();
+        DlsiteMetadataClient d429 = new DlsiteMetadataClient(cacheFile, client429);
+        Exception err429 = assertThrows(Exception.class, () -> d429.lookupById("RJ01222222", "zh_cn", false));
+        assertTrue(err429.getMessage().contains("429"));
+        assertEquals("遇到 HTTP 429 应立即中止而非继续重试 6 次", 1, urls429.size());
+
+        List<String> urlsDns = new ArrayList<>();
+        OkHttpClient clientDns = new OkHttpClient.Builder().addInterceptor(chain -> {
+            urlsDns.add(chain.request().url().toString());
+            throw new java.net.UnknownHostException("www.dlsite.com");
+        }).build();
+        DlsiteMetadataClient dDns = new DlsiteMetadataClient(cacheFile, clientDns);
+        Exception errDns = assertThrows(Exception.class, () -> dDns.lookupById("RJ01333333", "zh_cn", false));
+        assertTrue(errDns.getMessage().contains("域名解析失败"));
+        assertEquals("DNS 失败应立即中止", 1, urlsDns.size());
+
+        List<String> infoCookies = new ArrayList<>();
+        List<String> infoUrls = new ArrayList<>();
+        List<String> infoReferers = new ArrayList<>();
+        String infoJson = new JSONObject().put("RJ01444444", new JSONObject()
+                .put("work_name", "info ajax 回退作品")
+                .put("maker_name", "社团Z")).toString();
+        OkHttpClient clientInfo = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            if (url.contains("/product/info/ajax")) {
+                infoUrls.add(url);
+                infoCookies.add(String.valueOf(req.header("Cookie")));
+                infoReferers.add(String.valueOf(req.header("Referer")));
+                return jsonResponse(req, infoJson);
+            }
+            return jsonResponse(req, "[]");
+        }).build();
+        DlsiteMetadataClient dInfo = new DlsiteMetadataClient(cacheFile, clientInfo);
+        JSONObject info = dInfo.lookupById("RJ01444444", "zh_cn", false);
+        assertEquals("info ajax 回退作品", info.getString("title"));
+        assertFalse(infoUrls.isEmpty());
+        assertFalse("info/ajax 不应附带 cdn_cache_min=1", infoUrls.get(0).contains("cdn_cache_min"));
+        assertFalse("info/ajax 不应附带 locale=zh-cn Cookie", infoCookies.get(0).contains("locale=zh-cn"));
+        assertTrue("应携带 DLsite Referer", infoReferers.get(0).startsWith("https://www.dlsite.com/"));
+    }
+
+    @Test
+    public void batchSyncMetadataReturnsReadableFailuresForFourBareRjFolders() throws Exception {
+        File root = tempFolder.getRoot();
+        File stateFile = new File(root, "batch_rj_library.json");
+        File coverDir = new File(root, "batch_rj_covers");
+        File thumbDir = new File(root, "batch_rj_thumbs");
+        File cacheFile = new File(root, "batch_rj_cache.json");
+
+        String[] codes = { "RJ01111111", "RJ01222222", "RJ01333333", "RJ01444444" };
+        JSONArray works = new JSONArray();
+        for (int i = 0; i < codes.length; i++) {
+            String code = codes[i];
+            LocalLibraryStore.ParsedFolderName parsed = LocalLibraryStore.parseFolderName(code);
+            assertEquals(code, parsed.rjId);
+            assertEquals(code, parsed.title);
+            works.put(new JSONObject()
+                    .put("id", "w_" + i)
+                    .put("rootId", "r1")
+                    .put("folderPath", code)
+                    .put("folderName", code)
+                    .put("title", parsed.title)
+                    .put("manualTitle", "")
+                    .put("rjId", parsed.rjId)
+                    .put("manualRjId", "")
+                    .put("circle", "")
+                    .put("cvs", new JSONArray())
+                    .put("tags", new JSONArray())
+                    .put("description", "")
+                    .put("makerId", "")
+                    .put("seriesId", "")
+                    .put("seriesName", "")
+                    .put("releaseDate", "")
+                    .put("ageCategory", "")
+                    .put("coverEntryId", "")
+                    .put("coverCacheFile", "")
+                    .put("audioCount", 1)
+                    .put("videoCount", 0)
+                    .put("formats", new JSONArray().put("MP3"))
+                    .put("addedAt", "2026-01-01T00:00:00Z")
+                    .put("modifiedAt", "2026-01-01T00:00:00Z")
+                    .put("lastPlayedAt", JSONObject.NULL)
+                    .put("favorite", false)
+                    .put("metadataStatus", "local")
+                    .put("metadataError", "")
+                    .put("entries", new JSONArray()));
+        }
+        writeText(stateFile, new JSONObject()
+                .put("revision", 1L)
+                .put("roots", new JSONArray())
+                .put("playlists", new JSONArray())
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", works).toString());
+
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain ->
+                new Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                        .code(403).message("Forbidden").body(ResponseBody.create("", null)).build()).build();
+
+        LocalLibraryStore store = new LocalLibraryStore(
+                stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, client));
+        JSONObject res = store.batchSyncMetadata(Collections.emptyList(), false, null);
+
+        assertEquals(4, res.getInt("total"));
+        assertEquals(0, res.getInt("synced"));
+        assertEquals(4, res.getInt("failed"));
+        JSONArray failures = res.getJSONArray("failures");
+        assertEquals(4, failures.length());
+        for (int i = 0; i < 4; i++) {
+            JSONObject f = failures.getJSONObject(i);
+            assertEquals(codes[i], f.getString("title"));
+            assertTrue("失败原因应明确指出 HTTP 403: " + f.getString("error"), f.getString("error").contains("403"));
+        }
+    }
+
+    @Test
+    public void malformedFsrHtmlWithoutClosingAnchorDoesNotBleedAcrossTags() throws Exception {
+        File cacheFile = new File(tempFolder.getRoot(), "malformed_cache.json");
+        String malformedHtml = "<li data-list_item_product_id=\"RJ01900001\">"
+                + "<dt class=\"work_name\"><span>破损标题无链接</dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">真实社团</a></dd></li>";
+        String body = new JSONObject().put("search_result", malformedHtml)
+                .put("page_info", new JSONObject().put("count", 1).put("last_indice", 30)).toString();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> jsonResponse(chain.request(), body)).build();
+        DlsiteMetadataClient dlsite = new DlsiteMetadataClient(cacheFile, client);
+        assertNull(dlsite.searchUniqueWorkCodeByTitle("真实社团", "", "zh_cn"));
+    }
+
+    @Test
+    public void rejectsCodeLessProductJsonHandlesBomAndReportsEmptySearchBody() throws Exception {
+        File cacheFile = new File(tempFolder.getRoot(), "codeless_cache.json");
+        String codelessObj = new JSONObject().put("work_name", "无编号脏对象").put("maker_name", "未知社团").toString();
+        String codelessArr = new JSONArray().put(new JSONObject().put("work_name", "数组无编号")).toString();
+        String bomJson = "\uFEFF" + new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01669391")
+                .put("work_name", "BOM 合法作品")
+                .put("maker_name", "BOM 社团")).toString();
+
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            String workno = req.url().queryParameter("workno");
+            if ("RJ01669391".equals(workno)) return jsonResponse(req, bomJson);
+            if ("RJ01669392".equals(workno)) return jsonResponse(req, codelessObj);
+            if ("RJ01669393".equals(workno)) return jsonResponse(req, codelessArr);
+            if (url.contains("/fsr/ajax/")) return jsonResponse(req, "");
+            return jsonResponse(req, "[]");
+        }).build();
+
+        DlsiteMetadataClient dlsite = new DlsiteMetadataClient(cacheFile, client);
+        JSONObject bom = dlsite.lookupById("RJ01669391", "zh_cn", false);
+        assertEquals("BOM 合法作品", bom.getString("title"));
+
+        assertThrows(Exception.class, () -> dlsite.lookupById("RJ01669392", "zh_cn", false));
+        assertThrows(Exception.class, () -> dlsite.lookupById("RJ01669393", "zh_cn", false));
+
+        Exception emptySearchErr = assertThrows(Exception.class,
+                () -> dlsite.searchUniqueWorkCodeByTitle("不存在但返回空体", "", "zh_cn"));
+        assertTrue("空搜索响应应报错而非吞掉异常: " + emptySearchErr.getMessage(),
+                emptySearchErr.getMessage().contains("空响应"));
+    }
 }
