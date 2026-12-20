@@ -13,6 +13,7 @@ import androidx.core.content.FileProvider;
 import androidx.core.content.pm.PackageInfoCompat;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
@@ -22,7 +23,22 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -41,11 +57,44 @@ final class AppUpdater {
     static final String RELEASES_API_URL = "https://api.github.com/repos/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases?per_page=30";
     static final String RELEASES_PAGE_PREFIX = "/" + GITHUB_OWNER + "/" + GITHUB_REPO + "/releases";
     static final String RELEASES_FALLBACK_URL = "https://github.com" + RELEASES_PAGE_PREFIX + "/latest/download/OnKyou-updates.json";
+    static final List<String> BUILT_IN_MIRRORS = Collections.unmodifiableList(Arrays.asList(
+            "https://hk.gh-proxy.org",
+            "https://ghproxy.icu",
+            "https://fastfile.asfd.cn",
+            "https://gh.monlor.com",
+            "https://github.ihnic.com",
+            "https://github.880824.xyz",
+            "https://gh-proxy.gdpicp.top",
+            "https://git.yylx.win"
+    ));
+    static final List<String> MIRRORHUB_LIST_URLS = Collections.unmodifiableList(Arrays.asList(
+            "https://cdn.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json",
+            "https://fastly.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json",
+            "https://gcore.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json"
+    ));
+    private static final Set<String> TRUSTED_JSDELIVR_HOSTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "cdn.jsdelivr.net",
+            "fastly.jsdelivr.net",
+            "gcore.jsdelivr.net"
+    )));
+    private static final String TRUSTED_JSDELIVR_PATH = "/gh/mihsian77/MirrorHub@main/active-nodes.json";
+    private static final Set<String> SECOND_LEVEL_SUFFIXES = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "eu.org", "nyc.mn", "dpdns.org", "xx.kg"
+    )));
+    private static final String[] RESERVED_HOST_SUFFIXES = {
+            ".local", ".internal", ".localhost", ".lan", ".home", ".arpa"
+    };
+    private static final Pattern PUBLIC_DOMAIN_PATTERN = Pattern.compile("^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$");
 
     private static final int MAX_REDIRECTS = 5;
     private static final long MAX_RELEASES_JSON_BYTES = 2L * 1024L * 1024L;
     private static final long MAX_CHECKSUMS_BYTES = 256L * 1024L;
+    private static final long MAX_MIRROR_LIST_BYTES = 64L * 1024L;
     private static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
+    private static final int MIRROR_CONSENSUS_COUNT = 2;
+    private static final int MIRROR_CONCURRENCY = 4;
+    private static final int MAX_DYNAMIC_MIRRORS = 12;
+    private static final int MAX_DOWNLOAD_MIRRORS = 6;
     private static final long PROGRESS_THROTTLE_MS = 120L;
     private static final Pattern SEMVER_PATTERN = Pattern.compile("^v?(\\d+)\\.(\\d+)\\.(\\d+)$");
     private static final Pattern SHA256_DIGEST = Pattern.compile("^sha256:([0-9a-fA-F]{64})$");
@@ -61,6 +110,11 @@ final class AppUpdater {
         void onProgress(long receivedBytes, long totalBytes, Integer percent);
     }
 
+    @FunctionalInterface
+    interface UrlValidator {
+        String validate(String value);
+    }
+
     static final class UpdateInfo {
         final String currentVersion;
         final String latestVersion;
@@ -73,6 +127,7 @@ final class AppUpdater {
         final String assetUrl;
         final String checksumUrl;
         final String assetSha256;
+        final List<String> mirrorBases;
 
         UpdateInfo(
                 String currentVersion,
@@ -87,6 +142,24 @@ final class AppUpdater {
                 String checksumUrl,
                 String assetSha256
         ) {
+            this(currentVersion, latestVersion, tagName, releaseUrl, notes, publishedAt,
+                    assetName, assetSize, assetUrl, checksumUrl, assetSha256, Collections.emptyList());
+        }
+
+        UpdateInfo(
+                String currentVersion,
+                String latestVersion,
+                String tagName,
+                String releaseUrl,
+                String notes,
+                String publishedAt,
+                String assetName,
+                long assetSize,
+                String assetUrl,
+                String checksumUrl,
+                String assetSha256,
+                List<String> mirrorBases
+        ) {
             this.currentVersion = currentVersion;
             this.latestVersion = latestVersion;
             this.tagName = tagName;
@@ -98,6 +171,14 @@ final class AppUpdater {
             this.assetUrl = assetUrl;
             this.checksumUrl = checksumUrl;
             this.assetSha256 = assetSha256;
+            this.mirrorBases = mirrorBases == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(mirrorBases));
+        }
+
+        UpdateInfo withMirrorBases(List<String> bases) {
+            return new UpdateInfo(currentVersion, latestVersion, tagName, releaseUrl, notes, publishedAt,
+                    assetName, assetSize, assetUrl, checksumUrl, assetSha256, bases);
         }
     }
 
@@ -179,6 +260,149 @@ final class AppUpdater {
         return url.toString();
     }
 
+    static String mirrorApex(String hostname) {
+        if (hostname == null) return "";
+        String host = hostname.trim().toLowerCase(Locale.ROOT);
+        while (host.endsWith(".")) host = host.substring(0, host.length() - 1);
+        String[] parts = host.split("\\.");
+        if (parts.length <= 2) return host;
+        String tail2 = parts[parts.length - 2] + "." + parts[parts.length - 1];
+        if (SECOND_LEVEL_SUFFIXES.contains(tail2) && parts.length >= 3) {
+            return parts[parts.length - 3] + "." + tail2;
+        }
+        return tail2;
+    }
+
+    static String validateMirrorBase(String value) {
+        if (value == null) throw new SecurityException("镜像地址无效");
+        String trimmed = value.trim();
+        if (trimmed.isEmpty() || trimmed.contains("?") || trimmed.contains("#")
+                || trimmed.matches("(?i)^https://[^/?#]*@.*")) {
+            throw new SecurityException("镜像地址不能包含查询参数、片段或凭据");
+        }
+        HttpUrl url = HttpUrl.parse(trimmed);
+        if (url == null
+                || !"https".equalsIgnoreCase(url.scheme())
+                || url.port() != 443
+                || !url.username().isEmpty()
+                || !url.password().isEmpty()
+                || url.query() != null
+                || url.fragment() != null) {
+            throw new SecurityException("镜像地址不符合安全要求");
+        }
+        String path = url.encodedPath();
+        if (!"/".equals(path) && !path.isEmpty()) {
+            throw new SecurityException("镜像地址不能包含路径");
+        }
+        String host = url.host().toLowerCase(Locale.ROOT);
+        if (!PUBLIC_DOMAIN_PATTERN.matcher(host).matches() || "localhost".equals(host)) {
+            throw new SecurityException("镜像域名无效");
+        }
+        for (String suffix : RESERVED_HOST_SUFFIXES) {
+            if (host.endsWith(suffix)) throw new SecurityException("镜像域名无效");
+        }
+        if ("github.com".equals(host) || host.endsWith(".github.com")
+                || "githubusercontent.com".equals(host) || host.endsWith(".githubusercontent.com")
+                || "jsdelivr.net".equals(host) || host.endsWith(".jsdelivr.net")) {
+            throw new SecurityException("镜像地址不能指向官方域名");
+        }
+        return "https://" + host;
+    }
+
+    static String trustedJsDelivrUrl(String value) {
+        if (value == null || value.matches("(?i)^https://[^/?#]*@.*")) {
+            throw new SecurityException("动态节点列表地址不受信任");
+        }
+        HttpUrl url = HttpUrl.parse(value);
+        if (url == null
+                || !"https".equalsIgnoreCase(url.scheme())
+                || url.port() != 443
+                || !url.username().isEmpty()
+                || !url.password().isEmpty()
+                || !TRUSTED_JSDELIVR_HOSTS.contains(url.host().toLowerCase(Locale.ROOT))
+                || !TRUSTED_JSDELIVR_PATH.equals(url.encodedPath())
+                || url.query() != null
+                || url.fragment() != null) {
+            throw new SecurityException("动态节点列表地址不受信任");
+        }
+        return url.toString();
+    }
+
+    static String trustedMirrorRequestUrl(String value, String mirrorBase) {
+        String base = validateMirrorBase(mirrorBase);
+        HttpUrl baseUrl = HttpUrl.parse(base);
+        if (value == null || value.matches("(?i)^https://[^/?#]*@.*")) {
+            throw new SecurityException("镜像请求不允许包含凭据");
+        }
+        HttpUrl url = HttpUrl.parse(value);
+        if (baseUrl == null || url == null
+                || !"https".equalsIgnoreCase(url.scheme())
+                || url.port() != 443
+                || !url.username().isEmpty()
+                || !url.password().isEmpty()
+                || !baseUrl.host().equalsIgnoreCase(url.host())) {
+            throw new SecurityException("镜像请求不允许跨站重定向");
+        }
+        return url.toString();
+    }
+
+    static List<String> parseMirrorHubNodes(JSONObject json, Set<String> excludedApexes) {
+        if (json == null) return Collections.emptyList();
+        JSONArray nodes = json.optJSONArray("nodes");
+        if (nodes == null) return Collections.emptyList();
+        final class DynamicNode {
+            final String base;
+            final String apex;
+            final double latency;
+
+            DynamicNode(String base, String apex, double latency) {
+                this.base = base;
+                this.apex = apex;
+                this.latency = latency;
+            }
+        }
+        List<DynamicNode> candidates = new ArrayList<>();
+        for (int i = 0; i < nodes.length(); i++) {
+            JSONObject node = nodes.optJSONObject(i);
+            if (node == null) continue;
+            Object verified = node.opt("verified");
+            if (!"universal_proxy".equals(node.optString("category"))
+                    || !(verified instanceof Boolean) || !((Boolean) verified)) continue;
+            JSONArray caps = node.optJSONArray("capabilities");
+            if (caps == null) continue;
+            boolean supportsRelease = false;
+            for (int j = 0; j < caps.length(); j++) {
+                if ("release".equals(caps.optString(j))) {
+                    supportsRelease = true;
+                    break;
+                }
+            }
+            if (!supportsRelease) continue;
+            String domain = node.optString("domain", "").trim();
+            if (domain.isEmpty()) continue;
+            String base;
+            try {
+                base = validateMirrorBase("https://" + domain);
+            } catch (Exception ignored) {
+                continue;
+            }
+            HttpUrl parsed = HttpUrl.parse(base);
+            if (parsed == null) continue;
+            double latency = node.optDouble("latency_ms", Double.MAX_VALUE);
+            if (Double.isNaN(latency) || latency < 0) latency = Double.MAX_VALUE;
+            candidates.add(new DynamicNode(base, mirrorApex(parsed.host()), latency));
+        }
+        candidates.sort(Comparator.comparingDouble(a -> a.latency));
+        Set<String> seen = new HashSet<>(excludedApexes == null ? Collections.<String>emptySet() : excludedApexes);
+        List<String> result = new ArrayList<>();
+        for (DynamicNode item : candidates) {
+            if (!seen.add(item.apex)) continue;
+            result.add(item.base);
+            if (result.size() >= MAX_DYNAMIC_MIRRORS) break;
+        }
+        return result;
+    }
+
     static String trustedReleasePageUrl(String value) {
         HttpUrl url = value == null ? null : HttpUrl.parse(value);
         if (url == null
@@ -245,8 +469,34 @@ final class AppUpdater {
             String userAgent,
             AtomicReference<Call> activeCall
     ) throws IOException {
-        String current = trustedUpdateUrl(startUrl);
+        return executeWithRedirects(client, startUrl, accept, userAgent, activeCall, AppUpdater::trustedUpdateUrl, null);
+    }
+
+    private static Response executeWithRedirects(
+            OkHttpClient client,
+            String startUrl,
+            String accept,
+            String userAgent,
+            AtomicReference<Call> activeCall,
+            UrlValidator validator
+    ) throws IOException {
+        return executeWithRedirects(client, startUrl, accept, userAgent, activeCall, validator, null);
+    }
+
+    private static Response executeWithRedirects(
+            OkHttpClient client,
+            String startUrl,
+            String accept,
+            String userAgent,
+            AtomicReference<Call> activeCall,
+            UrlValidator validator,
+            AtomicBoolean cancelled
+    ) throws IOException {
+        String current = validator.validate(startUrl);
         for (int redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
+            if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                throw new IOException("更新请求已取消");
+            }
             Request request = new Request.Builder()
                     .url(current)
                     .header("Accept", accept)
@@ -255,17 +505,24 @@ final class AppUpdater {
                     .build();
             Call call = client.newCall(request);
             if (activeCall != null) activeCall.set(call);
+            if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                call.cancel();
+                throw new IOException("更新请求已取消");
+            }
             Response response = call.execute();
             int code = response.code();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String location = response.header("Location");
                 response.close();
+                if ((cancelled != null && cancelled.get()) || Thread.currentThread().isInterrupted()) {
+                    throw new IOException("更新请求已取消");
+                }
                 if (location == null || location.trim().isEmpty()) {
                     throw new InvalidResponse("更新重定向缺少目标地址");
                 }
                 HttpUrl resolved = HttpUrl.parse(current).resolve(location);
                 if (resolved == null) throw new InvalidResponse("更新重定向地址无效");
-                current = trustedUpdateUrl(resolved.toString());
+                current = validator.validate(resolved.toString());
                 continue;
             }
             if (!response.isSuccessful()) {
@@ -298,11 +555,231 @@ final class AppUpdater {
         }
     }
 
+    private static final class MirrorVote {
+        final String mirrorBase;
+        final String apex;
+        final String key;
+        final UpdateInfo info;
+
+        MirrorVote(String mirrorBase, String apex, String key, UpdateInfo info) {
+            this.mirrorBase = mirrorBase;
+            this.apex = apex;
+            this.key = key;
+            this.info = info;
+        }
+    }
+
+    private static final class MirrorConsensusResult {
+        final boolean matched;
+        final UpdateInfo info;
+
+        MirrorConsensusResult(boolean matched, UpdateInfo info) {
+            this.matched = matched;
+            this.info = info;
+        }
+    }
+
+    private static MirrorVote probeMirrorManifest(
+            OkHttpClient mirrorClient,
+            String mirrorBase,
+            String currentVersion,
+            AtomicReference<Call> callRef,
+            AtomicBoolean batchCancelled
+    ) {
+        try {
+            if (batchCancelled.get() || Thread.currentThread().isInterrupted()) return null;
+            String url = mirrorBase + "/" + RELEASES_FALLBACK_URL;
+            JSONArray manifest;
+            try (Response res = executeWithRedirects(
+                    mirrorClient,
+                    url,
+                    "*/*",
+                    "OnKyou-Android/" + currentVersion,
+                    callRef,
+                    target -> trustedMirrorRequestUrl(target, mirrorBase),
+                    batchCancelled)) {
+                manifest = new JSONArray(new String(readLimitedBytes(res, MAX_RELEASES_JSON_BYTES), StandardCharsets.UTF_8));
+            }
+            if (batchCancelled.get() || Thread.currentThread().isInterrupted()) return null;
+            UpdateInfo latestAny = selectUpdate("0.0.0", manifest, true);
+            if (latestAny == null) return null;
+            UpdateInfo found = selectUpdate(currentVersion, manifest, false);
+            if (found != null && found.assetSha256 == null) return null;
+            HttpUrl baseUrl = HttpUrl.parse(mirrorBase);
+            if (baseUrl == null) return null;
+            String key = found != null
+                    ? "update:" + found.tagName + "|" + found.latestVersion + "|" + found.assetName + "|" + found.assetSha256.toLowerCase(Locale.ROOT)
+                    : "uptodate:" + latestAny.tagName + "|" + latestAny.latestVersion;
+            return new MirrorVote(mirrorBase, mirrorApex(baseUrl.host()), key, found);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static List<String> fetchDynamicMirrors(
+            OkHttpClient listClient,
+            List<String> mirrorListUrls,
+            String currentVersion,
+            Set<String> excludedApexes,
+            AtomicReference<Call> activeCall
+    ) {
+        for (String listUrl : mirrorListUrls) {
+            if (Thread.currentThread().isInterrupted()) return Collections.emptyList();
+            Call current = activeCall == null ? null : activeCall.get();
+            if (activeCall != null && current != null && current.isCanceled()) return Collections.emptyList();
+            try (Response res = executeWithRedirects(
+                    listClient,
+                    listUrl,
+                    "application/json",
+                    "OnKyou-Android/" + currentVersion,
+                    activeCall,
+                    AppUpdater::trustedJsDelivrUrl)) {
+                JSONObject json = new JSONObject(new String(readLimitedBytes(res, MAX_MIRROR_LIST_BYTES), StandardCharsets.UTF_8));
+                List<String> nodes = parseMirrorHubNodes(json, excludedApexes);
+                if (!nodes.isEmpty()) return nodes;
+            } catch (Exception ignored) {
+                if (Thread.currentThread().isInterrupted()) return Collections.emptyList();
+            }
+        }
+        return Collections.emptyList();
+    }
+
+    private static MirrorConsensusResult findUpdateViaMirrors(
+            OkHttpClient client,
+            String currentVersion,
+            List<String> rawBuiltInMirrors,
+            List<String> mirrorListUrls,
+            AtomicReference<Call> activeCall
+    ) {
+        List<String> validBuiltIns = new ArrayList<>();
+        for (String item : rawBuiltInMirrors) {
+            try { validBuiltIns.add(validateMirrorBase(item)); } catch (Exception ignored) {}
+        }
+        OkHttpClient mirrorClient = client.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .callTimeout(12, TimeUnit.SECONDS)
+                .build();
+        OkHttpClient listClient = client.newBuilder()
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(6, TimeUnit.SECONDS)
+                .callTimeout(8, TimeUnit.SECONDS)
+                .build();
+
+        Map<String, List<MirrorVote>> votes = new HashMap<>();
+        Set<String> triedApexes = new HashSet<>();
+        Set<String> failedMirrors = new HashSet<>();
+
+        MirrorConsensusResult builtInResult = probeMirrorBatches(
+                mirrorClient, validBuiltIns, validBuiltIns, currentVersion, votes, triedApexes, failedMirrors);
+        if (builtInResult.matched) return builtInResult;
+
+        if (Thread.currentThread().isInterrupted()) return new MirrorConsensusResult(false, null);
+        List<String> dynamicMirrors = fetchDynamicMirrors(listClient, mirrorListUrls, currentVersion, triedApexes, activeCall);
+        if (!dynamicMirrors.isEmpty()) {
+            return probeMirrorBatches(mirrorClient, dynamicMirrors, validBuiltIns, currentVersion, votes, triedApexes, failedMirrors);
+        }
+        return new MirrorConsensusResult(false, null);
+    }
+
+    private static MirrorConsensusResult probeMirrorBatches(
+            OkHttpClient mirrorClient,
+            List<String> candidates,
+            List<String> validBuiltIns,
+            String currentVersion,
+            Map<String, List<MirrorVote>> votes,
+            Set<String> triedApexes,
+            Set<String> failedMirrors
+    ) {
+        for (int i = 0; i < candidates.size(); i += MIRROR_CONCURRENCY) {
+            if (Thread.currentThread().isInterrupted()) return new MirrorConsensusResult(false, null);
+            List<String> batch = candidates.subList(i, Math.min(candidates.size(), i + MIRROR_CONCURRENCY));
+            for (String base : batch) {
+                HttpUrl parsed = HttpUrl.parse(base);
+                if (parsed != null) triedApexes.add(mirrorApex(parsed.host()));
+            }
+            ExecutorService executor = Executors.newFixedThreadPool(Math.min(MIRROR_CONCURRENCY, batch.size()));
+            ExecutorCompletionService<MirrorVote> completion = new ExecutorCompletionService<>(executor);
+            AtomicBoolean batchCancelled = new AtomicBoolean(false);
+            List<AtomicReference<Call>> callRefs = new CopyOnWriteArrayList<>();
+            Map<Future<MirrorVote>, String> futureToBase = new HashMap<>();
+            try {
+                for (String base : batch) {
+                    AtomicReference<Call> callRef = new AtomicReference<>();
+                    callRefs.add(callRef);
+                    Future<MirrorVote> f = completion.submit(() -> probeMirrorManifest(mirrorClient, base, currentVersion, callRef, batchCancelled));
+                    futureToBase.put(f, base);
+                }
+                for (int done = 0; done < batch.size(); done++) {
+                    Future<MirrorVote> finished = completion.take();
+                    String base = futureToBase.get(finished);
+                    MirrorVote vote = null;
+                    try { vote = finished.get(); } catch (Exception ignored) {}
+                    if (vote == null) {
+                        if (base != null && !batchCancelled.get()) failedMirrors.add(base);
+                        continue;
+                    }
+                    List<MirrorVote> bucket = votes.computeIfAbsent(vote.key, k -> new ArrayList<>());
+                    boolean alreadyVoted = false;
+                    for (MirrorVote existing : bucket) {
+                        if (existing.apex.equals(vote.apex)) {
+                            alreadyVoted = true;
+                            break;
+                        }
+                    }
+                    if (!alreadyVoted) bucket.add(vote);
+                    if (bucket.size() >= MIRROR_CONSENSUS_COUNT) {
+                        batchCancelled.set(true);
+                        for (AtomicReference<Call> ref : callRefs) {
+                            Call c = ref.get();
+                            if (c != null) c.cancel();
+                        }
+                        UpdateInfo winner = bucket.get(0).info;
+                        if (winner == null) return new MirrorConsensusResult(true, null);
+                        Set<String> downloadBases = new LinkedHashSet<>();
+                        for (MirrorVote v : bucket) downloadBases.add(v.mirrorBase);
+                        for (String b : validBuiltIns) {
+                            if (!failedMirrors.contains(b)) downloadBases.add(b);
+                            if (downloadBases.size() >= MAX_DOWNLOAD_MIRRORS) break;
+                        }
+                        List<String> limited = new ArrayList<>(downloadBases);
+                        if (limited.size() > MAX_DOWNLOAD_MIRRORS) {
+                            limited = limited.subList(0, MAX_DOWNLOAD_MIRRORS);
+                        }
+                        return new MirrorConsensusResult(true, winner.withMirrorBases(limited));
+                    }
+                }
+            } catch (InterruptedException interrupted) {
+                batchCancelled.set(true);
+                Thread.currentThread().interrupt();
+                return new MirrorConsensusResult(false, null);
+            } finally {
+                batchCancelled.set(true);
+                for (AtomicReference<Call> ref : callRefs) {
+                    Call c = ref.get();
+                    if (c != null) c.cancel();
+                }
+                executor.shutdownNow();
+            }
+        }
+        return new MirrorConsensusResult(false, null);
+    }
+
     static UpdateInfo checkForUpdates(String currentVersion, AtomicReference<Call> activeCall) throws Exception {
-        return checkForUpdates(currentVersion, activeCall, buildHttpClient());
+        return checkForUpdates(currentVersion, activeCall, buildHttpClient(), BUILT_IN_MIRRORS, MIRRORHUB_LIST_URLS);
     }
 
     static UpdateInfo checkForUpdates(String currentVersion, AtomicReference<Call> activeCall, OkHttpClient client) throws Exception {
+        return checkForUpdates(currentVersion, activeCall, client, BUILT_IN_MIRRORS, MIRRORHUB_LIST_URLS);
+    }
+
+    static UpdateInfo checkForUpdates(
+            String currentVersion,
+            AtomicReference<Call> activeCall,
+            OkHttpClient client,
+            List<String> builtInMirrors,
+            List<String> mirrorListUrls
+    ) throws Exception {
         try {
             return selectUpdate(currentVersion, fetchReleases(client, RELEASES_API_URL, currentVersion, activeCall));
         } catch (IOException apiError) {
@@ -311,17 +788,30 @@ final class AppUpdater {
                 throw apiError;
             }
             client.connectionPool().evictAll();
+            Exception fallbackErrorToSuppress = null;
             try {
                 JSONArray manifest = fetchReleases(client, RELEASES_FALLBACK_URL, currentVersion, activeCall);
                 return selectUpdate(currentVersion, manifest, true);
             } catch (Exception fallbackError) {
-                Call fallbackRequest = activeCall == null ? null : activeCall.get();
-                if (!(fallbackError instanceof InvalidResponse) && (activeCall == null || (fallbackRequest != null && !fallbackRequest.isCanceled()))) {
-                    client.connectionPool().evictAll();
+                fallbackErrorToSuppress = fallbackError;
+                if (fallbackError instanceof InvalidResponse
+                        || fallbackError instanceof SecurityException
+                        || fallbackError instanceof JSONException
+                        || fallbackError instanceof IllegalArgumentException) {
+                    apiError.addSuppressed(fallbackError);
+                    throw apiError;
                 }
-                apiError.addSuppressed(fallbackError);
-                throw apiError;
+                Call fallbackRequest = activeCall == null ? null : activeCall.get();
+                if (activeCall != null && (fallbackRequest == null || fallbackRequest.isCanceled())) {
+                    apiError.addSuppressed(fallbackError);
+                    throw apiError;
+                }
+                client.connectionPool().evictAll();
             }
+            MirrorConsensusResult consensus = findUpdateViaMirrors(client, currentVersion, builtInMirrors, mirrorListUrls, activeCall);
+            if (consensus.matched) return consensus.info;
+            if (fallbackErrorToSuppress != null) apiError.addSuppressed(fallbackErrorToSuppress);
+            throw apiError;
         } finally {
             if (activeCall != null) activeCall.set(null);
         }
@@ -393,12 +883,115 @@ final class AppUpdater {
         return null;
     }
 
+    private static void downloadFromCandidate(
+            OkHttpClient client,
+            File partFile,
+            File finalFile,
+            String assetName,
+            long assetSize,
+            String assetUrl,
+            String checksumUrl,
+            String knownSha,
+            String userAgent,
+            UrlValidator validator,
+            ProgressCallback progressCallback,
+            AtomicBoolean cancelled,
+            AtomicReference<Call> activeCall
+    ) throws Exception {
+        if (partFile.exists()) partFile.delete();
+        if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
+
+        String expectedSha = knownSha;
+        if (expectedSha == null) {
+            if (checksumUrl == null || checksumUrl.isEmpty()) {
+                throw new IOException("缺少安装包 SHA-256 校验值");
+            }
+            try (Response sumRes = executeWithRedirects(client, checksumUrl, "*/*", userAgent, activeCall, validator)) {
+                byte[] sumBytes = readLimitedBytes(sumRes, MAX_CHECKSUMS_BYTES);
+                expectedSha = parseSha256Sums(new String(sumBytes, StandardCharsets.UTF_8), assetName);
+                if (expectedSha == null) {
+                    throw new IOException("校验清单中缺少 APK 的 SHA-256 校验值");
+                }
+            }
+        }
+
+        if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
+
+        try (Response apkRes = executeWithRedirects(client, assetUrl, "*/*", userAgent, activeCall, validator, cancelled)) {
+            if (apkRes.body() == null) throw new InvalidResponse("安装包响应内容为空");
+            long headerLen = apkRes.body().contentLength();
+            long totalBytes = headerLen > 0 ? headerLen : Math.max(0L, assetSize);
+            if (totalBytes > MAX_APK_BYTES) {
+                throw new InvalidResponse("APK 安装包体积超出安全限制");
+            }
+
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            if (progressCallback != null) {
+                progressCallback.onProgress(0L, totalBytes, totalBytes > 0 ? 0 : null);
+            }
+
+            long received = 0L;
+            long lastEmitMs = 0L;
+            try (InputStream in = apkRes.body().byteStream();
+                 FileOutputStream out = new FileOutputStream(partFile)) {
+                byte[] buffer = new byte[32 * 1024];
+                int count;
+                while ((count = in.read(buffer)) != -1) {
+                    if (cancelled != null && cancelled.get()) {
+                        throw new IOException("用户取消更新");
+                    }
+                    received += count;
+                    if (received > MAX_APK_BYTES) {
+                        throw new InvalidResponse("APK 安装包体积超出安全限制");
+                    }
+                    digest.update(buffer, 0, count);
+                    out.write(buffer, 0, count);
+
+                    long now = SystemClock.elapsedRealtime();
+                    if (progressCallback != null && now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
+                        lastEmitMs = now;
+                        Integer pct = totalBytes > 0 ? Math.min(99, (int) Math.round((received * 100.0) / totalBytes)) : null;
+                        progressCallback.onProgress(received, totalBytes, pct);
+                    }
+                }
+                out.getFD().sync();
+            }
+
+            if (progressCallback != null) {
+                progressCallback.onProgress(received, totalBytes > 0 ? totalBytes : received, 100);
+            }
+
+            byte[] actualBytes = digest.digest();
+            byte[] expectedBytes = hexToBytes(expectedSha);
+            if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
+                throw new SecurityException("安装包 SHA-256 校验失败，文件可能已损坏");
+            }
+        }
+
+        if (finalFile.exists()) finalFile.delete();
+        if (!partFile.renameTo(finalFile)) {
+            throw new InvalidResponse("无法保存已校验的安装包");
+        }
+    }
+
     static File downloadAndVerifyApk(
             Context context,
             UpdateInfo info,
             ProgressCallback progressCallback,
             AtomicBoolean cancelled,
             AtomicReference<Call> activeCall
+    ) throws Exception {
+        return downloadAndVerifyApk(context, info, progressCallback, cancelled, activeCall, buildHttpClient(), BUILT_IN_MIRRORS);
+    }
+
+    static File downloadAndVerifyApk(
+            Context context,
+            UpdateInfo info,
+            ProgressCallback progressCallback,
+            AtomicBoolean cancelled,
+            AtomicReference<Call> activeCall,
+            OkHttpClient client,
+            List<String> builtInMirrors
     ) throws Exception {
         if (context == null || info == null) throw new IllegalArgumentException("更新参数无效");
         cleanupStaleUpdates(context);
@@ -408,22 +1001,8 @@ final class AppUpdater {
         }
 
         String userAgent = "OnKyou-Android/" + info.currentVersion;
-        OkHttpClient client = buildHttpClient();
         boolean success = false;
         try {
-            if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
-
-            String expectedSha = info.assetSha256;
-            if (expectedSha == null) {
-                try (Response sumRes = executeWithRedirects(client, info.checksumUrl, "*/*", userAgent, activeCall)) {
-                    byte[] sumBytes = readLimitedBytes(sumRes, MAX_CHECKSUMS_BYTES);
-                    expectedSha = parseSha256Sums(new String(sumBytes, StandardCharsets.UTF_8), info.assetName);
-                    if (expectedSha == null) {
-                        throw new IOException("校验清单中缺少 APK 的 SHA-256 校验值");
-                    }
-                }
-            }
-
             if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
 
             String canonicalDir = updatesDir.getCanonicalPath() + File.separator;
@@ -434,60 +1013,29 @@ final class AppUpdater {
                 throw new SecurityException("非法安装包文件名");
             }
 
-            try (Response apkRes = executeWithRedirects(client, info.assetUrl, "*/*", userAgent, activeCall)) {
-                if (apkRes.body() == null) throw new IOException("安装包响应内容为空");
-                long headerLen = apkRes.body().contentLength();
-                long totalBytes = headerLen > 0 ? headerLen : Math.max(0L, info.assetSize);
-                if (totalBytes > MAX_APK_BYTES) {
-                    throw new IOException("APK 安装包体积超出安全限制");
-                }
-
-                MessageDigest digest = MessageDigest.getInstance("SHA-256");
-                if (progressCallback != null) {
-                    progressCallback.onProgress(0L, totalBytes, totalBytes > 0 ? 0 : null);
-                }
-
-                long received = 0L;
-                long lastEmitMs = 0L;
-                try (InputStream in = apkRes.body().byteStream();
-                     FileOutputStream out = new FileOutputStream(partFile)) {
-                    byte[] buffer = new byte[32 * 1024];
-                    int count;
-                    while ((count = in.read(buffer)) != -1) {
-                        if (cancelled != null && cancelled.get()) {
-                            throw new IOException("用户取消更新");
-                        }
-                        received += count;
-                        if (received > MAX_APK_BYTES) {
-                            throw new IOException("APK 安装包体积超出安全限制");
-                        }
-                        digest.update(buffer, 0, count);
-                        out.write(buffer, 0, count);
-
-                        long now = SystemClock.elapsedRealtime();
-                        if (progressCallback != null && now - lastEmitMs >= PROGRESS_THROTTLE_MS) {
-                            lastEmitMs = now;
-                            Integer pct = totalBytes > 0 ? Math.min(99, (int) Math.round((received * 100.0) / totalBytes)) : null;
-                            progressCallback.onProgress(received, totalBytes, pct);
-                        }
+            if (!info.mirrorBases.isEmpty()) {
+                tryMirrorDownloads(client, partFile, finalFile, info, info.mirrorBases, userAgent, progressCallback, cancelled, activeCall);
+            } else {
+                try {
+                    downloadFromCandidate(client, partFile, finalFile, info.assetName, info.assetSize,
+                            info.assetUrl, info.checksumUrl, info.assetSha256, userAgent,
+                            AppUpdater::trustedUpdateUrl, progressCallback, cancelled, activeCall);
+                } catch (IOException officialError) {
+                    boolean canMirrorFallback = !(officialError instanceof InvalidResponse)
+                            && (cancelled == null || !cancelled.get())
+                            && info.assetSha256 != null
+                            && builtInMirrors != null && !builtInMirrors.isEmpty();
+                    if (!canMirrorFallback) throw officialError;
+                    client.connectionPool().evictAll();
+                    try {
+                        tryMirrorDownloads(client, partFile, finalFile, info, builtInMirrors, userAgent, progressCallback, cancelled, activeCall);
+                    } catch (Exception mirrorError) {
+                        officialError.addSuppressed(mirrorError);
+                        throw officialError;
                     }
-                    out.getFD().sync();
-                }
-
-                if (progressCallback != null) {
-                    progressCallback.onProgress(received, totalBytes > 0 ? totalBytes : received, 100);
-                }
-
-                byte[] actualBytes = digest.digest();
-                byte[] expectedBytes = hexToBytes(expectedSha);
-                if (!MessageDigest.isEqual(actualBytes, expectedBytes)) {
-                    throw new SecurityException("安装包 SHA-256 校验失败，文件可能已损坏");
                 }
             }
 
-            if (!partFile.renameTo(finalFile)) {
-                throw new IOException("无法保存已校验的安装包");
-            }
             PackageManager pm = context.getPackageManager();
             PackageInfo apk = pm.getPackageArchiveInfo(finalFile.getPath(), 0);
             PackageInfo installed = pm.getPackageInfo(context.getPackageName(), 0);
@@ -507,6 +1055,41 @@ final class AppUpdater {
                 cleanupStaleUpdates(context);
             }
         }
+    }
+
+    private static void tryMirrorDownloads(
+            OkHttpClient client,
+            File partFile,
+            File finalFile,
+            UpdateInfo info,
+            List<String> mirrorBases,
+            String userAgent,
+            ProgressCallback progressCallback,
+            AtomicBoolean cancelled,
+            AtomicReference<Call> activeCall
+    ) throws Exception {
+        if (info.assetSha256 == null) throw new SecurityException("镜像下载缺少官方 SHA-256 校验值");
+        Exception lastError = new IOException("所有镜像源下载均失败");
+        int attempts = 0;
+        for (String rawBase : mirrorBases) {
+            if (attempts >= MAX_DOWNLOAD_MIRRORS) break;
+            if (cancelled != null && cancelled.get()) throw new IOException("用户取消更新");
+            String mirrorBase;
+            try { mirrorBase = validateMirrorBase(rawBase); } catch (Exception ignored) { continue; }
+            attempts++;
+            try {
+                downloadFromCandidate(client, partFile, finalFile, info.assetName, info.assetSize,
+                        mirrorBase + "/" + info.assetUrl, null, info.assetSha256, userAgent,
+                        target -> trustedMirrorRequestUrl(target, mirrorBase), progressCallback, cancelled, activeCall);
+                return;
+            } catch (Exception err) {
+                if (cancelled != null && cancelled.get()) throw err;
+                if (partFile.exists()) partFile.delete();
+                client.connectionPool().evictAll();
+                lastError = err;
+            }
+        }
+        throw lastError;
     }
 
     static Intent buildInstallIntent(Context context, File apkFile) {

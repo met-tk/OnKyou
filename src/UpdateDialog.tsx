@@ -50,7 +50,7 @@ export function UpdateSettings({ state, version, checkError, autoCheck, onToggle
         </button>
       </div>
       <div className="setting-row">
-        <div><h3>自动检查更新</h3><p>启动时和使用期间每 6 小时检查一次，发现新版时提醒。</p></div>
+        <div><h3>自动检查更新</h3><p>启动时和使用期间每 6 小时检查一次，直连受阻时自动回退至多源校验镜像（动态节点参考 MirrorHub）。</p></div>
         <button type="button" role="switch" className={`toggle-switch ${autoCheck ? 'is-on' : ''}`}
           aria-checked={autoCheck} aria-label="自动检查更新" onClick={onToggle}>
           <span className="toggle-thumb" />

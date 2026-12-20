@@ -12,11 +12,39 @@ const GITHUB_REPO = 'OnKyou';
 const RELEASES_API_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releases?per_page=30`;
 const RELEASES_PAGE_PREFIX = `/${GITHUB_OWNER}/${GITHUB_REPO}/releases`;
 const RELEASES_MANIFEST_URL = `https://github.com${RELEASES_PAGE_PREFIX}/latest/download/OnKyou-updates.json`;
+const BUILT_IN_MIRRORS = Object.freeze([
+  'https://hk.gh-proxy.org',
+  'https://ghproxy.icu',
+  'https://fastfile.asfd.cn',
+  'https://gh.monlor.com',
+  'https://github.ihnic.com',
+  'https://github.880824.xyz',
+  'https://gh-proxy.gdpicp.top',
+  'https://git.yylx.win',
+]);
+const MIRRORHUB_LIST_URLS = Object.freeze([
+  'https://cdn.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json',
+  'https://fastly.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json',
+  'https://gcore.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json',
+]);
+const TRUSTED_JSDELIVR_HOSTS = new Set(['cdn.jsdelivr.net', 'fastly.jsdelivr.net', 'gcore.jsdelivr.net']);
+const TRUSTED_JSDELIVR_PATH = '/gh/mihsian77/MirrorHub@main/active-nodes.json';
+const SECOND_LEVEL_SUFFIXES = new Set(['com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'co.uk', 'eu.org', 'nyc.mn', 'dpdns.org', 'xx.kg']);
+const RESERVED_HOST_SUFFIXES = ['.local', '.internal', '.localhost', '.lan', '.home', '.arpa'];
+const PUBLIC_DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const MAX_RELEASES_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_CHECKSUMS_BYTES = 256 * 1024;
+const MAX_MIRROR_LIST_BYTES = 64 * 1024;
 const MAX_UPDATE_ASSET_BYTES = 512 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const META_TIMEOUT_MS = 20000;
+const MIRROR_META_TIMEOUT_MS = 8000;
+const MIRROR_LIST_TIMEOUT_MS = 6000;
+const MIRROR_CONSENSUS_COUNT = 2;
+const MIRROR_CONCURRENCY = 4;
+const MAX_DYNAMIC_MIRRORS = 12;
+const MAX_DOWNLOAD_MIRRORS = 6;
 const STREAM_STALL_TIMEOUT_MS = 45000;
 const PROGRESS_THROTTLE_MS = 120;
 const AUTO_CHECK_DELAY_MS = 2500;
@@ -63,6 +91,115 @@ function trustedUpdateUrl(value) {
     throw new Error('只允许从 GitHub 官方安全域名获取更新。');
   }
   return url.href;
+}
+
+function mirrorApex(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+  const parts = host.split('.').filter(Boolean);
+  if (parts.length <= 2) return host;
+  const tail2 = parts.slice(-2).join('.');
+  if (SECOND_LEVEL_SUFFIXES.has(tail2) && parts.length >= 3) {
+    return parts.slice(-3).join('.');
+  }
+  return tail2;
+}
+
+function validateMirrorBase(value) {
+  if (typeof value !== 'string') throw new Error('镜像地址无效。');
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('?') || trimmed.includes('#') || /^https:\/\/[^/?#]*@/i.test(trimmed)) {
+    throw new Error('镜像地址不能包含查询参数、片段或凭据。');
+  }
+  const url = new URL(trimmed);
+  const host = url.hostname.toLowerCase();
+  if (
+    url.protocol !== 'https:'
+    || url.username
+    || url.password
+    || (url.port && url.port !== '443')
+    || (url.pathname !== '/' && url.pathname !== '')
+    || url.search
+    || url.hash
+    || !PUBLIC_DOMAIN_RE.test(host)
+    || host === 'localhost'
+    || RESERVED_HOST_SUFFIXES.some(suffix => host.endsWith(suffix))
+    || host === 'github.com'
+    || host.endsWith('.github.com')
+    || host === 'githubusercontent.com'
+    || host.endsWith('.githubusercontent.com')
+    || host === 'jsdelivr.net'
+    || host.endsWith('.jsdelivr.net')
+  ) {
+    throw new Error('镜像地址不符合安全要求。');
+  }
+  return `https://${host}`;
+}
+
+function trustedJsDelivrUrl(value) {
+  const raw = String(value);
+  if (/^https:\/\/[^/?#]*@/i.test(raw)) throw new Error('动态节点列表地址不受信任。');
+  const url = new URL(raw);
+  const host = url.hostname.toLowerCase();
+  if (
+    url.protocol !== 'https:'
+    || url.username
+    || url.password
+    || (url.port && url.port !== '443')
+    || !TRUSTED_JSDELIVR_HOSTS.has(host)
+    || url.pathname !== TRUSTED_JSDELIVR_PATH
+    || url.search
+    || url.hash
+  ) {
+    throw new Error('动态节点列表地址不受信任。');
+  }
+  return url.href;
+}
+
+function trustedMirrorRequestUrl(value, mirrorBase) {
+  const base = validateMirrorBase(mirrorBase);
+  const expectedHost = new URL(base).hostname.toLowerCase();
+  const raw = String(value);
+  if (/^https:\/\/[^/?#]*@/i.test(raw)) throw new Error('镜像请求不允许包含凭据。');
+  const url = new URL(raw);
+  if (
+    url.protocol !== 'https:'
+    || url.username
+    || url.password
+    || (url.port && url.port !== '443')
+    || url.hostname.toLowerCase() !== expectedHost
+  ) {
+    throw new Error('镜像请求不允许跨站重定向。');
+  }
+  return url.href;
+}
+
+function parseMirrorHubNodes(json, excludedApexes = new Set()) {
+  if (!json || typeof json !== 'object' || !Array.isArray(json.nodes)) return [];
+  const candidates = [];
+  for (const node of json.nodes) {
+    if (!node || typeof node !== 'object') continue;
+    if (node.category !== 'universal_proxy' || node.verified !== true) continue;
+    if (!Array.isArray(node.capabilities) || !node.capabilities.includes('release')) continue;
+    if (typeof node.domain !== 'string' || !node.domain.trim()) continue;
+    let base;
+    try {
+      base = validateMirrorBase(`https://${node.domain.trim()}`);
+    } catch {
+      continue;
+    }
+    const latency = Number.isFinite(node.latency_ms) && node.latency_ms >= 0 ? node.latency_ms : Number.MAX_SAFE_INTEGER;
+    candidates.push({ base, apex: mirrorApex(new URL(base).hostname), latency });
+  }
+  candidates.sort((a, b) => a.latency - b.latency);
+  const seen = new Set(excludedApexes);
+  const result = [];
+  for (const item of candidates) {
+    if (seen.has(item.apex)) continue;
+    seen.add(item.apex);
+    result.push(item.base);
+    if (result.length >= MAX_DYNAMIC_MIRRORS) break;
+  }
+  return result;
 }
 
 function trustedReleasePageUrl(value) {
@@ -373,6 +510,11 @@ function createUpdater(options = {}) {
   const extractZip = typeof options.extractZip === 'function' ? options.extractZip : defaultExtractZip;
   const spawnInstaller = typeof options.spawnInstaller === 'function' ? options.spawnInstaller : defaultSpawnPowerShell;
   const stallTimeoutMs = Number.isFinite(options.stallTimeoutMs) ? options.stallTimeoutMs : STREAM_STALL_TIMEOUT_MS;
+  const builtInMirrors = (Array.isArray(options.builtInMirrors) ? options.builtInMirrors : BUILT_IN_MIRRORS)
+    .map(item => { try { return validateMirrorBase(item); } catch { return null; } })
+    .filter(Boolean);
+  const mirrorListUrls = Array.isArray(options.mirrorListUrls) ? options.mirrorListUrls : MIRRORHUB_LIST_URLS;
+  const mirrorMetaTimeoutMs = Number.isFinite(options.mirrorMetaTimeoutMs) ? options.mirrorMetaTimeoutMs : MIRROR_META_TIMEOUT_MS;
 
   let activeInfo = null;
   let activeAbort = null;
@@ -402,8 +544,9 @@ function createUpdater(options = {}) {
     return getState();
   };
 
-  async function requestWithRedirects(url, { accept = '*/*', signal } = {}) {
-    let current = trustedUpdateUrl(url);
+  async function requestWithRedirects(url, { accept = '*/*', signal, validator = trustedUpdateUrl, markUnavailableOnTransportError = false } = {}) {
+    let current = validator(url);
+    const wrapTransport = markUnavailableOnTransportError || url === RELEASES_API_URL || url === RELEASES_MANIFEST_URL;
     for (let redirect = 0; redirect <= MAX_REDIRECTS; redirect++) {
       let response;
       try {
@@ -416,14 +559,14 @@ function createUpdater(options = {}) {
           },
         });
       } catch (error) {
-        if (url !== RELEASES_API_URL || signal?.aborted) throw error;
+        if (!wrapTransport || signal?.aborted) throw error;
         throw new GitHubUnavailableError(error.message, { cause: error });
       }
       if ([301, 302, 303, 307, 308].includes(response.status)) {
         await response.body?.cancel();
         const location = response.headers.get('location');
         if (!location) throw new Error('更新重定向缺少目标地址。');
-        current = trustedUpdateUrl(new URL(location, current).href);
+        current = validator(new URL(location, current).href);
         continue;
       }
       if (!response.ok) {
@@ -490,20 +633,164 @@ function createUpdater(options = {}) {
     }
   }
 
+  async function probeMirrorManifest(mirrorBase, signal) {
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(new GitHubUnavailableError('镜像检查超时')), mirrorMetaTimeoutMs);
+    const reqSignal = AbortSignal.any([signal, timeout.signal]);
+    try {
+      const response = await requestWithRedirects(`${mirrorBase}/${RELEASES_MANIFEST_URL}`, {
+        accept: '*/*',
+        signal: reqSignal,
+        validator: target => trustedMirrorRequestUrl(target, mirrorBase),
+        markUnavailableOnTransportError: true,
+      });
+      const bytes = await readResponseBuffer(response, MAX_RELEASES_JSON_BYTES);
+      reqSignal.throwIfAborted();
+      let releases;
+      try { releases = JSON.parse(bytes.toString('utf8')); } catch { return null; }
+      if (!Array.isArray(releases)) return null;
+      const latestAny = selectBestRelease(releases, { currentVersion: '0.0.0', mode });
+      if (!latestAny) return null;
+      const best = selectBestRelease(releases, { currentVersion, mode });
+      if (best && mode !== 'dev' && !SHA256_HEX_RE.test(best.sha256 || '')) return null;
+      const key = best
+        ? (mode === 'dev'
+          ? `update:${best.tagName}|${best.latestVersion}|${best.assetName}|dev`
+          : `update:${best.tagName}|${best.latestVersion}|${best.assetName}|${best.sha256.toLowerCase()}`)
+        : `uptodate:${latestAny.tagName}|${latestAny.latestVersion}`;
+      return {
+        mirrorBase,
+        apex: mirrorApex(new URL(mirrorBase).hostname),
+        key,
+        info: best,
+      };
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchDynamicMirrors(excludedApexes, signal) {
+    for (const listUrl of mirrorListUrls) {
+      if (signal.aborted) return [];
+      const timeout = new AbortController();
+      const timer = setTimeout(() => timeout.abort(new GitHubUnavailableError('动态节点列表超时')), MIRROR_LIST_TIMEOUT_MS);
+      const reqSignal = AbortSignal.any([signal, timeout.signal]);
+      try {
+        const response = await requestWithRedirects(listUrl, {
+          accept: 'application/json',
+          signal: reqSignal,
+          validator: trustedJsDelivrUrl,
+          markUnavailableOnTransportError: true,
+        });
+        const bytes = await readResponseBuffer(response, MAX_MIRROR_LIST_BYTES);
+        reqSignal.throwIfAborted();
+        const parsed = JSON.parse(bytes.toString('utf8'));
+        const nodes = parseMirrorHubNodes(parsed, excludedApexes);
+        if (nodes.length) return nodes;
+      } catch {
+        if (signal.aborted) return [];
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    return [];
+  }
+
+  async function findUpdateViaMirrors(signal) {
+    const builtInSet = new Set(builtInMirrors);
+    const votes = new Map();
+    const triedApexes = new Set();
+    const failedMirrors = new Set();
+
+    const recordVote = result => {
+      let bucket = votes.get(result.key);
+      if (!bucket) {
+        bucket = { apexes: new Set(), mirrors: [], info: result.info, hasBuiltIn: false };
+        votes.set(result.key, bucket);
+      }
+      if (builtInSet.has(result.mirrorBase)) bucket.hasBuiltIn = true;
+      if (!bucket.apexes.has(result.apex)) {
+        bucket.apexes.add(result.apex);
+        bucket.mirrors.push(result.mirrorBase);
+      }
+      // 无签名 Windows 安装包与更新判断必须至少包含 1 票来自内置可信镜像，
+      // 防止单一第三方动态节点列表仓库失陷时通过两个自控根域实施女巫攻击。
+      return bucket.apexes.size >= MIRROR_CONSENSUS_COUNT && bucket.hasBuiltIn ? bucket : null;
+    };
+
+    const buildConsensusResult = bucket => {
+      if (!bucket.info) return { matched: true, info: null };
+      const mirrorBases = [...new Set([
+        ...bucket.mirrors,
+        ...builtInMirrors.filter(item => !failedMirrors.has(item)),
+      ])].slice(0, MAX_DOWNLOAD_MIRRORS);
+      return { matched: true, info: { ...bucket.info, mirrorBases } };
+    };
+
+    const probeBatches = async list => {
+      for (let i = 0; i < list.length; i += MIRROR_CONCURRENCY) {
+        if (signal.aborted) return null;
+        const batch = list.slice(i, i + MIRROR_CONCURRENCY);
+        for (const base of batch) triedApexes.add(mirrorApex(new URL(base).hostname));
+        const batchController = new AbortController();
+        const combinedSignal = AbortSignal.any([signal, batchController.signal]);
+        let winner = null;
+        const tasks = batch.map(base => probeMirrorManifest(base, combinedSignal).then(res => {
+          if (!res) {
+            if (!winner && !signal.aborted) failedMirrors.add(base);
+            return;
+          }
+          if (winner) return;
+          const reached = recordVote(res);
+          if (reached) {
+            winner = reached;
+            batchController.abort();
+          }
+        }));
+        await Promise.allSettled(tasks);
+        if (winner) return buildConsensusResult(winner);
+      }
+      return null;
+    };
+
+    const builtInMatch = await probeBatches(builtInMirrors);
+    if (builtInMatch) return builtInMatch;
+    if (signal.aborted) return { matched: false, info: null };
+    // 若没有任何内置镜像成功返回有效清单，不再仅凭第三方动态列表两票放行无签名安装包。
+    if (![...votes.values()].some(bucket => bucket.hasBuiltIn)) {
+      return { matched: false, info: null };
+    }
+    const dynamicMirrors = await fetchDynamicMirrors(triedApexes, signal);
+    if (dynamicMirrors.length) {
+      const dynamicMatch = await probeBatches(dynamicMirrors);
+      if (dynamicMatch) return dynamicMatch;
+    }
+    return { matched: false, info: null };
+  }
+
   async function findUpdate(signal) {
     try {
       const releases = await readReleaseList(RELEASES_API_URL, signal);
       return selectBestRelease(releases, { currentVersion, mode });
     } catch (apiError) {
       if (!(apiError instanceof GitHubUnavailableError) || signal.aborted) throw apiError;
+      let officialManifestLoaded = false;
       try {
         const releases = await readReleaseList(RELEASES_MANIFEST_URL, signal);
+        officialManifestLoaded = true;
         // 清单必须至少包含当前平台的一个可信版本，才能据此判定“已是最新”。
         const best = selectBestRelease(releases, { currentVersion, mode });
         if (best || selectBestRelease(releases, { currentVersion: '0.0.0', mode })) return best;
-      } catch {
+      } catch (manifestError) {
         signal.throwIfAborted();
+        if (!(manifestError instanceof GitHubUnavailableError)) throw apiError;
       }
+      if (officialManifestLoaded) throw apiError;
+      const mirrorResult = await findUpdateViaMirrors(signal);
+      signal.throwIfAborted();
+      if (mirrorResult.matched) return mirrorResult.info;
       throw apiError;
     }
   }
@@ -574,133 +861,197 @@ function createUpdater(options = {}) {
     plainPath(updatesDir);
     if (opId !== activeOpId) throw new Error('用户取消更新');
 
-    const controller = new AbortController();
-    activeAbort = controller;
-    let stallTimer = null;
-    const armStall = () => {
-      if (stallTimer) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        controller.abort(new Error('下载超时，请稍后重试。'));
-      }, stallTimeoutMs);
-    };
-
-    try {
-      let expectedSha = info.sha256;
-      if (!expectedSha) {
-        armStall();
-        const sumRes = await requestWithRedirects(info.checksumUrl, { signal: controller.signal });
-        const sumBytes = await readResponseBuffer(sumRes, MAX_CHECKSUMS_BYTES);
-        expectedSha = parseSha256Sums(sumBytes.toString('utf8'), info.assetName);
-        if (!expectedSha) throw new Error('校验清单中缺少对应安装包的 SHA-256 校验值。');
-      }
-
-      armStall();
-      const assetRes = await requestWithRedirects(info.assetUrl, { signal: controller.signal });
-      const headerTotal = Number(assetRes.headers.get('content-length'));
-      const totalBytes = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : (info.assetSize || 0);
-      if (totalBytes > MAX_UPDATE_ASSET_BYTES) {
-        await assetRes.body?.cancel();
-        throw new Error('更新安装包大小超过限制。');
-      }
-      if (!assetRes.body) throw new Error('安装包响应内容为空。');
+    const attemptDownload = async ({ assetUrl, checksumUrl, validator, markUnavailable = false }) => {
+      const controller = new AbortController();
+      activeAbort = controller;
+      let stallTimer = null;
+      const armStall = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          const timeoutErr = Object.assign(new Error('下载超时，请稍后重试。'), { code: 'STALL_TIMEOUT' });
+          controller.abort(timeoutErr);
+        }, stallTimeoutMs);
+      };
 
       const partPath = path.join(updatesDir, `${info.assetName}.part`);
       const finalPath = path.join(updatesDir, info.assetName);
-      const hash = crypto.createHash('sha256');
-      const writer = fs.createWriteStream(partPath);
-      let writerError = null;
-      const closeWriter = () => new Promise(resolve => {
-        if (writer.closed) return resolve();
-        const done = () => { clearTimeout(timer); resolve(); };
-        const timer = setTimeout(done, 250);
-        if (typeof timer.unref === 'function') timer.unref();
-        writer.once('close', done);
-        writer.destroy();
-      });
-      await new Promise((resolve, reject) => {
-        const onOpen = () => { writer.off('error', onOpenErr); resolve(); };
-        const onOpenErr = err => { writer.off('open', onOpen); reject(err); };
-        writer.once('open', onOpen);
-        writer.once('error', onOpenErr);
-      });
-      writer.on('error', err => {
-        if (!writerError) writerError = err;
-        controller.abort(err);
-      });
-
-      const reader = assetRes.body.getReader();
-      let receivedBytes = 0;
-      let lastProgressAt = 0;
-      const emitProgress = (force = false) => {
-        if (opId !== activeOpId) return;
-        const now = Date.now();
-        if (!force && now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
-        lastProgressAt = now;
-        const percent = totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : null;
-        emitState({ phase: 'downloading', receivedBytes, totalBytes, percent });
-      };
-
-      emitProgress(true);
       try {
-        while (true) {
-          if (writerError) throw writerError;
+        await fsp.rm(partPath, { force: true }).catch(() => {});
+        let expectedSha = info.sha256;
+        if (!expectedSha) {
+          if (!checksumUrl) throw new Error('缺少安装包 SHA-256 校验值。');
           armStall();
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (writerError) throw writerError;
-          receivedBytes += value.length;
-          if (receivedBytes > MAX_UPDATE_ASSET_BYTES) {
-            throw new Error('更新安装包大小超过限制。');
-          }
-          const buf = Buffer.from(value);
-          hash.update(buf);
-          if (!writer.write(buf)) {
-            await new Promise((resolve, reject) => {
-              const onDrain = () => { writer.off('error', onErr); resolve(); };
-              const onErr = err => { writer.off('drain', onDrain); reject(err); };
-              writer.once('drain', onDrain);
-              writer.once('error', onErr);
-            });
-          }
-          emitProgress(false);
+          const sumRes = await requestWithRedirects(checksumUrl, { signal: controller.signal, validator, markUnavailableOnTransportError: markUnavailable });
+          const sumBytes = await readResponseBuffer(sumRes, MAX_CHECKSUMS_BYTES);
+          expectedSha = parseSha256Sums(sumBytes.toString('utf8'), info.assetName);
+          if (!expectedSha) throw new Error('校验清单中缺少对应安装包的 SHA-256 校验值。');
         }
-        if (writerError) throw writerError;
-        await new Promise((resolve, reject) => {
-          const onClose = () => { writer.off('error', onEndErr); resolve(); };
-          const onEndErr = err => { writer.off('close', onClose); reject(err); };
-          writer.once('close', onClose);
-          writer.once('error', onEndErr);
-          writer.end();
+
+        armStall();
+        const assetRes = await requestWithRedirects(assetUrl, { signal: controller.signal, validator, markUnavailableOnTransportError: markUnavailable });
+        const headerTotal = Number(assetRes.headers.get('content-length'));
+        const totalBytes = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : (info.assetSize || 0);
+        if (totalBytes > MAX_UPDATE_ASSET_BYTES) {
+          await assetRes.body?.cancel();
+          throw new Error('更新安装包大小超过限制。');
+        }
+        if (!assetRes.body) throw new Error('安装包响应内容为空。');
+
+        const hash = crypto.createHash('sha256');
+        const writer = fs.createWriteStream(partPath);
+        let writerError = null;
+        const closeWriter = () => new Promise(resolve => {
+          if (writer.closed) return resolve();
+          const done = () => { clearTimeout(timer); resolve(); };
+          const timer = setTimeout(done, 250);
+          if (typeof timer.unref === 'function') timer.unref();
+          writer.once('close', done);
+          writer.destroy();
         });
+        await new Promise((resolve, reject) => {
+          const onOpen = () => { writer.off('error', onOpenErr); resolve(); };
+          const onOpenErr = err => { writer.off('open', onOpen); reject(err); };
+          writer.once('open', onOpen);
+          writer.once('error', onOpenErr);
+        });
+        writer.on('error', err => {
+          if (!writerError) writerError = err;
+          controller.abort(err);
+        });
+
+        const reader = assetRes.body.getReader();
+        let receivedBytes = 0;
+        let lastProgressAt = 0;
+        const emitProgress = (force = false) => {
+          if (opId !== activeOpId) return;
+          const now = Date.now();
+          if (!force && now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
+          lastProgressAt = now;
+          const percent = totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : null;
+          emitState({ phase: 'downloading', receivedBytes, totalBytes, percent });
+        };
+
+        emitProgress(true);
+        try {
+          while (true) {
+            if (writerError) throw writerError;
+            armStall();
+            let readResult;
+            try {
+              readResult = await reader.read();
+            } catch (readErr) {
+              if (!writerError && !cancelRequested && opId === activeOpId && readErr?.code !== 'STALL_TIMEOUT' && readErr?.name !== 'AbortError') {
+                throw new GitHubUnavailableError(readErr?.message || '下载连接中断', { cause: readErr });
+              }
+              throw readErr;
+            }
+            const { done, value } = readResult;
+            if (done) break;
+            if (writerError) throw writerError;
+            receivedBytes += value.length;
+            if (receivedBytes > MAX_UPDATE_ASSET_BYTES) {
+              throw new Error('更新安装包大小超过限制。');
+            }
+            const buf = Buffer.from(value);
+            hash.update(buf);
+            if (!writer.write(buf)) {
+              await new Promise((resolve, reject) => {
+                const onDrain = () => { writer.off('error', onErr); resolve(); };
+                const onErr = err => { writer.off('drain', onDrain); reject(err); };
+                writer.once('drain', onDrain);
+                writer.once('error', onErr);
+              });
+            }
+            emitProgress(false);
+          }
+          if (writerError) throw writerError;
+          await new Promise((resolve, reject) => {
+            const onClose = () => { writer.off('error', onEndErr); resolve(); };
+            const onEndErr = err => { writer.off('close', onClose); reject(err); };
+            writer.once('close', onClose);
+            writer.once('error', onEndErr);
+            writer.end();
+          });
+        } catch (error) {
+          await reader.cancel().catch(() => {});
+          await closeWriter();
+          throw writerError || error;
+        } finally {
+          reader.releaseLock();
+        }
+
+        if (opId !== activeOpId) {
+          throw Object.assign(new Error('用户取消更新'), { name: 'AbortError' });
+        }
+
+        emitState({
+          phase: 'verifying',
+          receivedBytes,
+          totalBytes: totalBytes || receivedBytes,
+          percent: 100,
+        });
+
+        const actualSha = hash.digest('hex');
+        if (!crypto.timingSafeEqual(Buffer.from(actualSha, 'hex'), Buffer.from(expectedSha, 'hex'))) {
+          throw new Error('更新安装包 SHA-256 校验失败，文件可能已损坏。');
+        }
+
+        await fsp.rename(partPath, finalPath);
+        return { updatesDir, assetPath: finalPath };
       } catch (error) {
-        await reader.cancel().catch(() => {});
-        await closeWriter();
-        throw writerError || error;
+        await fsp.rm(partPath, { force: true }).catch(() => {});
+        throw error;
       } finally {
-        reader.releaseLock();
+        if (stallTimer) clearTimeout(stallTimer);
+        if (activeAbort === controller) activeAbort = null;
       }
+    };
 
-      if (opId !== activeOpId) {
-        throw Object.assign(new Error('用户取消更新'), { name: 'AbortError' });
+    const tryMirrorDownloads = async bases => {
+      let lastError = new Error('更新下载失败，请稍后重试。');
+      for (const mirrorBase of bases.slice(0, MAX_DOWNLOAD_MIRRORS)) {
+        if (opId !== activeOpId || cancelRequested) {
+          throw Object.assign(new Error('用户取消更新'), { name: 'AbortError' });
+        }
+        try {
+          return await attemptDownload({
+            assetUrl: `${mirrorBase}/${info.assetUrl}`,
+            checksumUrl: null,
+            validator: target => trustedMirrorRequestUrl(target, mirrorBase),
+            markUnavailable: true,
+          });
+        } catch (error) {
+          if (opId !== activeOpId || cancelRequested || (error?.name === 'AbortError' && error?.message === '用户取消更新')) {
+            throw error;
+          }
+          lastError = error;
+          try { logError(`[updater] mirror download failed (${mirrorBase}): ${error?.message || error}`); } catch { /* ignore */ }
+        }
       }
+      throw lastError;
+    };
 
-      emitState({
-        phase: 'verifying',
-        receivedBytes,
-        totalBytes: totalBytes || receivedBytes,
-        percent: 100,
+    if (Array.isArray(info.mirrorBases) && info.mirrorBases.length > 0) {
+      return tryMirrorDownloads(info.mirrorBases);
+    }
+
+    try {
+      return await attemptDownload({
+        assetUrl: info.assetUrl,
+        checksumUrl: info.checksumUrl,
+        validator: trustedUpdateUrl,
+        markUnavailable: Boolean(info.sha256),
       });
-
-      const actualSha = hash.digest('hex');
-      if (!crypto.timingSafeEqual(Buffer.from(actualSha, 'hex'), Buffer.from(expectedSha, 'hex'))) {
-        throw new Error('更新安装包 SHA-256 校验失败，文件可能已损坏。');
+    } catch (error) {
+      const transportFailure = error instanceof GitHubUnavailableError || error?.code === 'STALL_TIMEOUT';
+      if (transportFailure && info.sha256 && builtInMirrors.length > 0 && opId === activeOpId && !cancelRequested) {
+        try {
+          return await tryMirrorDownloads(builtInMirrors);
+        } catch {
+          throw error;
+        }
       }
-
-      await fsp.rename(partPath, finalPath);
-      return { updatesDir, assetPath: finalPath };
-    } finally {
-      if (stallTimer) clearTimeout(stallTimer);
-      if (activeAbort === controller) activeAbort = null;
+      throw error;
     }
   }
 
@@ -845,6 +1196,13 @@ module.exports = {
   GITHUB_OWNER,
   GITHUB_REPO,
   RELEASES_API_URL,
+  BUILT_IN_MIRRORS,
+  MIRRORHUB_LIST_URLS,
+  mirrorApex,
+  validateMirrorBase,
+  trustedMirrorRequestUrl,
+  trustedJsDelivrUrl,
+  parseMirrorHubNodes,
   parseSemver,
   compareSemver,
   trustedUpdateUrl,

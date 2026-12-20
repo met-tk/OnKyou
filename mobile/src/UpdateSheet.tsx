@@ -44,7 +44,7 @@ export function UpdateSettings({ state, version, checkError, autoCheck, onToggle
         </button>
       </div>
       <div className="setting-row update-version-row">
-        <div>自动检查更新<span className="mobile-update-status">启动时和使用期间每 6 小时检查一次</span></div>
+        <div>自动检查更新<span className="mobile-update-status">启动时每 6 小时检查一次，直连受阻时自动走多源镜像（参考 MirrorHub）</span></div>
         <button type="button" role="switch" className="mobile-update-switch" aria-label="自动检查更新"
           aria-checked={autoCheck} onClick={onToggle}><span /></button>
       </div>

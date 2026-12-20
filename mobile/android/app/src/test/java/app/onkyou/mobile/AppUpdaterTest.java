@@ -6,6 +6,10 @@ import org.junit.Test;
 
 import java.io.IOException;
 import java.net.UnknownHostException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 
 import okhttp3.OkHttpClient;
@@ -125,5 +129,110 @@ public class AppUpdaterTest {
                 .put(release(version, asset(version, APK).put("state", "starter"), sums))
                 .put(release(version, asset(version, APK).put("digest", "sha256:bad")));
         assertNull(AppUpdater.selectUpdate("0.16.0", releases));
+    }
+
+    @Test public void mirrorValidationApexAndDynamicParsingEnforceSecurityBoundaries() throws Exception {
+        assertEquals(8, AppUpdater.BUILT_IN_MIRRORS.size());
+        assertEquals(3, AppUpdater.MIRRORHUB_LIST_URLS.size());
+        assertEquals("gh-proxy.org", AppUpdater.mirrorApex("hk.gh-proxy.org"));
+        assertEquals("example.com.cn", AppUpdater.mirrorApex("a.b.example.com.cn"));
+        assertEquals("foo.eu.org", AppUpdater.mirrorApex("sub.foo.eu.org"));
+        assertEquals("https://hk.gh-proxy.org", AppUpdater.validateMirrorBase("https://hk.gh-proxy.org/"));
+
+        for (String bad : Arrays.asList(
+                "http://hk.gh-proxy.org",
+                "https://127.0.0.1",
+                "https://localhost",
+                "https://internal.local",
+                "https://user:pass@hk.gh-proxy.org",
+                "https://hk.gh-proxy.org:8443",
+                "https://hk.gh-proxy.org/path",
+                "https://hk.gh-proxy.org?q=1",
+                "https://github.com",
+                "https://cdn.jsdelivr.net"
+        )) {
+            assertThrows(SecurityException.class, () -> AppUpdater.validateMirrorBase(bad));
+        }
+
+        assertThrows(SecurityException.class, () ->
+                AppUpdater.trustedMirrorRequestUrl("https://evil.example/a.apk", "https://hk.gh-proxy.org"));
+        assertThrows(SecurityException.class, () ->
+                AppUpdater.trustedMirrorRequestUrl("https://github.com/met-tk/OnKyou/a.apk", "https://hk.gh-proxy.org"));
+        assertThrows(SecurityException.class, () ->
+                AppUpdater.trustedJsDelivrUrl("https://evil.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json"));
+        assertThrows(SecurityException.class, () ->
+                AppUpdater.trustedJsDelivrUrl("https://cdn.jsdelivr.net/gh/attacker/evil@main/active-nodes.json"));
+        assertThrows(SecurityException.class, () ->
+                AppUpdater.validateMirrorBase("https://@hk.gh-proxy.org"));
+
+        JSONObject payload = new JSONObject().put("nodes", new JSONArray()
+                .put(new JSONObject().put("domain", "slow.alpha.org").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 300))
+                .put(new JSONObject().put("domain", "fast.alpha.org").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 80))
+                .put(new JSONObject().put("domain", "skip.beta.org").put("category", "universal_proxy")
+                        .put("verified", false).put("capabilities", new JSONArray().put("release")).put("latency_ms", 10))
+                .put(new JSONObject().put("domain", "excluded.gh-proxy.org").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 5))
+                .put(new JSONObject().put("domain", "127.0.0.1").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 1))
+                .put(new JSONObject().put("domain", "good.delta.net").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 120)));
+        List<String> parsed = AppUpdater.parseMirrorHubNodes(payload, new HashSet<>(Collections.singletonList("gh-proxy.org")));
+        assertEquals(Arrays.asList("https://fast.alpha.org", "https://good.delta.net"), parsed);
+    }
+
+    @Test public void mirrorConsensusRequiresTwoDistinctApexesAndFallsBackToJsDelivr() throws Exception {
+        String manifest = new JSONArray().put(release("0.20.0",
+                asset("0.20.0", APK).put("digest", "sha256:" + HASH))).toString();
+
+        // 同根域双子域不得达成共识
+        OkHttpClient sameApexClient = new OkHttpClient.Builder().addInterceptor(chain -> {
+            String url = chain.request().url().toString();
+            if (url.contains("same.example")) return response(chain.request(), 200, manifest).build();
+            throw new UnknownHostException("offline");
+        }).build();
+        assertThrows(IOException.class, () -> AppUpdater.checkForUpdates(
+                "0.18.0", null, sameApexClient,
+                Arrays.asList("https://a.same.example", "https://b.same.example"),
+                Collections.emptyList()));
+
+        // 内置镜像失败 -> jsDelivr MirrorHub 动态节点达成双源共识
+        String nodesJson = new JSONObject().put("nodes", new JSONArray()
+                .put(new JSONObject().put("domain", "dyn1.one.example").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 50))
+                .put(new JSONObject().put("domain", "dyn2.two.example").put("category", "universal_proxy")
+                        .put("verified", true).put("capabilities", new JSONArray().put("release")).put("latency_ms", 60))).toString();
+        OkHttpClient dynamicClient = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            if (AppUpdater.MIRRORHUB_LIST_URLS.get(0).equals(url)) {
+                return response(req, 200, nodesJson).build();
+            }
+            if (url.startsWith("https://dyn1.one.example/") || url.startsWith("https://dyn2.two.example/")) {
+                return response(req, 200, manifest).build();
+            }
+            throw new UnknownHostException("offline");
+        }).build();
+        AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(
+                "0.18.0", new AtomicReference<>(), dynamicClient,
+                Collections.singletonList("https://dead.builtin.example"),
+                Collections.singletonList(AppUpdater.MIRRORHUB_LIST_URLS.get(0)));
+        assertEquals("0.20.0", found.latestVersion);
+        assertEquals(2, found.mirrorBases.size());
+
+        // 镜像跨站重定向必须被拒绝
+        OkHttpClient evilRedirectClient = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            if (url.startsWith("https://evil.one.example/")) {
+                return response(req, 302, "").header("Location", "https://attacker.example/OnKyou-updates.json").build();
+            }
+            throw new UnknownHostException("offline");
+        }).build();
+        assertThrows(IOException.class, () -> AppUpdater.checkForUpdates(
+                "0.18.0", null, evilRedirectClient,
+                Arrays.asList("https://evil.one.example", "https://dead.two.example"),
+                Collections.emptyList()));
     }
 }

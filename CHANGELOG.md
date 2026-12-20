@@ -1,3 +1,16 @@
+# 音境 OnKyou 1.0.10
+
+## 双端三级多镜像自动更新回退与双源共识校验
+
+- 双端（Windows / Android）自动更新接入三级回退链：优先直连官方 GitHub；遇到传输层不可达时，并发探测 8 个独立主域（apex）的内置直链镜像（`hk.gh-proxy.org`、`ghproxy.icu`、`fastfile.asfd.cn`、`gh.monlor.com`、`github.ihnic.com`、`github.880824.xyz`、`gh-proxy.gdpicp.top`、`git.yylx.win`）；若内置镜像未达成共识但至少有一个内置镜像返回有效清单，再通过 jsDelivr 拉取 `MirrorHub` 动态活跃节点（`mihsian77/MirrorHub@main/active-nodes.json`）作为最终兜底。
+- 实施双源独立主域共识（至少 2 个不同 apex 返回完全一致的 `tagName`、`latestVersion`、`assetName` 与 64 位 SHA-256 哈希）；Windows 端强制要求共识集合包含至少 1 个内置锚点镜像，防止动态节点列表被篡改时发起女巫攻击（Sybil）。
+- 严格校验镜像 URL 与重定向：仅允许 HTTPS 443 公网域名、禁止 IP/内网/保留后缀与 `@` userinfo、锁定 jsDelivr 精确路径、禁止镜像跨主机重定向；下载阶段支持在镜像候选池内自动故障切换，官方下载遇到传输超时或中断时亦自动回退内置镜像并用官方 SHA-256 校验。
+- 强化 Android 端并发探测取消与响应分类（批次级 `batchCancelled` 竞态保护、`finally` 取消并回收线程池、非传输层错误不触发镜像重试、被中止兄弟请求不污染失败缓存），并在双端更新弹窗/面板注明 `MirrorHub` 兜底来源；对外状态对象不再暴露 `mirrorBases`、`assetUrl` 与 `sha256`。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.10-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.9
 
 ## 修复电脑端主进程报错与手机端自动更新恢复

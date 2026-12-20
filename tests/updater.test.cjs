@@ -9,6 +9,13 @@ const os = require('node:os');
 
 const { LibraryStore } = require('../desktop/library.cjs');
 const {
+  BUILT_IN_MIRRORS,
+  MIRRORHUB_LIST_URLS,
+  mirrorApex,
+  validateMirrorBase,
+  trustedMirrorRequestUrl,
+  trustedJsDelivrUrl,
+  parseMirrorHubNodes,
   parseSemver,
   compareSemver,
   trustedUpdateUrl,
@@ -712,4 +719,230 @@ test('createUpdater 拦截便携版版本不匹配、非白名单重定向与超
   assert.equal(symlinkErr.phase, 'error');
   assert.match(symlinkErr.error, /符号链接/);
   await assert.rejects(fs.access(path.join(dataDir, 'updates')));
+});
+
+test('镜像安全校验、根域识别、jsDelivr 白名单与 MirrorHub 节点解析边界', () => {
+  assert.equal(BUILT_IN_MIRRORS.length, 8);
+  assert.equal(new Set(BUILT_IN_MIRRORS.map(u => mirrorApex(new URL(u).hostname))).size, 8);
+  assert.equal(MIRRORHUB_LIST_URLS.length, 3);
+
+  assert.equal(mirrorApex('hk.gh-proxy.org'), 'gh-proxy.org');
+  assert.equal(mirrorApex('a.b.example.com.cn'), 'example.com.cn');
+  assert.equal(mirrorApex('sub.foo.eu.org'), 'foo.eu.org');
+  assert.equal(mirrorApex('x.y.dpdns.org'), 'y.dpdns.org');
+
+  assert.equal(validateMirrorBase('https://hk.gh-proxy.org/'), 'https://hk.gh-proxy.org');
+  for (const bad of [
+    'http://hk.gh-proxy.org',
+    'https://127.0.0.1',
+    'https://[::1]',
+    'https://localhost',
+    'https://internal.local',
+    'https://foo.internal',
+    'https://user:pass@hk.gh-proxy.org',
+    'https://hk.gh-proxy.org:8443',
+    'https://hk.gh-proxy.org/path',
+    'https://hk.gh-proxy.org?q=1',
+    'https://hk.gh-proxy.org#frag',
+    'https://github.com',
+    'https://raw.githubusercontent.com',
+    'https://cdn.jsdelivr.net',
+  ]) {
+    assert.throws(() => validateMirrorBase(bad), `should reject ${bad}`);
+  }
+
+  assert.equal(
+    trustedMirrorRequestUrl('https://hk.gh-proxy.org/https://github.com/met-tk/OnKyou/releases/download/v1.0.9/a.exe', 'https://hk.gh-proxy.org'),
+    'https://hk.gh-proxy.org/https://github.com/met-tk/OnKyou/releases/download/v1.0.9/a.exe',
+  );
+  assert.throws(() => trustedMirrorRequestUrl('https://evil.example/a.exe', 'https://hk.gh-proxy.org'));
+  assert.throws(() => trustedMirrorRequestUrl('https://github.com/met-tk/OnKyou/a.exe', 'https://hk.gh-proxy.org'));
+
+  assert.equal(trustedJsDelivrUrl(MIRRORHUB_LIST_URLS[0]), MIRRORHUB_LIST_URLS[0]);
+  assert.throws(() => trustedJsDelivrUrl('https://evil.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json'));
+  assert.throws(() => trustedJsDelivrUrl('https://cdn.jsdelivr.net/gh/attacker/evil@main/active-nodes.json'));
+  assert.throws(() => trustedJsDelivrUrl('http://cdn.jsdelivr.net/gh/mihsian77/MirrorHub@main/active-nodes.json'));
+  assert.throws(() => validateMirrorBase('https://@hk.gh-proxy.org'));
+
+  const dynamic = parseMirrorHubNodes({
+    nodes: [
+      { domain: 'slow.alpha.org', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 300, apex: 'fake-1.com' },
+      { domain: 'fast.alpha.org', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 80, apex: 'fake-2.com' },
+      { domain: 'skip.beta.org', category: 'universal_proxy', verified: false, capabilities: ['release'], latency_ms: 10 },
+      { domain: 'rawonly.gamma.org', category: 'universal_proxy', verified: true, capabilities: ['raw'], latency_ms: 10 },
+      { domain: '127.0.0.1', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 1 },
+      { domain: 'excluded.gh-proxy.org', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 5 },
+      { domain: 'good.delta.net', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 120 },
+    ],
+  }, new Set(['gh-proxy.org']));
+  assert.deepEqual(dynamic, ['https://fast.alpha.org', 'https://good.delta.net']);
+});
+
+test('官方不可达时执行镜像双源共识校验：拒绝单源/同根域/冲突哈希，接受双不同根域一致结果', async () => {
+  const bytes = Buffer.from('mirror-installer-v020');
+  const release = windowsRelease('0.2.0', bytes);
+  const tamperedRelease = windowsRelease('0.2.0', Buffer.from('tampered-bytes'));
+
+  // 同根域两个子域不得达成共识
+  const sameApexUpdater = createUpdater({
+    currentVersion: '0.1.0', packaged: true, installed: true,
+    builtInMirrors: ['https://a.same.example', 'https://b.same.example'],
+    mirrorListUrls: [],
+    fetch: async url => {
+      if (url.includes('same.example')) return Response.json([release]);
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.equal((await sameApexUpdater.checkForUpdates()).phase, 'error');
+
+  // 单节点成功、另一节点哈希冲突，不得达成共识
+  const conflictUpdater = createUpdater({
+    currentVersion: '0.1.0', packaged: true, installed: true,
+    builtInMirrors: ['https://m1.one.example', 'https://m2.two.example'],
+    mirrorListUrls: [],
+    fetch: async url => {
+      if (url.startsWith('https://m1.one.example/')) return Response.json([release]);
+      if (url.startsWith('https://m2.two.example/')) return Response.json([tamperedRelease]);
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.equal((await conflictUpdater.checkForUpdates()).phase, 'error');
+
+  // 两个不同根域一致确认新版，且不暴露镜像 URL
+  const okUpdater = createUpdater({
+    currentVersion: '0.1.0', packaged: true, installed: true,
+    builtInMirrors: ['https://m1.one.example', 'https://m2.two.example'],
+    mirrorListUrls: [],
+    fetch: async url => {
+      if (url.startsWith('https://m1.one.example/') || url.startsWith('https://m2.two.example/')) {
+        return Response.json([release]);
+      }
+      throw new TypeError('fetch failed');
+    },
+  });
+  const avail = await okUpdater.checkForUpdates();
+  assert.equal(avail.phase, 'available');
+  assert.equal(avail.update.latestVersion, '0.2.0');
+  assert.equal(avail.update.mirrorBases, undefined);
+  assert.equal(avail.update.assetUrl, undefined);
+
+  // 两个不同根域一致确认已是最新
+  const upToDateUpdater = createUpdater({
+    currentVersion: '0.2.0', packaged: true, installed: true,
+    builtInMirrors: ['https://m1.one.example', 'https://m2.two.example'],
+    mirrorListUrls: [],
+    fetch: async url => {
+      if (url.startsWith('https://m1.one.example/') || url.startsWith('https://m2.two.example/')) {
+        return Response.json([release]);
+      }
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.equal((await upToDateUpdater.checkForUpdates()).phase, 'up-to-date');
+});
+
+test('动态节点防女巫攻击：0 内置镜像票时拒绝；1 内置 + 1 动态达成共识并自动切换下载', async t => {
+  const dataDir = await makeTempDir(t);
+  const bytes = Buffer.from('verified-dynamic-mirror-exe');
+  const release = windowsRelease('0.3.0', bytes);
+
+  // 场景 A：全部内置镜像不可达，即便动态列表返回两个不同根域一致结果也拒绝（防女巫攻击）
+  const sybilUpdater = createUpdater({
+    dataDir, currentVersion: '0.2.0', packaged: true, installed: true,
+    builtInMirrors: ['https://dead.builtin.example'],
+    mirrorListUrls: [MIRRORHUB_LIST_URLS[0]],
+    fetch: async url => {
+      if (url === MIRRORHUB_LIST_URLS[0]) {
+        return Response.json({
+          nodes: [
+            { domain: 'sybil1.alpha.example', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 50 },
+            { domain: 'sybil2.beta.example', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 60 },
+          ],
+        });
+      }
+      if (url.startsWith('https://sybil1.alpha.example/') || url.startsWith('https://sybil2.beta.example/')) {
+        return Response.json([release]);
+      }
+      throw new TypeError('fetch failed');
+    },
+  });
+  assert.equal((await sybilUpdater.checkForUpdates()).phase, 'error');
+
+  // 场景 B：1 个内置镜像 + 1 个动态节点达成共识，并在下载异常时自动切换下一镜像
+  let installed = 0;
+  let badMirrorAttempted = false;
+  let goodMirrorDownloaded = false;
+
+  const updater = createUpdater({
+    dataDir, currentVersion: '0.2.0', packaged: true, installed: true,
+    builtInMirrors: ['https://ok.builtin.example', 'https://dead.builtin.example'],
+    mirrorListUrls: [MIRRORHUB_LIST_URLS[0]],
+    spawnInstaller: async () => () => { installed++; },
+    fetch: async url => {
+      if (url === MIRRORHUB_LIST_URLS[0]) {
+        return Response.json({
+          nodes: [
+            { domain: 'dyn1.alpha.example', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 50 },
+            { domain: 'dyn2.beta.example', category: 'universal_proxy', verified: true, capabilities: ['release'], latency_ms: 60 },
+          ],
+        });
+      }
+      if (url.endsWith('OnKyou-updates.json')) {
+        if (url.startsWith('https://ok.builtin.example/') || url.startsWith('https://dyn1.alpha.example/')) {
+          return Response.json([release]);
+        }
+        throw new TypeError('fetch failed');
+      }
+      if (url.startsWith('https://ok.builtin.example/')) {
+        badMirrorAttempted = true;
+        return new Response(null, { status: 302, headers: { Location: 'https://evil.example/payload.exe' } });
+      }
+      if (url.startsWith('https://dyn1.alpha.example/')) {
+        goodMirrorDownloaded = true;
+        return new Response(bytes, { status: 200, headers: { 'content-length': String(bytes.length) } });
+      }
+      throw new TypeError('fetch failed');
+    },
+  });
+
+  const checked = await updater.checkForUpdates();
+  assert.equal(checked.phase, 'available');
+  assert.equal(checked.update.latestVersion, '0.3.0');
+  const updated = await updater.startUpdate();
+  assert.equal(updated.phase, 'installing');
+  assert.equal(badMirrorAttempted, true);
+  assert.equal(goodMirrorDownloaded, true);
+  assert.equal(installed, 1);
+});
+
+test('官方发现更新但下载断流时，按官方 SHA-256 经内置镜像兜底完成下载', async t => {
+  const dataDir = await makeTempDir(t);
+  const bytes = Buffer.from('official-sha-mirror-fallback');
+  const release = windowsRelease('0.4.0', bytes);
+  let installed = 0;
+  let mirrorUsed = false;
+
+  const updater = createUpdater({
+    dataDir, currentVersion: '0.3.0', packaged: true, installed: true,
+    builtInMirrors: ['https://backup.mirror.example'],
+    mirrorListUrls: [],
+    spawnInstaller: async () => () => { installed++; },
+    fetch: async url => {
+      if (url.includes('api.github.com')) return Response.json([release]);
+      if (url === release.assets[0].browser_download_url) {
+        return new Response(new ReadableStream({ start(c) { c.error(new Error('connection reset')); } }));
+      }
+      if (url === `https://backup.mirror.example/${release.assets[0].browser_download_url}`) {
+        mirrorUsed = true;
+        return new Response(bytes, { status: 200, headers: { 'content-length': String(bytes.length) } });
+      }
+      throw new TypeError('unexpected url ' + url);
+    },
+  });
+
+  assert.equal((await updater.checkForUpdates()).phase, 'available');
+  const state = await updater.startUpdate();
+  assert.equal(state.phase, 'installing');
+  assert.equal(mirrorUsed, true);
+  assert.equal(installed, 1);
 });
