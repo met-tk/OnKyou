@@ -70,10 +70,19 @@ final class LocalLibraryStore {
 
     private static final Pattern FOLDER_ICON_RE = Pattern.compile("(?i)^@folder-icon-.*\\.ico$");
     private static final Pattern FORMAT_ONLY_RE = Pattern.compile(
-            "(?i)^(?:wav|mp3|flac|aac|mp4|ogg|opus|wma|alac|aiff|m4a|audio|audios|voice|voices|sound|sounds|bgm|se|hq|high|low|disc\\s*\\d+|cd\\s*\\d+|disk\\s*\\d+|bonus|tokuten|特典|高音质|无损|無損|音声)$");
+            "(?i)^(?:(?:wav|mp3|flac|aac|mp4|ogg|opus|wma|alac|aiff|m4a|audio|audios|voice|voices|sound|sounds|tracks?|bgm|se|hq|high|low|16bit|24bit|disc\\s*\\d+|cd\\s*\\d+|disk\\s*\\d+|bonus|tokuten|omake|おまけ|特典|高音质|高音質|无损|無損|音声|音源|本編|本编|seあり|seなし|効果音あり|効果音なし|バイノーラル|立体音響|mp3版|wav版|flac版|差分)|\\d{1,2}[._\\-\\s]*(?:本編|本编|特典|おまけ|wav|mp3|flac|seあり|seなし))$");
     private static final Pattern COVER_NAME_RE = Pattern.compile("(?i)^(?:cover|folder|jacket|front|poster|thumb|main|メイン|表紙|封面).*");
+    private static final Pattern AGE_PREFIX_RE = Pattern.compile(
+            "^\\s*(?:\\(\\s*(?:全年[龄齢]|全年齢向け|R[-‐]?18\\+?|R[-‐]?15|18禁|成人向け|同人音声)\\s*\\)|（\\s*(?:全年[龄齢]|全年齢向け|R[-‐]?18\\+?|R[-‐]?15|18禁|成人向け|同人音声)\\s*）|\\[\\s*(?:全年[龄齢]|全年齢向け|R[-‐]?18\\+?|R[-‐]?15|18禁|成人向け|同人音声)\\s*]|【\\s*(?:全年[龄齢]|全年齢向け|R[-‐]?18\\+?|R[-‐]?15|18禁|成人向け|同人音声)\\s*】)\\s*",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern BRACKETED_CODE_RE = Pattern.compile(
+            "(?i)(?:\\[\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*]|【\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*】|\\(\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*\\)|（\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*）)");
+    private static final Pattern CIRCLE_BLOCK_ONLY_RE = Pattern.compile("^(?:\\[([^\\]]+)]|【([^】]+)】)$");
     private static final Pattern CIRCLE_PREFIX_RE = Pattern.compile("^\\[([^\\]]+)]\\s*(.+)$");
-    private static final Pattern CV_SUFFIX_RE = Pattern.compile("(?:【\\s*CV[:：]?\\s*([^】]+)】|\\(\\s*CV[:：.]?\\s*([^)]+)\\))", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CV_SUFFIX_RE = Pattern.compile(
+            "(?:【\\s*CV\\s*[:：.．\\s]\\s*([^】]+)】|\\[\\s*CV\\s*[:：.．\\s]\\s*([^\\]]+)]|（\\s*CV\\s*[:：.．\\s]\\s*([^）]+)）|\\(\\s*CV\\s*[:：.．\\s]\\s*([^)]+)\\))",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern EDGE_TRIM_RE = Pattern.compile("^[\\s_\\-]+|[\\s_\\-]+$");
     private static final Pattern CODE_TAG_STRIP_RE = Pattern.compile("(?i)(?:[\\[\\(（【]\\s*(?:RJ|BJ|VJ)\\d{6,10}\\s*[\\]\\)）】]|(?<![a-zA-Z0-9])(?:RJ|BJ|VJ)\\d{6,10}(?!\\d))\\s*");
     private static final Pattern NATURAL_TOKEN_RE = Pattern.compile("(\\d+|\\D+)");
 
@@ -704,12 +713,44 @@ final class LocalLibraryStore {
         }
     }
 
+    private static final class SearchCandidate {
+        final String title;
+        final String circle;
+
+        SearchCandidate(String title, String circle) {
+            this.title = title;
+            this.circle = circle == null ? "" : circle;
+        }
+    }
+
+    private static void addSearchCandidate(List<SearchCandidate> list, Set<String> seen, String title, String circle) {
+        if (title == null) return;
+        String cleanTitle = title.trim();
+        if (cleanTitle.isEmpty()) return;
+        String cleanCircle = circle == null ? "" : circle.trim();
+        String key = cleanTitle.toLowerCase(Locale.JAPAN) + "\0" + cleanCircle.toLowerCase(Locale.JAPAN);
+        if (seen.add(key)) list.add(new SearchCandidate(cleanTitle, cleanCircle));
+    }
+
+    private static String extractCodeFromPathAncestors(String folderPath) {
+        if (folderPath == null || folderPath.isEmpty()) return null;
+        String curr = parentOfPath(folderPath);
+        while (!curr.isEmpty()) {
+            String code = DlsiteMetadataClient.extractWorkCode(baseNameOfPath(curr));
+            if (code != null) return code;
+            curr = parentOfPath(curr);
+        }
+        return null;
+    }
+
     JSONObject syncWorkMetadata(String workId, boolean forceRefresh) throws Exception {
         final String snapshotRj;
         final String snapshotManualRj;
         final String snapshotManualTitle;
         final String snapshotTitle;
         final String snapshotCircle;
+        final String snapshotFolderName;
+        final String snapshotFolderPath;
         final String snapshotStatus;
         final String locale;
 
@@ -721,20 +762,73 @@ final class LocalLibraryStore {
             snapshotManualTitle = work.optString("manualTitle", "");
             snapshotTitle = work.optString("title", "");
             snapshotCircle = work.optString("circle", "");
+            snapshotFolderName = work.optString("folderName", "");
+            snapshotFolderPath = work.optString("folderPath", "");
             snapshotStatus = work.optString("metadataStatus", "local");
             locale = getSettings().optString("scraperLocale", "zh_cn");
         }
 
-        String code = DlsiteMetadataClient.extractWorkCode(!snapshotManualRj.isEmpty() ? snapshotManualRj : snapshotRj);
-        if (code == null && !snapshotTitle.isEmpty()) {
-            code = dlsite.searchUniqueWorkCodeByTitle(snapshotTitle, snapshotCircle, locale);
+        String code;
+        if (!snapshotManualRj.isEmpty()) {
+            code = DlsiteMetadataClient.extractWorkCode(snapshotManualRj);
+        } else {
+            code = DlsiteMetadataClient.extractWorkCode(snapshotRj);
+            if (code == null) code = DlsiteMetadataClient.extractWorkCode(snapshotFolderName);
+            if (code == null) code = extractCodeFromPathAncestors(snapshotFolderPath);
+            if (code == null) code = DlsiteMetadataClient.extractWorkCode(snapshotTitle);
+        }
+
+        Exception searchFailure = null;
+        if (code == null) {
+            List<SearchCandidate> candidates = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            if (!snapshotManualTitle.isEmpty()) {
+                addSearchCandidate(candidates, seen, snapshotManualTitle, snapshotCircle);
+            }
+            if (!snapshotFolderName.isEmpty()) {
+                ParsedFolderName pf = parseFolderName(snapshotFolderName);
+                String folderCircle = !pf.circle.isEmpty() ? pf.circle : snapshotCircle;
+                addSearchCandidate(candidates, seen, pf.title, folderCircle);
+            }
+            if (!snapshotTitle.isEmpty()) {
+                ParsedFolderName pt = parseFolderName(snapshotTitle);
+                String titleCircle = !pt.circle.isEmpty() ? pt.circle : snapshotCircle;
+                addSearchCandidate(candidates, seen, pt.title, titleCircle);
+                addSearchCandidate(candidates, seen, snapshotTitle, snapshotCircle);
+            }
+            if (!snapshotFolderPath.isEmpty()) {
+                String curr = parentOfPath(snapshotFolderPath);
+                while (!curr.isEmpty()) {
+                    String seg = baseNameOfPath(curr);
+                    if (!seg.isEmpty() && !FORMAT_ONLY_RE.matcher(seg.trim()).matches()) {
+                        ParsedFolderName pp = parseFolderName(seg);
+                        addSearchCandidate(candidates, seen, pp.title, pp.circle);
+                    }
+                    curr = parentOfPath(curr);
+                }
+            }
+
+            for (SearchCandidate candidate : candidates) {
+                try {
+                    code = dlsite.searchUniqueWorkCodeByTitle(candidate.title, candidate.circle, locale);
+                    if (code != null) break;
+                } catch (Exception failure) {
+                    searchFailure = failure;
+                }
+            }
         }
         if (code == null) {
             synchronized (stateLock) {
                 JSONObject work = findWorkLocked(workId);
                 if (work != null) {
-                    work.put("metadataStatus", "missing");
-                    work.put("metadataError", "未能从名称或编号匹配到唯一的 DLsite 作品");
+                    if (searchFailure != null) {
+                        work.put("metadataStatus", "failed");
+                        String msg = searchFailure.getMessage();
+                        work.put("metadataError", msg != null && !msg.isEmpty() ? msg : "DLsite 搜索请求失败");
+                    } else {
+                        work.put("metadataStatus", "missing");
+                        work.put("metadataError", "未能从名称或编号匹配到唯一的 DLsite 作品");
+                    }
                     bumpRevisionLocked();
                     saveStateLocked();
                     return sanitizeWork(work);
@@ -1013,6 +1107,13 @@ final class LocalLibraryStore {
             String parentDir = parentOfPath(dir);
             if (DlsiteMetadataClient.extractWorkCode(folderName) != null) continue;
 
+            String numberedAncestor = findNumberedAncestor(dir);
+            if (numberedAncestor != null) {
+                collapsedToParent.put(dir, numberedAncestor);
+                candidateWorkDirs.add(numberedAncestor);
+                continue;
+            }
+
             boolean isFormatFolder = FORMAT_ONLY_RE.matcher(folderName.trim()).matches();
             if (isFormatFolder && !parentDir.isEmpty()) {
                 collapsedToParent.put(dir, resolveCollapsedOwner(parentDir, collapsedToParent));
@@ -1193,6 +1294,8 @@ final class LocalLibraryStore {
             if (coverCacheFile.startsWith("custom_") && coverDir != null
                     && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
                 merged.put("coverCacheFile", coverCacheFile);
+            } else if (coverCacheFile.startsWith("dl_") && coverDir != null) {
+                new File(coverDir, new File(coverCacheFile).getName()).delete();
             }
             return merged;
         }
@@ -1283,33 +1386,89 @@ final class LocalLibraryStore {
         final List<String> tags = new ArrayList<>();
     }
 
+    static String findNumberedAncestor(String relDir) {
+        if (relDir == null || relDir.isEmpty()) return null;
+        String[] parts = relDir.split("/");
+        StringBuilder acc = new StringBuilder();
+        for (int i = 0; i < parts.length - 1; i++) {
+            String part = parts[i];
+            if (acc.length() > 0) acc.append('/');
+            acc.append(part);
+            if (DlsiteMetadataClient.extractWorkCode(part) != null) {
+                return acc.toString();
+            }
+        }
+        return null;
+    }
+
+    private static String stripLeadingAgePrefixes(String input) {
+        String s = input == null ? "" : input.trim();
+        for (int guard = 0; guard < 6; guard++) {
+            Matcher m = AGE_PREFIX_RE.matcher(s);
+            if (!m.find() || m.start() != 0) break;
+            s = s.substring(m.end()).trim();
+        }
+        return s;
+    }
+
     static ParsedFolderName parseFolderName(String folderName) {
         ParsedFolderName res = new ParsedFolderName();
         res.rjId = DlsiteMetadataClient.extractWorkCode(folderName);
         String work = folderName == null ? "" : folderName.trim();
-        work = CODE_TAG_STRIP_RE.matcher(work).replaceAll("").trim();
 
         Matcher cvMatcher = CV_SUFFIX_RE.matcher(work);
         StringBuffer strippedCv = new StringBuffer();
         while (cvMatcher.find()) {
-            String rawCv = cvMatcher.group(1) != null ? cvMatcher.group(1) : cvMatcher.group(2);
+            String rawCv = null;
+            for (int g = 1; g <= 4; g++) {
+                if (cvMatcher.group(g) != null) {
+                    rawCv = cvMatcher.group(g);
+                    break;
+                }
+            }
             if (rawCv != null) {
-                for (String token : rawCv.split("[,/、，\\s]+")) {
+                for (String token : rawCv.split("[,/／、，&＆\\s]+")) {
                     String c = token.trim();
                     if (!c.isEmpty() && !res.cvs.contains(c)) res.cvs.add(c);
                 }
             }
-            cvMatcher.appendReplacement(strippedCv, "");
+            cvMatcher.appendReplacement(strippedCv, " ");
         }
         cvMatcher.appendTail(strippedCv);
-        work = strippedCv.toString().trim();
+        work = stripLeadingAgePrefixes(strippedCv.toString());
 
-        Matcher circleMatcher = CIRCLE_PREFIX_RE.matcher(work);
-        if (circleMatcher.matches()) {
-            res.circle = circleMatcher.group(1).trim();
-            work = circleMatcher.group(2).trim();
+        Matcher bracketedCode = BRACKETED_CODE_RE.matcher(work);
+        if (bracketedCode.find()) {
+            String prefix = stripLeadingAgePrefixes(work.substring(0, bracketedCode.start()));
+            String suffix = work.substring(bracketedCode.end()).trim();
+            Matcher circleBlock = CIRCLE_BLOCK_ONLY_RE.matcher(prefix);
+            if (prefix.isEmpty()) {
+                work = suffix;
+            } else if (circleBlock.matches()) {
+                String extracted = circleBlock.group(1) != null ? circleBlock.group(1) : circleBlock.group(2);
+                res.circle = extracted == null ? "" : extracted.trim();
+                work = suffix;
+            } else {
+                work = (work.substring(0, bracketedCode.start()) + " " + suffix).trim();
+            }
+        } else {
+            work = CODE_TAG_STRIP_RE.matcher(work).replaceAll(" ").trim();
         }
-        res.title = work.isEmpty() ? (folderName == null ? "未命名作品" : folderName) : work;
+
+        work = stripLeadingAgePrefixes(work);
+        if (res.circle.isEmpty()) {
+            Matcher circleMatcher = CIRCLE_PREFIX_RE.matcher(work);
+            if (circleMatcher.matches()) {
+                res.circle = circleMatcher.group(1).trim();
+                work = circleMatcher.group(2).trim();
+            }
+        }
+        work = EDGE_TRIM_RE.matcher(work).replaceAll("").trim();
+        if (work.isEmpty()) {
+            res.title = res.rjId != null ? res.rjId : (folderName == null || folderName.isEmpty() ? "未命名作品" : folderName);
+        } else {
+            res.title = work;
+        }
         return res;
     }
 

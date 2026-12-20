@@ -14,6 +14,7 @@ import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -38,12 +39,16 @@ final class DlsiteMetadataClient {
     private static final Pattern WORK_CODE_RE = Pattern.compile("(?i)(?<![a-zA-Z0-9])(?:RJ|BJ|VJ)\\d{6,10}(?!\\d)");
     private static final Pattern STRICT_WORK_CODE_RE = Pattern.compile("(?i)^(?:RJ|BJ|VJ)\\d{6,10}$");
     private static final Pattern BRACKETED_WORK_CODE_RE = Pattern.compile("(?i)^[\\[\\(（【]\\s*((?:RJ|BJ|VJ)\\d{6,10})\\s*[\\]\\)）】]$");
-    private static final Pattern PARENS_CIRCLE_RE = Pattern.compile("^[\\[\\(（【].+?[\\]\\)）】]\\s*");
-    private static final Pattern NON_WORD_RE = Pattern.compile("[\\s\\p{Punct}]+");
     private static final Pattern FSR_ITEM_RE = Pattern.compile("(?i)<li\\b(?=[^>]*data-list_item_product_id=\"((?:RJ|BJ|VJ)\\d{6,10})\")[^>]*>");
-    private static final Pattern FSR_WORK_NAME_RE = Pattern.compile("(?is)<(?:dt|dd)\\b[^>]*class=\"[^\"]*\\bwork_name\\b[^\"]*\"[^>]*>.*?<a\\b[^>]*>(.*?)</a>");
-    private static final Pattern FSR_MAKER_NAME_RE = Pattern.compile("(?is)<dd\\b[^>]*class=\"[^\"]*\\bmaker_name\\b[^\"]*\"[^>]*>.*?<a\\b[^>]*>(.*?)</a>");
+    private static final Pattern FSR_WORK_NAME_RE = Pattern.compile("(?is)<(?:dt|dd|div)\\b[^>]*class=\"[^\"]*\\bwork_name\\b[^\"]*\"[^>]*>.*?<a\\b[^>]*>(.*?)</a>");
+    private static final Pattern FSR_MAKER_NAME_RE = Pattern.compile("(?is)<(?:dd|div)\\b[^>]*class=\"[^\"]*\\bmaker_name\\b[^\"]*\"[^>]*>.*?<a\\b[^>]*>(.*?)</a>");
+    private static final Pattern HTML_BR_RE = Pattern.compile("(?i)<br\\s*/?>");
     private static final Pattern HTML_TAG_RE = Pattern.compile("<[^>]+>");
+    private static final Pattern HTML_ENTITY_RE = Pattern.compile("&(?:#(\\d+)|#x([0-9a-fA-F]+)|(amp|lt|gt|quot|apos|nbsp|hearts|hellip));");
+    private static final Pattern URL_UNSAFE_KEYWORD_RE = Pattern.compile("[\\\\/?&#%]+");
+    private static final Pattern WHITESPACE_RE = Pattern.compile("\\s+");
+    private static final Pattern LOOSE_STRIP_RE = Pattern.compile("[\\p{Z}\\s\\p{P}\\p{S}_]+");
+    private static final int MAX_SEARCH_KEYWORD_LEN = 80;
     private static final long MAX_JSON_BYTES = 4 * 1024 * 1024L;
     private static final long MAX_IMAGE_BYTES = 12 * 1024 * 1024L;
     private static final int MAX_REDIRECTS = 3;
@@ -68,6 +73,7 @@ final class DlsiteMetadataClient {
         return new OkHttpClient.Builder()
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(20, TimeUnit.SECONDS)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build();
@@ -198,15 +204,54 @@ final class DlsiteMetadataClient {
     }
 
     String searchUniqueWorkCodeByTitle(String title, String circle, String locale) throws Exception {
-        String cleanTitle = normalizeSearchTitle(title);
-        if (cleanTitle.length() < 4 || cleanTitle.length() > 180) return null;
-        String cleanCircle = normalizeToken(circle);
-        String targetTitle = normalizeToken(cleanTitle);
-        String normLocale = normalizeLocale(locale);
-        String encodedKeyword = URLEncoder.encode(cleanTitle, "UTF-8").replace("+", "%20");
-        String url = "https://www.dlsite.com/maniax/fsr/ajax/=/language/jp/keyword/" + encodedKeyword + "/work_type/SOU";
+        String queryTitle = title == null ? "" : title.trim();
+        String targetExact = normalizeExact(queryTitle);
+        String targetLoose = normalizeLoose(queryTitle);
+        if (queryTitle.length() < 4 || queryTitle.length() > 240 || targetLoose.length() < 3) return null;
 
-        String body = fetchVerifiedString(url, MAX_JSON_BYTES * 2, normLocale);
+        String targetCircleExact = normalizeExact(circle);
+        String targetCircleLoose = normalizeLoose(circle);
+        String normLocale = normalizeLocale(locale);
+
+        String primaryKw = sanitizeKeyword(queryTitle);
+        if (primaryKw.isEmpty()) return null;
+        String shortKw = buildSearchKeyword(queryTitle);
+
+        List<String> urls = new ArrayList<>();
+        String encodedPrimary = encodeKeyword(primaryKw);
+        urls.add("https://www.dlsite.com/maniax/fsr/ajax/=/language/jp/keyword/" + encodedPrimary + "/work_type/SOU");
+        urls.add("https://www.dlsite.com/maniax/fsr/ajax/=/keyword/" + encodedPrimary + "/work_type/SOU");
+        urls.add("https://www.dlsite.com/home/fsr/ajax/=/keyword/" + encodedPrimary + "/work_type/SOU");
+        urls.add("https://www.dlsite.com/girls/fsr/ajax/=/keyword/" + encodedPrimary + "/work_type/SOU");
+        if (!shortKw.isEmpty() && !shortKw.equals(primaryKw)) {
+            String encodedShort = encodeKeyword(shortKw);
+            urls.add("https://www.dlsite.com/maniax/fsr/ajax/=/keyword/" + encodedShort + "/work_type/SOU");
+            urls.add("https://www.dlsite.com/home/fsr/ajax/=/keyword/" + encodedShort + "/work_type/SOU");
+        }
+
+        boolean anySucceeded = false;
+        Exception lastFailure = null;
+        for (String url : urls) {
+            try {
+                String body = fetchVerifiedString(url, MAX_JSON_BYTES * 2, normLocale, false);
+                anySucceeded = true;
+                String matched = parseUniqueSearchMatch(body, targetExact, targetLoose, targetCircleExact, targetCircleLoose);
+                if (matched != null) return matched;
+            } catch (Exception failure) {
+                lastFailure = failure;
+            }
+        }
+        if (!anySucceeded && lastFailure != null) throw lastFailure;
+        return null;
+    }
+
+    private static String parseUniqueSearchMatch(
+            String body,
+            String targetExact,
+            String targetLoose,
+            String targetCircleExact,
+            String targetCircleLoose
+    ) throws Exception {
         JSONObject result = new JSONObject(body);
         Object rawHtml = result.opt("search_result");
         if (!(rawHtml instanceof String)) return null;
@@ -228,7 +273,8 @@ final class DlsiteMetadataClient {
             ids.add(itemMatcher.group(1).toUpperCase(Locale.ROOT));
         }
 
-        Set<String> matchedCodes = new LinkedHashSet<>();
+        Set<String> exactMatched = new LinkedHashSet<>();
+        Set<String> looseMatched = new LinkedHashSet<>();
         for (int i = 0; i < ids.size(); i++) {
             int start = starts.get(i);
             int end = (i + 1 < starts.size()) ? starts.get(i + 1) : html.length();
@@ -236,22 +282,45 @@ final class DlsiteMetadataClient {
 
             Matcher nameMatcher = FSR_WORK_NAME_RE.matcher(block);
             if (!nameMatcher.find()) continue;
-            String itemTitle = normalizeToken(stripHtmlEntities(nameMatcher.group(1)));
-            if (!itemTitle.equals(targetTitle)) continue;
+            String rawItemTitle = stripHtmlEntities(nameMatcher.group(1));
+            String itemExact = normalizeExact(rawItemTitle);
+            String itemLoose = normalizeLoose(rawItemTitle);
 
-            if (!cleanCircle.isEmpty()) {
+            boolean isExactTitle = itemExact.equals(targetExact);
+            boolean isLooseTitle = targetLoose.length() >= 4 && itemLoose.equals(targetLoose);
+            if (!isExactTitle && !isLooseTitle) continue;
+
+            if (!targetCircleExact.isEmpty() || !targetCircleLoose.isEmpty()) {
                 Matcher makerMatcher = FSR_MAKER_NAME_RE.matcher(block);
-                String itemCircle = makerMatcher.find() ? normalizeToken(stripHtmlEntities(makerMatcher.group(1))) : "";
-                if (!itemCircle.equals(cleanCircle)) continue;
+                String rawCircle = makerMatcher.find() ? stripHtmlEntities(makerMatcher.group(1)) : "";
+                if (!circleMatches(rawCircle, targetCircleExact, targetCircleLoose)) continue;
             }
-            matchedCodes.add(ids.get(i));
+            if (isExactTitle) exactMatched.add(ids.get(i));
+            if (isLooseTitle) looseMatched.add(ids.get(i));
         }
-        return matchedCodes.size() == 1 ? matchedCodes.iterator().next() : null;
+        if (exactMatched.size() == 1) return exactMatched.iterator().next();
+        if (exactMatched.isEmpty() && looseMatched.size() == 1) return looseMatched.iterator().next();
+        return null;
+    }
+
+    private static boolean circleMatches(String rawCircle, String targetCircleExact, String targetCircleLoose) {
+        if (rawCircle == null || rawCircle.trim().isEmpty()) return false;
+        String itemExact = normalizeExact(rawCircle);
+        if (!targetCircleExact.isEmpty() && itemExact.equals(targetCircleExact)) return true;
+        String itemLoose = normalizeLoose(rawCircle);
+        if (targetCircleLoose.isEmpty() || itemLoose.isEmpty()) return false;
+        if (itemLoose.equals(targetCircleLoose)) return true;
+        return itemLoose.length() >= 3 && targetCircleLoose.length() >= 3
+                && (itemLoose.startsWith(targetCircleLoose) || targetCircleLoose.startsWith(itemLoose));
+    }
+
+    private static String encodeKeyword(String keyword) throws Exception {
+        return URLEncoder.encode(keyword, "UTF-8").replace("+", "%20");
     }
 
     String downloadCover(String imageUrl, File coverDir, String fileBase) throws Exception {
         if (imageUrl == null || imageUrl.isEmpty()) return null;
-        byte[] bytes = fetchVerifiedBytes(imageUrl, MAX_IMAGE_BYTES, "ja_jp");
+        byte[] bytes = fetchVerifiedBytes(imageUrl, MAX_IMAGE_BYTES, "ja_jp", false);
         String ext = detectImageExtension(bytes);
         if (ext == null) throw new IOException("不支持的封面图片格式");
         if (!coverDir.exists() && !coverDir.mkdirs()) throw new IOException("无法创建封面目录");
@@ -384,12 +453,20 @@ final class DlsiteMetadataClient {
     }
 
     private String fetchVerifiedString(String startUrl, long maxBytes, String locale) throws Exception {
-        byte[] bytes = fetchVerifiedBytes(startUrl, maxBytes, locale);
+        return fetchVerifiedString(startUrl, maxBytes, locale, true);
+    }
+
+    private String fetchVerifiedString(String startUrl, long maxBytes, String locale, boolean sendLocaleCookie) throws Exception {
+        byte[] bytes = fetchVerifiedBytes(startUrl, maxBytes, locale, sendLocaleCookie);
         return new String(bytes, StandardCharsets.UTF_8);
     }
 
-    private byte[] fetchVerifiedBytes(String startUrl, long maxBytes, String locale) throws Exception {
+    private byte[] fetchVerifiedBytes(String startUrl, long maxBytes, String locale, boolean sendLocaleCookie) throws Exception {
         String cookieLocale = normalizeLocale(locale).replace('_', '-');
+        String cookieHeader = sendLocaleCookie ? ("adultchecked=1; locale=" + cookieLocale) : "adultchecked=1";
+        String acceptHeader = sendLocaleCookie ? "application/json, */*;q=0.1" : "application/json, text/html;q=0.9, */*;q=0.1";
+        String acceptLangHeader = sendLocaleCookie ? "zh-CN,zh;q=0.9,ja;q=0.8" : "ja,zh-CN;q=0.9,en;q=0.8";
+        String userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) OnKyou/" + BuildConfig.VERSION_NAME;
         String currentUrl = startUrl;
         for (int hops = 0; hops <= MAX_REDIRECTS; hops++) {
             HttpUrl parsed = HttpUrl.parse(currentUrl);
@@ -398,9 +475,10 @@ final class DlsiteMetadataClient {
             }
             Request request = new Request.Builder()
                     .url(parsed)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) OnKyou/" + BuildConfig.VERSION_NAME)
-                    .header("Cookie", "adultchecked=1; locale=" + cookieLocale)
-                    .header("Accept-Language", "zh-CN,zh;q=0.9,ja;q=0.8")
+                    .header("User-Agent", userAgent)
+                    .header("Cookie", cookieHeader)
+                    .header("Accept", acceptHeader)
+                    .header("Accept-Language", acceptLangHeader)
                     .get()
                     .build();
             try (Response response = http.newCall(request).execute()) {
@@ -501,28 +579,75 @@ final class DlsiteMetadataClient {
         return str == null ? "" : str.trim();
     }
 
-    private static String stripHtmlEntities(String raw) {
+    static String stripHtmlEntities(String raw) {
         if (raw == null || raw.isEmpty()) return "";
-        String noTags = HTML_TAG_RE.matcher(raw).replaceAll("");
-        return noTags
-                .replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&nbsp;", " ")
-                .trim();
+        String noTags = HTML_TAG_RE.matcher(HTML_BR_RE.matcher(raw).replaceAll(" ")).replaceAll("");
+        Matcher m = HTML_ENTITY_RE.matcher(noTags);
+        StringBuffer sb = new StringBuffer();
+        while (m.find()) {
+            String replacement = m.group(0);
+            String dec = m.group(1);
+            String hex = m.group(2);
+            String named = m.group(3);
+            if (dec != null) {
+                try {
+                    int cp = Integer.parseInt(dec, 10);
+                    if (cp > 0 && cp <= Character.MAX_CODE_POINT && !(cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE)) {
+                        replacement = new String(Character.toChars(cp));
+                    }
+                } catch (Exception ignored) {}
+            } else if (hex != null) {
+                try {
+                    int cp = Integer.parseInt(hex, 16);
+                    if (cp > 0 && cp <= Character.MAX_CODE_POINT && !(cp >= Character.MIN_SURROGATE && cp <= Character.MAX_SURROGATE)) {
+                        replacement = new String(Character.toChars(cp));
+                    }
+                } catch (Exception ignored) {}
+            } else if (named != null) {
+                switch (named) {
+                    case "amp": replacement = "&"; break;
+                    case "lt": replacement = "<"; break;
+                    case "gt": replacement = ">"; break;
+                    case "quot": replacement = "\""; break;
+                    case "apos": replacement = "'"; break;
+                    case "nbsp": replacement = " "; break;
+                    case "hearts": replacement = "\u2665"; break;
+                    case "hellip": replacement = "\u2026"; break;
+                    default: break;
+                }
+            }
+            m.appendReplacement(sb, Matcher.quoteReplacement(replacement));
+        }
+        m.appendTail(sb);
+        return sb.toString().trim();
     }
 
-    private static String normalizeSearchTitle(String title) {
-        if (title == null) return "";
-        String s = PARENS_CIRCLE_RE.matcher(title).replaceAll("").trim();
-        return s.length() > 100 ? s.substring(0, 100) : s;
-    }
-
-    private static String normalizeToken(String raw) {
+    static String sanitizeKeyword(String raw) {
         if (raw == null) return "";
-        return NON_WORD_RE.matcher(raw).replaceAll("").toLowerCase(Locale.ROOT);
+        String s = URL_UNSAFE_KEYWORD_RE.matcher(raw).replaceAll(" ");
+        return WHITESPACE_RE.matcher(s).replaceAll(" ").trim();
+    }
+
+    static String buildSearchKeyword(String title) {
+        String s = sanitizeKeyword(title);
+        if (s.length() <= MAX_SEARCH_KEYWORD_LEN) return s;
+        int end = MAX_SEARCH_KEYWORD_LEN;
+        if (Character.isHighSurrogate(s.charAt(end - 1))) end--;
+        return s.substring(0, end).trim();
+    }
+
+    static String normalizeExact(String raw) {
+        if (raw == null) return "";
+        String s = Normalizer.normalize(raw, Normalizer.Form.NFKC)
+                .replace('\u301c', '~')
+                .replace('\uff5e', '~');
+        return WHITESPACE_RE.matcher(s).replaceAll(" ").trim().toLowerCase(Locale.JAPAN);
+    }
+
+    static String normalizeLoose(String raw) {
+        if (raw == null) return "";
+        String s = Normalizer.normalize(raw, Normalizer.Form.NFKC);
+        return LOOSE_STRIP_RE.matcher(s).replaceAll("").toLowerCase(Locale.JAPAN);
     }
 
     private static String detectImageExtension(byte[] b) {

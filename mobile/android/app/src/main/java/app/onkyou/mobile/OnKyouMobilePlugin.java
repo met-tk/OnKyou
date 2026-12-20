@@ -73,11 +73,14 @@ public final class OnKyouMobilePlugin extends Plugin {
     private static final int REQ_POST_NOTIFICATIONS = 4103;
     private final ExecutorService io = Executors.newFixedThreadPool(4);
     private final ExecutorService syncIo = Executors.newSingleThreadExecutor();
-    private final ExecutorService updateIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateCheckIo = Executors.newSingleThreadExecutor();
+    private final ExecutorService updateDownloadIo = Executors.newCachedThreadPool();
     private final Object coverCacheLock = new Object();
     private final Object rediscoverLock = new Object();
     private volatile AtomicBoolean activeUpdateCancelled = new AtomicBoolean(false);
-    private final AtomicReference<Call> activeUpdateCall = new AtomicReference<>();
+    private final AtomicReference<Call> activeCheckCall = new AtomicReference<>();
+    private volatile AtomicReference<Call> activeDownloadCall = new AtomicReference<>();
+    private volatile long activeDownloadGen = 0L;
     private volatile AppUpdater.UpdateInfo activeUpdateInfo;
     private volatile File pendingInstallApk;
     private volatile boolean manualUpdateCheck;
@@ -109,7 +112,7 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     @Override public void load() {
         localStore = LocalLibraryStore.getInstance(getContext());
-        updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(getContext()));
+        updateCheckIo.execute(() -> AppUpdater.cleanupStaleUpdates(getContext()));
         PlaybackService.setSleepListener(this::emitPlayback);
         FloatingLyricsService.setStateListener(this::emitFloatingLyrics);
         if (FloatingLyricsService.isEnabled(getContext())) {
@@ -126,8 +129,11 @@ public final class OnKyouMobilePlugin extends Plugin {
         updateGeneration.incrementAndGet();
         AtomicBoolean prevCancelled = activeUpdateCancelled;
         if (prevCancelled != null) prevCancelled.set(true);
-        Call activeCall = activeUpdateCall.getAndSet(null);
-        if (activeCall != null) activeCall.cancel();
+        Call checkCall = activeCheckCall.getAndSet(null);
+        if (checkCall != null) checkCall.cancel();
+        AtomicReference<Call> dlCallRef = activeDownloadCall;
+        Call dlCall = dlCallRef != null ? dlCallRef.getAndSet(null) : null;
+        if (dlCall != null) dlCall.cancel();
         pendingInstallApk = null;
         PlaybackService.setSleepListener(null);
         FloatingLyricsService.setStateListener(null);
@@ -135,7 +141,8 @@ public final class OnKyouMobilePlugin extends Plugin {
         releaseController();
         io.shutdown();
         syncIo.shutdown();
-        updateIo.shutdownNow();
+        updateCheckIo.shutdownNow();
+        updateDownloadIo.shutdownNow();
         AppUpdater.cleanupStaleUpdates(getContext());
         super.handleOnDestroy();
     }
@@ -638,7 +645,7 @@ public final class OnKyouMobilePlugin extends Plugin {
         if ("checking".equals(updatePhase)) {
             // A manual request during the startup check should get its final result, including errors.
             if (!silent) manualUpdateCheck = true;
-            updateIo.execute(() -> call.resolve(buildUpdateStateJson()));
+            updateCheckIo.execute(() -> call.resolve(buildUpdateStateJson()));
             return;
         }
         if ("downloading".equals(updatePhase)
@@ -648,9 +655,9 @@ public final class OnKyouMobilePlugin extends Plugin {
         }
         manualUpdateCheck = !silent;
         emitUpdateState("checking", 0L, 0L, null, "");
-        updateIo.execute(() -> {
+        updateCheckIo.execute(() -> {
             try {
-                AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(BuildConfig.VERSION_NAME, activeUpdateCall);
+                AppUpdater.UpdateInfo found = AppUpdater.checkForUpdates(BuildConfig.VERSION_NAME, activeCheckCall);
                 AppUpdater.UpdateInfo previous = activeUpdateInfo;
                 if (found == null || previous == null || !found.assetUrl.equals(previous.assetUrl)
                         || found.assetSha256 == null || !found.assetSha256.equals(previous.assetSha256)) {
@@ -688,7 +695,11 @@ public final class OnKyouMobilePlugin extends Plugin {
         }
         final long gen = updateGeneration.incrementAndGet();
         final AtomicBoolean taskCancelled = new AtomicBoolean(false);
+        final AtomicReference<Call> taskCall = new AtomicReference<>();
+        final String subdir = "gen-" + gen;
         activeUpdateCancelled = taskCancelled;
+        activeDownloadCall = taskCall;
+        activeDownloadGen = gen;
         File verified = pendingInstallApk;
         if (verified != null && verified.isFile()) {
             emitUpdateState("installing", 0L, 0L, 100, "");
@@ -696,8 +707,8 @@ public final class OnKyouMobilePlugin extends Plugin {
             return;
         }
         pendingInstallApk = null;
-        emitUpdateState("downloading", 0L, target.assetSize, 0, "");
-        updateIo.execute(() -> {
+        emitUpdateState("downloading", 0L, target.assetSize, null, "");
+        updateDownloadIo.execute(() -> {
             if (gen != updateGeneration.get() || taskCancelled.get()) {
                 handler.post(() -> call.resolve(buildUpdateStateJson()));
                 return;
@@ -713,10 +724,15 @@ public final class OnKyouMobilePlugin extends Plugin {
                             }
                         },
                         taskCancelled,
-                        activeUpdateCall
+                        taskCall,
+                        null,
+                        AppUpdater.BUILT_IN_MIRRORS,
+                        AppUpdater.MIRRORHUB_LIST_URLS,
+                        AppUpdater.DEFAULT_DOWNLOAD_POLICY,
+                        subdir
                 );
                 if (gen != updateGeneration.get() || taskCancelled.get()) {
-                    AppUpdater.cleanupStaleUpdates(getContext());
+                    AppUpdater.cleanupUpdateSubdir(getContext(), subdir);
                     handler.post(() -> call.resolve(buildUpdateStateJson()));
                     return;
                 }
@@ -724,6 +740,7 @@ public final class OnKyouMobilePlugin extends Plugin {
                 handler.post(() -> launchApkInstallerOrRequestPerm(call, apk, gen, taskCancelled));
             } catch (Exception err) {
                 if (gen != updateGeneration.get()) {
+                    AppUpdater.cleanupUpdateSubdir(getContext(), subdir);
                     handler.post(() -> call.resolve(buildUpdateStateJson()));
                     return;
                 }
@@ -745,13 +762,18 @@ public final class OnKyouMobilePlugin extends Plugin {
             call.resolve(buildUpdateStateJson());
             return;
         }
+        final long prevGen = activeDownloadGen;
         updateGeneration.incrementAndGet();
         AtomicBoolean prevCancelled = activeUpdateCancelled;
         if (prevCancelled != null) prevCancelled.set(true);
-        Call activeCall = activeUpdateCall.getAndSet(null);
+        AtomicReference<Call> prevCallRef = activeDownloadCall;
+        Call activeCall = prevCallRef != null ? prevCallRef.getAndSet(null) : null;
         if (activeCall != null) activeCall.cancel();
         pendingInstallApk = null;
-        updateIo.execute(() -> AppUpdater.cleanupStaleUpdates(getContext()));
+        if (prevGen > 0L) {
+            final String staleSubdir = "gen-" + prevGen;
+            updateCheckIo.execute(() -> AppUpdater.cleanupUpdateSubdir(getContext(), staleSubdir));
+        }
         emitUpdateState(activeUpdateInfo != null ? "available" : "idle", 0L, 0L, null, "");
         call.resolve(buildUpdateStateJson());
     }

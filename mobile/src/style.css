@@ -476,8 +476,12 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .mobile-update-notes p { margin: 0; font-size: 12px; line-height: 1.65; color: var(--text); overflow-wrap: anywhere; }
 .mobile-update-progress { display: flex; flex-direction: column; gap: 6px; }
 .mobile-update-progress small { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.mobile-update-bar { width: 100%; height: 6px; border-radius: 999px; background: var(--raised); border: 1px solid var(--border); overflow: hidden; }
+.mobile-update-bar { position: relative; width: 100%; height: 6px; border-radius: 999px; background: var(--raised); border: 1px solid var(--border); overflow: hidden; }
 .mobile-update-bar > span { display: block; height: 100%; background: var(--accent); transition: width .15s ease-out; }
-.mobile-update-bar > span.is-indeterminate { opacity: .7; }
+.mobile-update-bar > span.is-indeterminate { position: absolute; top: 0; left: 0; width: 38% !important; opacity: .85; animation: mobileUpdateSlide 1.25s ease-in-out infinite; }
+@keyframes mobileUpdateSlide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(270%); }
+}
 .mobile-update-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding-top: 4px; }
 .mobile-update-secondary { display: flex; align-items: center; gap: 8px; }

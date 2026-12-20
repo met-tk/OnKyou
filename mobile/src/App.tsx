@@ -263,6 +263,9 @@ function App() {
   const [libraryFilter, setLibraryFilter] = useState<LibraryFilter>(null);
 
   const [work, setWork] = useState<MobileWork | null>(null);
+  const activeWorkIdRef = useRef<string | null>(null);
+  const workActionSeqRef = useRef(0);
+  activeWorkIdRef.current = work?.id ?? null;
   const [entries, setEntries] = useState<MobileEntry[]>([]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [playback, setPlayback] = useState<PlaybackState>(initialPlayback);
@@ -1189,54 +1192,91 @@ function App() {
 
   const saveWorkEdits = async () => {
     if (!work || librarySource !== 'local') return;
+    const targetWorkId = work.id;
+    const seq = ++workActionSeqRef.current;
     setWorkSyncing(true);
     setError('');
     try {
       const nextTitle = editTitle.trim();
       const prevTitle = (work.manualTitle || work.title || '').trim();
+      const nextRj = editRjId.trim();
+      const prevRj = (work.manualRjId || work.rjId || '').trim();
       const patch: {
         title?: string;
-        rjId: string;
+        rjId?: string;
         circle: string;
         cvs: string[];
         tags: string[];
         description: string;
       } = {
-        rjId: editRjId.trim(),
         circle: editCircle.trim(),
         cvs: editCvs.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
         tags: editTags.split(/[,，、]+/).map(s => s.trim()).filter(Boolean),
         description: editDesc.trim(),
       };
       if (nextTitle !== prevTitle) patch.title = nextTitle;
-      const res = await native.localUpdateWork({ workId: work.id, patch });
+      if (nextRj.toUpperCase() !== prevRj.toUpperCase()) patch.rjId = nextRj;
+      const res = await native.localUpdateWork({ workId: targetWorkId, patch });
       setLocalLibrary(res.library);
-      setWork(res.work);
-      syncEditorFields(res.work);
-      setWorkEditorOpen(false);
-    } catch (failure) { setError(errorMessage(failure)); }
-    finally { setWorkSyncing(false); }
+      if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
+        setWork(res.work);
+        syncEditorFields(res.work);
+        setWorkEditorOpen(false);
+      }
+    } catch (failure) {
+      if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
+        setError(errorMessage(failure));
+      }
+    } finally {
+      if (seq === workActionSeqRef.current) setWorkSyncing(false);
+    }
   };
 
   const syncSingleWork = async () => {
     if (!work || librarySource !== 'local') return;
+    const targetWorkId = work.id;
+    const seq = ++workActionSeqRef.current;
     setWorkSyncing(true);
     setError('');
     try {
       const nextRj = editRjId.trim();
       const currentRj = (work.manualRjId || work.rjId || '').trim();
+      const nextTitle = editTitle.trim();
+      const currentTitle = (work.manualTitle || work.title || '').trim();
+      const nextCircle = editCircle.trim();
+      const currentCircle = (work.circle || '').trim();
+      const patch: { rjId?: string; title?: string; circle?: string } = {};
       if (nextRj.toUpperCase() !== currentRj.toUpperCase()) {
-        const updated = await native.localUpdateWork({ workId: work.id, patch: { rjId: nextRj } });
-        setLocalLibrary(updated.library);
-        setWork(updated.work);
-        syncEditorFields(updated.work);
+        patch.rjId = nextRj;
       }
-      const res = await native.localSyncMetadata({ workId: work.id, force: true });
+      if (!nextRj) {
+        if (nextTitle !== currentTitle) patch.title = nextTitle;
+        if (nextCircle !== currentCircle) patch.circle = nextCircle;
+      }
+      if (Object.keys(patch).length > 0) {
+        const updated = await native.localUpdateWork({ workId: targetWorkId, patch });
+        setLocalLibrary(updated.library);
+        if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
+          setWork(updated.work);
+          if (patch.rjId !== undefined) setEditRjId(updated.work.manualRjId || updated.work.rjId || '');
+        }
+      }
+      const res = await native.localSyncMetadata({ workId: targetWorkId, force: true });
       setLocalLibrary(res.library);
-      setWork(res.work);
-      syncEditorFields(res.work);
-    } catch (failure) { setError(errorMessage(failure)); }
-    finally { setWorkSyncing(false); }
+      if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
+        setWork(res.work);
+        syncEditorFields(res.work);
+        if (res.work.metadataStatus === 'missing' || res.work.metadataStatus === 'failed') {
+          setError(res.work.metadataError || '未能从 DLsite 匹配到唯一作品');
+        }
+      }
+    } catch (failure) {
+      if (activeWorkIdRef.current === targetWorkId && seq === workActionSeqRef.current) {
+        setError(errorMessage(failure));
+      }
+    } finally {
+      if (seq === workActionSeqRef.current) setWorkSyncing(false);
+    }
   };
 
   const pickLocalWorkCover = async () => {
@@ -2182,13 +2222,14 @@ function App() {
                     <input type="text" value={editTags} onChange={e => setEditTags(e.target.value)} placeholder="标签（逗号分隔）" />
                     <textarea rows={3} value={editDesc} onChange={e => setEditDesc(e.target.value)} placeholder="作品简介" />
                     <div className="work-editor-actions">
-                      <button type="button" className="icon-chip-btn" aria-label="取消编辑" onClick={() => setWorkEditorOpen(false)}>
+                      <button type="button" className="icon-chip-btn" aria-label="取消编辑" disabled={workSyncing} onClick={() => setWorkEditorOpen(false)}>
                         <X size={17} />
                       </button>
                       <button type="button" className="icon-chip-btn active" aria-label="保存修改" disabled={workSyncing} onClick={() => void saveWorkEdits()}>
                         <Check size={17} />
                       </button>
                     </div>
+                    {error && <p className="error-box" role="alert">{error}</p>}
                   </div>
                 )}
               </div>
@@ -2204,7 +2245,7 @@ function App() {
                     <button type="button" role="tab" aria-selected={workTab === 'images'} className={workTab === 'images' ? 'selected' : ''} onClick={() => setWorkTab('images')}>图片 ({imageEntries.length})</button>
                   </div>
                 )}
-                {error && <p className="error-box" role="alert">{error}</p>}
+                {!workEditorOpen && error && <p className="error-box" role="alert">{error}</p>}
                 {entries.length ? (workTab === 'images' && imageEntries.length > 0 ? (
                   <div className="work-image-grid">
                     {imageEntries.map((item, idx) => (

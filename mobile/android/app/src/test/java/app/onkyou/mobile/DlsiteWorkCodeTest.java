@@ -321,9 +321,18 @@ public class DlsiteWorkCodeTest {
         assertEquals(0, recovered.getJSONArray("cvs").length());
         assertEquals(0, recovered.getJSONArray("tags").length());
         assertEquals("", recovered.getString("coverCacheFile"));
+        assertFalse("恢复时应删除旧的失效 dl_ 封面缓存", dlCover.exists());
         assertEquals("2026-01-01T00:00:00Z", recovered.getString("addedAt"));
         assertEquals("2026-02-01T00:00:00Z", recovered.getString("lastPlayedAt"));
         assertTrue(recovered.getBoolean("favorite"));
+
+        JSONObject oldWithManualTitle = new JSONObject(oldTruncated.toString())
+                .put("manualTitle", "用户手动标题")
+                .put("coverCacheFile", "");
+        JSONObject recoveredManualTitle = LocalLibraryStore.mergeScannedWork(scanned, oldWithManualTitle, coverDir);
+        assertEquals("RJ01669388", recoveredManualTitle.getString("rjId"));
+        assertEquals("用户手动标题", recoveredManualTitle.getString("title"));
+        assertEquals("local", recoveredManualTitle.getString("metadataStatus"));
 
         JSONObject oldWithCustomCover = new JSONObject(oldTruncated.toString())
                 .put("coverCacheFile", customCover.getName());
@@ -350,5 +359,231 @@ public class DlsiteWorkCodeTest {
         assertEquals("RJ382764", keptSixDigit.getString("rjId"));
         assertEquals("synced", keptSixDigit.getString("metadataStatus"));
         assertEquals("已同步六位标题", keptSixDigit.getString("title"));
+    }
+
+    @Test
+    public void parseFolderNameHandlesAgePrefixesFullWidthCvAndPreservesBrackets() {
+        LocalLibraryStore.ParsedFolderName r18 = LocalLibraryStore.parseFolderName(
+                "(R18)[悪女名鑑(常世常闇所々)][RJ01623073] 作品名 (CV. 声优A / 声优B)");
+        assertEquals("RJ01623073", r18.rjId);
+        assertEquals("悪女名鑑(常世常闇所々)", r18.circle);
+        assertEquals("作品名", r18.title);
+        assertEquals(Arrays.asList("声优A", "声优B"), r18.cvs);
+
+        LocalLibraryStore.ParsedFolderName allAge = LocalLibraryStore.parseFolderName(
+                "(全年龄)[Re：sound] 作品名（CV：声优甲）");
+        assertNull(allAge.rjId);
+        assertEquals("Re：sound", allAge.circle);
+        assertEquals("作品名", allAge.title);
+        assertEquals(Collections.singletonList("声优甲"), allAge.cvs);
+
+        LocalLibraryStore.ParsedFolderName bracketedTitle = LocalLibraryStore.parseFolderName("【雨声】森林的一天");
+        assertNull(bracketedTitle.rjId);
+        assertEquals("", bracketedTitle.circle);
+        assertEquals("【雨声】森林的一天", bracketedTitle.title);
+
+        assertEquals("works/[RJ01669388] 作品名", LocalLibraryStore.findNumberedAncestor("works/[RJ01669388] 作品名/本編"));
+        assertNull(LocalLibraryStore.findNumberedAncestor("works/[RJ01669388] 作品名"));
+    }
+
+    @Test
+    public void searchByTitleUsesDesktopUaDecodesEntitiesAndHandlesBracketsLongTitlesPunctuationAndSites() throws Exception {
+        File cacheFile = new File(tempFolder.getRoot(), "search_cache.json");
+        List<String> userAgents = new ArrayList<>();
+        List<String> cookies = new ArrayList<>();
+        List<String> requestedUrls = new ArrayList<>();
+
+        String longTitle = "【超長タイトルテスト】" + "あいうえおかきくけこ".repeat(11);
+        assertTrue(longTitle.length() > 110);
+
+        String maniaxJpHtml = "<li data-list_item_product_id=\"RJ01700001\">"
+                + "<dt class=\"work_name\"><a href=\"#\">【耳舐め】Bob&#039;s &amp; Alice&#x27;s 睡眠導入</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">テスト社团</a></dd></li>"
+                + "<li data-list_item_product_id=\"RJ01700002\">"
+                + "<dt class=\"work_name\"><a href=\"#\">" + longTitle + "</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">長文社</a></dd></li>"
+                + "<li data-list_item_product_id=\"RJ01700003\">"
+                + "<dt class=\"work_name\"><a href=\"#\">夜雨:秘密の部屋?</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">雨音堂</a></dd></li>"
+                + "<li data-list_item_product_id=\"RJ01700004\">"
+                + "<dt class=\"work_name\"><a href=\"#\">重複テスト作品</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">社团A</a></dd></li>"
+                + "<li data-list_item_product_id=\"RJ01700005\">"
+                + "<dt class=\"work_name\"><a href=\"#\">重複テスト作品</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">社团B</a></dd></li>";
+        String maniaxAnyLangHtml = "<li data-list_item_product_id=\"RJ01700006\">"
+                + "<dt class=\"work_name\"><a href=\"#\">【中文汉化】秘密耳语治愈夜</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">汉化社</a></dd></li>";
+        String homeHtml = "<li data-list_item_product_id=\"RJ01700007\">"
+                + "<dt class=\"work_name\"><a href=\"#\">全年齢向けやさしい睡眠音声</a></dt>"
+                + "<dd class=\"maker_name\"><a href=\"#\">癒し工房</a></dd></li>";
+
+        String jpBody = new JSONObject().put("search_result", maniaxJpHtml)
+                .put("page_info", new JSONObject().put("count", 5).put("last_indice", 30)).toString();
+        String anyBody = new JSONObject().put("search_result", maniaxAnyLangHtml)
+                .put("page_info", new JSONObject().put("count", 1).put("last_indice", 30)).toString();
+        String homeBody = new JSONObject().put("search_result", homeHtml)
+                .put("page_info", new JSONObject().put("count", 1).put("last_indice", 30)).toString();
+        String emptyBody = new JSONObject().put("search_result", "")
+                .put("page_info", new JSONObject().put("count", 0).put("last_indice", 30)).toString();
+
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            requestedUrls.add(url);
+            userAgents.add(String.valueOf(req.header("User-Agent")));
+            cookies.add(String.valueOf(req.header("Cookie")));
+            if (url.contains("/maniax/fsr/ajax/=/language/jp/")) {
+                if (url.contains("keyword/")) {
+                    if (url.contains("%E6%B1%89%E5%8C%96") || url.contains("%E5%85%A8%E5%B9%B4%E9%BD%A2")) {
+                        return jsonResponse(req, emptyBody);
+                    }
+                    return jsonResponse(req, jpBody);
+                }
+            }
+            if (url.contains("/maniax/fsr/ajax/=/keyword/")) {
+                if (url.contains("%E6%B1%89%E5%8C%96")) return jsonResponse(req, anyBody);
+                return jsonResponse(req, emptyBody);
+            }
+            if (url.contains("/home/fsr/ajax/=/keyword/")) {
+                if (url.contains("%E5%85%A8%E5%B9%B4%E9%BD%A2")) return jsonResponse(req, homeBody);
+                return jsonResponse(req, emptyBody);
+            }
+            return jsonResponse(req, emptyBody);
+        }).build();
+
+        DlsiteMetadataClient metadataClient = new DlsiteMetadataClient(cacheFile, client);
+
+        // 【...】前缀 + HTML 实体 &#039; / &#x27; / &amp;
+        assertEquals("RJ01700001", metadataClient.searchUniqueWorkCodeByTitle("【耳舐め】Bob's & Alice's 睡眠導入", "テスト社团", "zh_cn"));
+        // 超过 110 字长标题匹配
+        assertEquals("RJ01700002", metadataClient.searchUniqueWorkCodeByTitle(longTitle, "長文社", "zh_cn"));
+        // 全角/非法文件名符号归一化匹配
+        assertEquals("RJ01700003", metadataClient.searchUniqueWorkCodeByTitle("夜雨：秘密の部屋？", "雨音堂", "zh_cn"));
+        // 多候选同名不唯一时严格返回 null
+        assertNull(metadataClient.searchUniqueWorkCodeByTitle("重複テスト作品", "", "zh_cn"));
+        // 回退无 /language/jp/ 匹配中文标题
+        assertEquals("RJ01700006", metadataClient.searchUniqueWorkCodeByTitle("【中文汉化】秘密耳语治愈夜", "汉化社", "zh_cn"));
+        // 回退 home 全年龄站点
+        assertEquals("RJ01700007", metadataClient.searchUniqueWorkCodeByTitle("全年齢向けやさしい睡眠音声", "癒し工房", "zh_cn"));
+
+        assertFalse(userAgents.isEmpty());
+        for (String ua : userAgents) {
+            assertFalse("搜索请求不应使用 Android UA: " + ua, ua.contains("Android") || ua.contains("Mobile"));
+        }
+        for (String cookie : cookies) {
+            assertFalse("搜索请求不应发送中文 locale Cookie: " + cookie, cookie.contains("locale=zh-cn"));
+        }
+    }
+
+    @Test
+    public void syncWorkMetadataFallsBackToFolderNameAndAncestorsAndPersistsErrors() throws Exception {
+        File root = tempFolder.getRoot();
+        File stateFile = new File(root, "nested_library.json");
+        File coverDir = new File(root, "nested_covers");
+        File thumbDir = new File(root, "nested_thumbs");
+        File cacheFile = new File(root, "nested_dlsite_cache.json");
+
+        JSONObject workWithCodeAncestor = new JSONObject()
+                .put("id", "w_code")
+                .put("rootId", "r1")
+                .put("folderPath", "[社团][RJ01669388] 作品名/本編")
+                .put("folderName", "本編")
+                .put("title", "本編")
+                .put("manualTitle", "")
+                .put("rjId", JSONObject.NULL)
+                .put("manualRjId", "")
+                .put("circle", "")
+                .put("cvs", new JSONArray())
+                .put("tags", new JSONArray())
+                .put("description", "")
+                .put("makerId", "")
+                .put("seriesId", "")
+                .put("seriesName", "")
+                .put("releaseDate", "")
+                .put("ageCategory", "")
+                .put("coverEntryId", "")
+                .put("coverCacheFile", "")
+                .put("audioCount", 1)
+                .put("videoCount", 0)
+                .put("formats", new JSONArray().put("MP3"))
+                .put("addedAt", "2026-01-01T00:00:00Z")
+                .put("modifiedAt", "2026-01-01T00:00:00Z")
+                .put("lastPlayedAt", JSONObject.NULL)
+                .put("favorite", false)
+                .put("metadataStatus", "local")
+                .put("metadataError", "")
+                .put("entries", new JSONArray());
+
+        JSONObject workWithTitleAncestor = new JSONObject(workWithCodeAncestor.toString())
+                .put("id", "w_title")
+                .put("folderPath", "(R18)[社团A] 【耳舐め】测试音声作品（CV：甲）/本編")
+                .put("folderName", "本編")
+                .put("title", "本編");
+
+        JSONObject workMissing = new JSONObject(workWithCodeAncestor.toString())
+                .put("id", "w_miss")
+                .put("folderPath", "不存在的目录")
+                .put("folderName", "不存在的目录")
+                .put("title", "不存在的作品名");
+
+        JSONObject initialState = new JSONObject()
+                .put("revision", 1L)
+                .put("roots", new JSONArray())
+                .put("playlists", new JSONArray())
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", new JSONArray().put(workWithCodeAncestor).put(workWithTitleAncestor).put(workMissing));
+        writeText(stateFile, initialState.toString());
+
+        String p1Json = new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01669388")
+                .put("work_name", "从父目录编号同步成功")
+                .put("maker_name", "社团")).toString();
+        String p2Json = new JSONArray().put(new JSONObject()
+                .put("workno", "RJ01777777")
+                .put("work_name", "【耳舐め】测试音声作品")
+                .put("maker_name", "社团A")).toString();
+        String searchHit = new JSONObject()
+                .put("search_result", "<li data-list_item_product_id=\"RJ01777777\">"
+                        + "<dt class=\"work_name\"><a href=\"#\">【耳舐め】测试音声作品</a></dt>"
+                        + "<dd class=\"maker_name\"><a href=\"#\">社团A</a></dd></li>")
+                .put("page_info", new JSONObject().put("count", 1).put("last_indice", 30)).toString();
+        String searchEmpty = new JSONObject()
+                .put("search_result", "")
+                .put("page_info", new JSONObject().put("count", 0).put("last_indice", 30)).toString();
+
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String url = req.url().toString();
+            if (url.contains("product.json")) {
+                String workno = req.url().queryParameter("workno");
+                if ("RJ01669388".equals(workno)) return jsonResponse(req, p1Json);
+                if ("RJ01777777".equals(workno)) return jsonResponse(req, p2Json);
+                return jsonResponse(req, "[]");
+            }
+            if (url.contains("/fsr/ajax/")) {
+                if (url.contains("%E6%B5%8B%E8%AF%95%E9%9F%B3%E5%A3%B0")) return jsonResponse(req, searchHit);
+                return jsonResponse(req, searchEmpty);
+            }
+            return jsonResponse(req, "[]");
+        }).build();
+
+        LocalLibraryStore store = new LocalLibraryStore(
+                stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, client));
+
+        JSONObject resCode = store.syncWorkMetadata("w_code", true);
+        assertEquals("synced", resCode.getString("metadataStatus"));
+        assertEquals("RJ01669388", resCode.getString("rjId"));
+        assertEquals("从父目录编号同步成功", resCode.getString("title"));
+
+        JSONObject resTitle = store.syncWorkMetadata("w_title", true);
+        assertEquals("synced", resTitle.getString("metadataStatus"));
+        assertEquals("RJ01777777", resTitle.getString("rjId"));
+        assertEquals("【耳舐め】测试音声作品", resTitle.getString("title"));
+        assertEquals("社团A", resTitle.getString("circle"));
+
+        JSONObject resMiss = store.syncWorkMetadata("w_miss", true);
+        assertEquals("missing", resMiss.getString("metadataStatus"));
+        assertFalse(resMiss.getString("metadataError").isEmpty());
     }
 }
