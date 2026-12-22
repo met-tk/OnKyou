@@ -37,7 +37,6 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
-import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -282,7 +281,7 @@ public final class FloatingLyricsService extends Service {
     private WindowManager.LayoutParams windowParams;
     private LinearLayout rootView;
     private GradientDrawable panelBackground;
-    private HorizontalScrollView controlsScroll;
+    private LinearLayout controlsContainer;
     private ImageButton playPauseBtn;
     private ImageButton prevCueBtn;
     private ImageButton nextCueBtn;
@@ -576,22 +575,25 @@ public final class FloatingLyricsService extends Service {
         panelBackground.setCornerRadius(dp(16));
         rootView.setBackground(panelBackground);
 
-        controlsScroll = new HorizontalScrollView(this);
-        controlsScroll.setHorizontalScrollBarEnabled(false);
-        controlsScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
+        controlsContainer = new LinearLayout(this);
+        controlsContainer.setOrientation(LinearLayout.VERTICAL);
+        controlsContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams controlsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
         );
-        scrollLp.bottomMargin = dp(6);
-        rootView.addView(controlsScroll, scrollLp);
+        controlsLp.bottomMargin = dp(6);
+        rootView.addView(controlsContainer, controlsLp);
 
-        LinearLayout controlsRow = new LinearLayout(this);
-        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
-        controlsRow.setGravity(Gravity.CENTER_VERTICAL);
-        controlsScroll.addView(controlsRow);
+        LinearLayout transportRow = new LinearLayout(this);
+        transportRow.setOrientation(LinearLayout.HORIZONTAL);
+        transportRow.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
+        controlsContainer.addView(transportRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
 
-        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_PREV_TRACK, "上一首", v -> {
+        transportRow.addView(makeToolButton(VectorIconDrawable.ICON_PREV_TRACK, "上一首", v -> {
             if (mediaController != null) mediaController.seekToPreviousMediaItem();
             scheduleToolbarAutoHide();
         }));
@@ -610,52 +612,60 @@ public final class FloatingLyricsService extends Service {
             }
             scheduleToolbarAutoHide();
         });
-        controlsRow.addView(playPauseBtn);
+        transportRow.addView(playPauseBtn);
 
-        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_NEXT_TRACK, "下一首", v -> {
+        transportRow.addView(makeToolButton(VectorIconDrawable.ICON_NEXT_TRACK, "下一首", v -> {
             if (mediaController != null) mediaController.seekToNextMediaItem();
             scheduleToolbarAutoHide();
         }));
 
-        controlsRow.addView(makeBarDivider());
+        transportRow.addView(makeBarDivider());
 
         prevCueBtn = makeToolButton(VectorIconDrawable.ICON_PREV_CUE, "后退到上一句", v -> {
             stepCue(-1);
             scheduleToolbarAutoHide();
         });
-        controlsRow.addView(prevCueBtn);
+        transportRow.addView(prevCueBtn);
 
         nextCueBtn = makeToolButton(VectorIconDrawable.ICON_NEXT_CUE, "前进到下一句", v -> {
             stepCue(1);
             scheduleToolbarAutoHide();
         });
-        controlsRow.addView(nextCueBtn);
+        transportRow.addView(nextCueBtn);
 
-        controlsRow.addView(makeBarDivider());
+        LinearLayout toolsRow = new LinearLayout(this);
+        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
+        toolsRow.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams toolsRowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        toolsRowLp.topMargin = dp(5);
+        controlsContainer.addView(toolsRow, toolsRowLp);
 
-        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_MINUS, "减小字号", v -> {
+        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_MINUS, "减小字号", v -> {
             adjustFontSize(-2);
             scheduleToolbarAutoHide();
         }));
-        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_PLUS, "增大字号", v -> {
+        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_PLUS, "增大字号", v -> {
             adjustFontSize(2);
             scheduleToolbarAutoHide();
         }));
 
         paletteIcon = new VectorIconDrawable(this, VectorIconDrawable.ICON_PALETTE, PALETTE_ACCENT[paletteIndex]);
-        controlsRow.addView(makeToolButton(paletteIcon, "切换配色", v -> {
+        toolsRow.addView(makeToolButton(paletteIcon, "切换配色", v -> {
             cyclePalette();
             scheduleToolbarAutoHide();
         }));
 
-        controlsRow.addView(makeBarDivider());
+        toolsRow.addView(makeBarDivider());
 
-        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_LOCK, "锁定桌面歌词", v -> {
+        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_LOCK, "锁定桌面歌词", v -> {
             prefs(this).edit().putBoolean(KEY_LOCKED, true).apply();
             applyLockedState(true, true);
             notifyStateChanged();
         }));
-        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_CLOSE, "关闭桌面歌词", v -> {
+        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_CLOSE, "关闭桌面歌词", v -> {
             prefs(this).edit().putBoolean(KEY_ENABLED, false).putBoolean(KEY_LOCKED, false).apply();
             notifyStateChanged();
             stopSelf();
@@ -725,9 +735,9 @@ public final class FloatingLyricsService extends Service {
         btn.setBackground(bg);
         btn.setOnClickListener(listener);
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(29), dp(29));
-        lp.leftMargin = dp(1);
-        lp.rightMargin = dp(1);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        lp.leftMargin = dp(2);
+        lp.rightMargin = dp(2);
         btn.setLayoutParams(lp);
         return btn;
     }
@@ -735,9 +745,9 @@ public final class FloatingLyricsService extends Service {
     private View makeBarDivider() {
         View divider = new View(this);
         divider.setBackgroundColor(0x2EFFFFFF);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(14));
-        lp.leftMargin = dp(3);
-        lp.rightMargin = dp(3);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(16));
+        lp.leftMargin = dp(5);
+        lp.rightMargin = dp(5);
         divider.setLayoutParams(lp);
         return divider;
     }
@@ -872,12 +882,12 @@ public final class FloatingLyricsService extends Service {
                 panelBackground.setStroke(dp(1), 0x38FFFFFF);
             }
         }
-        if (controlsScroll != null) {
+        if (controlsContainer != null) {
             if (nextLocked) {
                 handler.removeCallbacks(autoHideToolbar);
-                controlsScroll.setVisibility(View.GONE);
+                controlsContainer.setVisibility(View.GONE);
             } else {
-                controlsScroll.setVisibility(toolbarExpanded ? View.VISIBLE : View.GONE);
+                controlsContainer.setVisibility(toolbarExpanded ? View.VISIBLE : View.GONE);
                 if (toolbarExpanded) scheduleToolbarAutoHide();
             }
         }
@@ -901,8 +911,8 @@ public final class FloatingLyricsService extends Service {
 
     private void setToolbarExpanded(boolean expanded) {
         this.toolbarExpanded = expanded;
-        if (controlsScroll != null && !locked) {
-            controlsScroll.setVisibility(expanded ? View.VISIBLE : View.GONE);
+        if (controlsContainer != null && !locked) {
+            controlsContainer.setVisibility(expanded ? View.VISIBLE : View.GONE);
         }
         if (expanded && !locked) {
             scheduleToolbarAutoHide();

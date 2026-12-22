@@ -13,7 +13,7 @@ const {
   compileWorkName,
   applyFolderOperation,
 } = require('../desktop/renamer.cjs');
-const { encodePngInIco, applyFolderIcon } = require('../desktop/folder-icon.cjs');
+const { encodePngInIco, applyFolderIcon, inspectFolderIconState } = require('../desktop/folder-icon.cjs');
 const { LibraryStore } = require('../desktop/library.cjs');
 
 const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64');
@@ -285,4 +285,217 @@ test('整理与图标引擎拦截符号链接穿透、非法局部配置并同�
   assert.ok(persistedWork);
   assert.equal(path.basename(persistedWork.path), '[RJ666111] persisted');
   assert.equal(persistedWork.favorite, true);
+});
+
+test('图标指纹与存在性校验支持增量跳过、变更重绘、强制重建、LINK 预览修复与批量合并写盘', async t => {
+  const { dir, root, dataDir, write } = await renamerFixture(t);
+  await write('RJ100001/01.mp3', 'a1');
+  await write('RJ100001/cover.png', PNG_1X1);
+  await write('RJ100002/01.mp3', 'a2');
+  await write('RJ100002/cover.png', PNG_1X1);
+
+  let iconBuildCalls = 0;
+  let attrCalls = 0;
+  const countedStore = new LibraryStore(dataDir, {
+    setWinAttributes: async () => { attrCalls++; },
+    createSquareIconPng: async () => { iconBuildCalls++; return PNG_1X1; },
+  });
+  await countedStore.init();
+  await countedStore.addRoot(root);
+  await countedStore.saveSettings({
+    organizer: {
+      mode: 'RENAME',
+      template: '[rjcode]',
+      makeFolderIcon: true,
+      removeJpgFile: true,
+    },
+  });
+
+  let persistCalls = 0;
+  const origPersist = countedStore.persist.bind(countedStore);
+  countedStore.persist = async (...args) => {
+    persistCalls++;
+    return origPersist(...args);
+  };
+
+  // 1. 首次批量整理：2 部作品均需改名（即时落盘 2 次防状态撕裂）并生成图标（合并落盘 1 次）
+  const firstPreview = await countedStore.previewOrganize();
+  assert.equal(firstPreview.every(item => item.status === 'ready' && item.willRename && item.willWriteIcon), true);
+  const firstRes = await countedStore.batchOrganize();
+  assert.equal(firstRes.renamed, 2);
+  assert.equal(firstRes.iconWritten, 2);
+  assert.equal(firstRes.skipped, 0);
+  assert.equal(iconBuildCalls, 2);
+  assert.equal(attrCalls, 2);
+  assert.equal(persistCalls, 3);
+
+  // 2. 二次预览与批量整理：指纹匹配且文件存在，全部跳过且零写盘、零重绘、零 attrib
+  const secondPreview = await countedStore.previewOrganize();
+  assert.equal(secondPreview.every(item => item.status === 'unchanged' && !item.willWriteIcon && !item.willRename), true);
+  const secondRes = await countedStore.batchOrganize();
+  assert.equal(secondRes.iconWritten, 0);
+  assert.equal(secondRes.skipped, 2);
+  assert.equal(iconBuildCalls, 2);
+  assert.equal(attrCalls, 2);
+  assert.equal(persistCalls, 3);
+
+  // 3. 重新扫描与重启后仍保留指纹，依然跳过
+  await countedStore.rescan();
+  const afterRescanPreview = await countedStore.previewOrganize();
+  assert.equal(afterRescanPreview.every(item => item.status === 'unchanged'), true);
+  assert.equal(await inspectFolderIconState({ workDir: path.join(root, '[RJ100001]'), workno: 'RJ100001', removeJpgFile: true }).then(s => s.exists), true);
+
+  // 4. 删除 desktop.ini 后仅重建缺失的那 1 部
+  await fs.rm(path.join(root, '[RJ100001]', 'desktop.ini'), { force: true });
+  const missingIniPreview = await countedStore.previewOrganize();
+  assert.equal(missingIniPreview.find(i => i.rjId === 'RJ100001').status, 'ready');
+  assert.equal(missingIniPreview.find(i => i.rjId === 'RJ100002').status, 'unchanged');
+  persistCalls = 0;
+  const repairRes = await countedStore.batchOrganize();
+  assert.equal(repairRes.iconWritten, 1);
+  assert.equal(repairRes.skipped, 1);
+  assert.equal(iconBuildCalls, 3);
+  assert.equal(persistCalls, 1);
+
+  // 5. 切换 removeJpgFile 为 false（需保留 cover.jpg）会触发重绘并补写 cover.jpg，且 2 部合并为 1 次 persist
+  await countedStore.saveSettings({ organizer: { removeJpgFile: false } });
+  const jpgPreview = await countedStore.previewOrganize();
+  assert.equal(jpgPreview.every(item => item.status === 'ready' && item.willWriteIcon), true);
+  persistCalls = 0;
+  const jpgRes = await countedStore.batchOrganize();
+  assert.equal(jpgRes.iconWritten, 2);
+  assert.equal(persistCalls, 1);
+  assert.ok(await fs.stat(path.join(root, '[RJ100001]', 'cover.jpg')));
+
+  // 5b. 若 cover.jpg 损坏为 0 字节，重绘应自动修复而非永久卡在 ready
+  await fs.writeFile(path.join(root, '[RJ100001]', 'cover.jpg'), Buffer.alloc(0));
+  const brokenJpgPreview = await countedStore.previewOrganize([countedStore.state.works.find(w => w.rjId === 'RJ100001').id]);
+  assert.equal(brokenJpgPreview[0].status, 'ready');
+  await countedStore.organizeWork(brokenJpgPreview[0].workId);
+  assert.ok((await fs.stat(path.join(root, '[RJ100001]', 'cover.jpg'))).size > 0);
+  const healedPreview = await countedStore.previewOrganize([brokenJpgPreview[0].workId]);
+  assert.equal(healedPreview[0].status, 'unchanged');
+
+  // 6. forceIcon 会忽略指纹强制重绘
+  const forcedPreview = await countedStore.previewOrganize(null, { forceIcon: true });
+  assert.equal(forcedPreview.every(item => item.status === 'ready' && item.willWriteIcon), true);
+  const forcedRes = await countedStore.batchOrganize(null, { forceIcon: true });
+  assert.equal(forcedRes.iconWritten, 2);
+
+  // 7. 显式更换封面（setCover）后即使磁盘旧图标仍在，也会失效签名并触发重绘
+  const coverSource = path.join(dir, 'manual-cover.png');
+  await fs.writeFile(coverSource, PNG_1X1);
+  const targetWork = countedStore.getLibrary().works.find(w => w.rjId === 'RJ100002');
+  await countedStore.setCover(targetWork.id, coverSource);
+  const changedCoverPreview = await countedStore.previewOrganize([targetWork.id]);
+  assert.equal(changedCoverPreview[0].status, 'ready');
+  assert.equal(changedCoverPreview[0].willWriteIcon, true);
+  const changedCoverRes = await countedStore.organizeWork(targetWork.id);
+  assert.equal(changedCoverRes.iconWritten, true);
+
+  // 8. 存量老库（已有有效图标但无 _folderIconSig 字段）首次预览直接跳过，执行时静默补记签名
+  const legacyWork = countedStore.state.works.find(w => w.rjId === 'RJ100001');
+  delete legacyWork._folderIconSig;
+  const legacyPreview = await countedStore.previewOrganize([legacyWork.id]);
+  assert.equal(legacyPreview[0].status, 'unchanged');
+  const prevBuildCalls = iconBuildCalls;
+  persistCalls = 0;
+  const legacyRes = await countedStore.batchOrganize([legacyWork.id]);
+  assert.equal(legacyRes.iconWritten, 0);
+  assert.equal(legacyRes.skipped, 1);
+  assert.equal(iconBuildCalls, prevBuildCalls);
+  assert.equal(persistCalls, 1);
+  assert.ok(typeof legacyWork._folderIconSig === 'string' && legacyWork._folderIconSig.startsWith('v1|RJ100001|'));
+
+  // 9. LINK 模式已创建联接且图标最新时，预览应判定为 unchanged
+  const linkRoot = path.join(dir, 'link-out');
+  await countedStore.saveSettings({
+    organizer: {
+      mode: 'LINK',
+      moveRoot: linkRoot,
+      moveTemplate: '[rjcode]',
+      removeJpgFile: false,
+    },
+  });
+  await countedStore.organizeWork(legacyWork.id);
+  const relinkPreview = await countedStore.previewOrganize([legacyWork.id]);
+  assert.equal(relinkPreview[0].status, 'unchanged');
+  assert.equal(relinkPreview[0].willRename, false);
+  assert.equal(relinkPreview[0].willWriteIcon, false);
+
+  // 10. LINK 目标位置若为同名普通目录（非符号链接），预览应判定为 conflict
+  const plainLinkConflictRoot = path.join(dir, 'plain-link-conflict');
+  await fs.mkdir(path.join(plainLinkConflictRoot, '[RJ100001]', '[RJ100001]'), { recursive: true });
+  await countedStore.saveSettings({
+    organizer: {
+      mode: 'LINK',
+      moveRoot: plainLinkConflictRoot,
+      moveTemplate: '[rjcode]',
+      removeJpgFile: false,
+    },
+  });
+  const plainConflictPreview = await countedStore.previewOrganize([legacyWork.id]);
+  assert.equal(plainConflictPreview[0].status, 'conflict');
+});
+
+test('batchSyncMetadata 记住未匹配无编号作品并复用已有远端封面避免重复请求', async t => {
+  const { root, dataDir, write } = await renamerFixture(t);
+  await write('不存在的冷门本地作品/01.mp3', 'a1');
+  await write('RJ200002/01.mp3', 'a2');
+
+  let searchCalls = 0;
+  let coverFetchCalls = 0;
+  const store = new LibraryStore(dataDir, {
+    setWinAttributes: async () => {},
+    fetch: async (url) => {
+      const href = String(url);
+      if (href.includes('/fsr/ajax/')) {
+        searchCalls++;
+        return new Response(JSON.stringify({ search_result: '', page_info: { count: 0, last_indice: 30 } }), { status: 200 });
+      }
+      if (href.includes('product.json')) {
+        return new Response(JSON.stringify([{
+          workno: 'RJ200002',
+          work_name: '缓存封面测试',
+          maker_name: '社团',
+          image_main: { url: 'https://www.dlsite.com/images/RJ200002_main.png' },
+        }]), { status: 200 });
+      }
+      if (href.endsWith('.png')) {
+        coverFetchCalls++;
+        return new Response(PNG_1X1, { status: 200, headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('', { status: 404 });
+    },
+  });
+  await store.init();
+  await store.addRoot(root);
+  await store.saveSettings({ organizer: { scraperSleepIntervalMs: 0, scraperLocale: 'ja_jp' } });
+
+  const first = await store.batchSyncMetadata();
+  assert.equal(first.matched, 1);
+  assert.equal(first.skipped, 1);
+  assert.equal(searchCalls, 1);
+  assert.equal(coverFetchCalls, 1);
+
+  // 第二次批量：未匹配作品在相同语言和目录名下不再发搜索请求
+  const second = await store.batchSyncMetadata();
+  assert.equal(second.matched, 0);
+  assert.equal(second.skipped, 2);
+  assert.equal(searchCalls, 1);
+
+  // 对已匹配作品再执行一次 syncMetadata（非 forceRefresh）应复用已下载封面，不重复拉图
+  const matchedWork = store.getLibrary().works.find(w => w.rjId === 'RJ200002');
+  await store.syncMetadata(matchedWork.id, null, { useCache: true });
+  assert.equal(coverFetchCalls, 1);
+
+  // 切换抓取语言后，此前未匹配的无编号作品会重新尝试搜索
+  await store.saveSettings({ organizer: { scraperLocale: 'zh_cn' } });
+  await store.batchSyncMetadata();
+  assert.equal(searchCalls, 2);
+
+  // 清空元数据缓存也会重置未匹配记忆，允许重新搜索
+  await store.clearMetadataCache();
+  await store.batchSyncMetadata();
+  assert.equal(searchCalls, 3);
 });

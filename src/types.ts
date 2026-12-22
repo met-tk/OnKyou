@@ -298,9 +298,9 @@ export interface LibraryAPI {
   syncMetadata(id: string, options?: { forceRefresh?: boolean; locale?: ScraperLocale }): Promise<Work>;
   batchSyncMetadata(): Promise<BatchSyncResult>;
   onBatchSyncProgress(callback: (progress: BatchSyncProgress) => void): () => void;
-  previewOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean }): Promise<OrganizePreviewItem[]>;
-  organizeWork?(id: string, options?: { rename?: boolean; folderIcon?: boolean }): Promise<OrganizeResult>;
-  batchOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean }): Promise<BatchOrganizeResult>;
+  previewOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean; forceIcon?: boolean }): Promise<OrganizePreviewItem[]>;
+  organizeWork?(id: string, options?: { rename?: boolean; folderIcon?: boolean; forceIcon?: boolean }): Promise<OrganizeResult>;
+  batchOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean; forceIcon?: boolean }): Promise<BatchOrganizeResult>;
   getDuplicates?(): Promise<DuplicateReport>;
   previewDuplicateResolution?(keepId: string, sourceId: string): Promise<DuplicatePairPreview>;
   resolveDuplicate?(payload: ResolveDuplicatePayload): Promise<ResolveDuplicateResult>;

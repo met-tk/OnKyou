@@ -19,6 +19,7 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
   const [items, setItems] = useState<OrganizePreviewItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [executing, setExecuting] = useState(false);
+  const [forceIcon, setForceIcon] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -30,13 +31,14 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
       setLoading(false);
       return;
     }
-    void api.previewOrganize(workIds)
+    void api.previewOrganize(workIds, forceIcon ? { forceIcon: true } : undefined)
       .then(list => { if (active) { setItems(list); setLoading(false); } })
       .catch(err => { if (active) { setError(formatIpcError(err)); setLoading(false); } });
     return () => { active = false; };
-  }, [api, workIds]);
+  }, [api, workIds, forceIcon]);
 
   const readyItems = items.filter(item => item.status === 'ready');
+  const unchangedCount = items.filter(item => item.status === 'unchanged').length;
   const conflictCount = items.filter(item => item.status === 'conflict').length;
   const skipCount = items.filter(item => item.status === 'skip').length;
 
@@ -45,18 +47,19 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
     setExecuting(true);
     setError('');
     try {
+      const runOptions = forceIcon ? { forceIcon: true } : undefined;
       if (activePlayingWorkId && readyItems.some(item => item.workId === activePlayingWorkId && item.willRename)) {
         stopPlayback();
       }
       if (workIds && workIds.length === 1 && api.organizeWork) {
-        const res: OrganizeResult = await api.organizeWork(workIds[0]);
+        const res: OrganizeResult = await api.organizeWork(workIds[0], runOptions);
         const msg = [
           res.renamed ? '已重命名/移动目录' : res.linked ? '已创建目录联接' : '',
           res.iconWritten ? '已写入文件夹图标' : '',
         ].filter(Boolean).join('，') || '目录无需变更';
         await onDone({ [res.previousId]: res.work.id }, msg);
       } else if (api.batchOrganize) {
-        const res: BatchOrganizeResult = await api.batchOrganize(workIds);
+        const res: BatchOrganizeResult = await api.batchOrganize(workIds, runOptions);
         const msg = `整理完成：重命名/移动 ${res.renamed} · 联接 ${res.linked} · 图标 ${res.iconWritten} · 跳过 ${res.skipped} · 失败 ${res.failed}`;
         await onDone(res.idMap, msg);
       }
@@ -76,7 +79,7 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
           <span className="playlist-dialog-icon"><FolderSync size={20} /></span>
           <div>
             <h2 id="organize-dialog-title">{workIds?.length === 1 ? '整理文件夹与封面' : '批量整理文件夹与封面'}</h2>
-            <p>可变更 {readyItems.length} 项 · 冲突 {conflictCount} · 跳过 {skipCount}</p>
+            <p>{loading ? '正在计算整理预览…' : `可变更 ${readyItems.length} 项 · 无需变更 ${unchangedCount} · 冲突 ${conflictCount} · 跳过 ${skipCount}`}</p>
           </div>
           {conflictCount > 0 && duplicateCount > 0 && onOpenDuplicates && (
             <button
@@ -90,6 +93,17 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
               <Copy size={17} />
             </button>
           )}
+          <button
+            type="button"
+            className={`icon-button${forceIcon ? ' active' : ''}`}
+            aria-label="强制重绘全部图标"
+            aria-pressed={forceIcon}
+            title="强制重绘全部图标"
+            onClick={() => setForceIcon(prev => !prev)}
+            disabled={executing || loading}
+          >
+            <RefreshCw size={16} />
+          </button>
           <button type="button" className="icon-button" aria-label="关闭" onClick={onClose} disabled={executing}><X size={19} /></button>
         </header>
 

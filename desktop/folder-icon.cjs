@@ -101,15 +101,74 @@ async function ensureNotSymlinkFile(filePath) {
   }
 }
 
-async function applyFolderIcon({ workDir, workno, coverBytes, removeJpgFile = true, createSquarePng, setWinAttributes }) {
+function folderIconName(workno) {
   const code = String(workno || '').trim().toUpperCase();
-  if (!WORKNO_RE.test(code)) {
+  return WORKNO_RE.test(code) ? `@folder-icon-${code}.ico` : null;
+}
+
+async function statPlainFile(filePath) {
+  const stat = await fsp.lstat(filePath).catch(err => (err && err.code === 'ENOENT' ? null : Promise.reject(err)));
+  if (!stat || stat.isSymbolicLink() || !stat.isFile()) return null;
+  return stat;
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+async function inspectFolderIconState({ workDir, workno, removeJpgFile = true }) {
+  const iconName = folderIconName(workno);
+  if (!iconName) return { exists: false, iconName: null, iconPath: null, iniPath: null };
+  const resolvedDir = path.resolve(workDir);
+  const iconPath = path.join(resolvedDir, iconName);
+  const iniPath = path.join(resolvedDir, 'desktop.ini');
+  const jpgPath = path.join(resolvedDir, 'cover.jpg');
+
+  try {
+    await ensureDirectoryPlain(resolvedDir);
+  } catch {
+    return { exists: false, iconName, iconPath, iniPath };
+  }
+
+  const [iconStat, iniStat, jpgStat] = await Promise.all([
+    statPlainFile(iconPath).catch(() => null),
+    statPlainFile(iniPath).catch(() => null),
+    removeJpgFile ? Promise.resolve(null) : statPlainFile(jpgPath).catch(() => null),
+  ]);
+  if (!iconStat || iconStat.size <= 22 || !iniStat || iniStat.size <= 0 || iniStat.size > 16384) {
+    return { exists: false, iconName, iconPath, iniPath };
+  }
+  if (!removeJpgFile && (!jpgStat || jpgStat.size <= 0)) {
+    return { exists: false, iconName, iconPath, iniPath };
+  }
+
+  const rawIni = await fsp.readFile(iniPath, 'utf8').catch(() => '');
+  const iniLines = rawIni.replace(/^\uFEFF/, '').split(/\r?\n/);
+  const targetResource = new RegExp(`^IconResource="${escapeRegExp(iconName)}",0\\s*$`, 'i');
+  let inShellSection = false;
+  let hasResource = false;
+  for (const line of iniLines) {
+    const trimmed = line.trim();
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      inShellSection = /^\[\.ShellClassInfo\]$/i.test(trimmed);
+      continue;
+    }
+    if (inShellSection && targetResource.test(trimmed)) {
+      hasResource = true;
+      break;
+    }
+  }
+  return { exists: hasResource, iconName, iconPath, iniPath };
+}
+
+async function applyFolderIcon({ workDir, workno, coverBytes, removeJpgFile = true, createSquarePng, setWinAttributes }) {
+  const iconName = folderIconName(workno);
+  if (!iconName) {
     throw new Error('文件夹图标生成需要有效的 RJ/BJ/VJ 编号。');
   }
   const resolvedDir = path.resolve(workDir);
   await ensureDirectoryPlain(resolvedDir);
 
-  const iconName = `@folder-icon-${code}.ico`;
   const iconPath = path.join(resolvedDir, iconName);
   const iniPath = path.join(resolvedDir, 'desktop.ini');
   const jpgPath = path.join(resolvedDir, 'cover.jpg');
@@ -124,8 +183,11 @@ async function applyFolderIcon({ workDir, workno, coverBytes, removeJpgFile = tr
   await clearHiddenSystemIfExists(iniPath);
 
   await fsp.writeFile(iconPath, icoBuffer);
-  if (!removeJpgFile && !fs.existsSync(jpgPath)) {
-    await fsp.writeFile(jpgPath, coverBytes);
+  if (!removeJpgFile) {
+    const existingJpg = await statPlainFile(jpgPath).catch(() => null);
+    if (!existingJpg || existingJpg.size === 0) {
+      await fsp.writeFile(jpgPath, coverBytes);
+    }
   }
 
   const iniContent = [
@@ -151,5 +213,6 @@ async function applyFolderIcon({ workDir, workno, coverBytes, removeJpgFile = tr
 module.exports = {
   encodePngInIco,
   makeSquareIconBuffer,
+  inspectFolderIconState,
   applyFolderIcon,
 };

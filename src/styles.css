@@ -453,7 +453,7 @@ input[type='range']:disabled { opacity: .4; cursor: default; }
 .organize-preview-list { display: flex; flex-direction: column; gap: 8px; max-height: 360px; overflow: auto; }
 .organize-preview-item { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--rail); }
 .organize-preview-item.is-conflict { border-color: var(--danger); }
-.organize-preview-item.is-skip { opacity: .65; }
+.organize-preview-item.is-skip, .organize-preview-item.is-unchanged { opacity: .65; }
 .organize-preview-top { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
 .organize-preview-top strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .organize-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--line); font-size: 10px; color: var(--muted); }
