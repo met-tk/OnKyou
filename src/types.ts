@@ -108,6 +108,8 @@ export interface Settings {
   libraryZoom: number;
   backgroundSync?: boolean;
   lanHost?: string;
+  remoteShutdownEnabled?: boolean;
+  remoteShutdownDelaySec?: number;
   autoCheckUpdates?: boolean;
   ignoredUpdateVersion?: string;
   ignoredDuplicateRjIds?: string[];
@@ -163,8 +165,18 @@ export interface SubtitleContent {
 }
 export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; settings: Settings; warnings: string[] }
 export interface LanHost { name: string; address: string }
+export interface RemotePowerStatus {
+  supported: boolean;
+  enabled: boolean;
+  delaySec: number;
+  pending: boolean;
+  requestedAt: string | null;
+  scheduledAt: string | null;
+  remainingSec: number;
+  requestedBy: string | null;
+}
 export interface LanStatus { active: boolean; host: string | null; mode?: 'auto' | 'fixed'; port: number | null; fingerprint: string | null; deviceCount: number; waitingForNetwork?: boolean }
-export interface BackgroundSyncStatus { enabled: boolean; openAtLogin: boolean; preferredHost: string; daemonRunning?: boolean; active: boolean; lanStatus: LanStatus; lastError: string }
+export interface BackgroundSyncStatus { enabled: boolean; openAtLogin: boolean; preferredHost: string; daemonRunning?: boolean; active: boolean; lanStatus: LanStatus; powerStatus?: RemotePowerStatus; lastError: string }
 export interface LanPairing { url: string; code: string; expiresAt: string | number }
 export interface LanDevice { id: string; name: string; pairedAt: string }
 export interface BatchSyncProgress { processed: number; total: number; matched: number; skipped: number; failed: number }
@@ -282,6 +294,7 @@ export interface LibraryAPI {
   createLanPairing(): Promise<LanPairing>;
   listLanDevices(): Promise<LanDevice[]>;
   revokeLanDevice(id: string): Promise<LanDevice[]>;
+  cancelRemoteShutdown?(): Promise<BackgroundSyncStatus>;
   addRoot(path?: string): Promise<Library | null>;
   rescan(): Promise<Library>;
   removeRoot(id: string): Promise<Library>;

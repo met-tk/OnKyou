@@ -74,6 +74,22 @@ export interface QueueItemSummary {
   artist: string;
 }
 
+export type RemoteShutdownPhase = 'idle' | 'sending' | 'scheduled' | 'cancelled' | 'error';
+
+export interface RemotePowerStatus {
+  paired: boolean;
+  reachable: boolean;
+  supported: boolean;
+  enabled: boolean;
+  delaySec: number;
+  pending: boolean;
+  remainingSec: number;
+  cancelled?: boolean;
+  scheduledAt: string | null;
+  requestedBy: string | null;
+  error: string;
+}
+
 export interface PlaybackState {
   workId: string | null;
   entryId: string | null;
@@ -94,6 +110,10 @@ export interface PlaybackState {
   queue?: QueueItemSummary[];
   sleepMode?: 'off' | 'timer' | 'track';
   sleepRemainingMs?: number;
+  sleepShutdownPc?: boolean;
+  remoteShutdownPhase?: RemoteShutdownPhase;
+  remoteShutdownRemainingSec?: number;
+  remoteShutdownMessage?: string;
 }
 
 export interface QueueTrack {
@@ -211,7 +231,10 @@ interface NativeApi {
   openExternalUrl(options: { url: string }): Promise<void>;
   minimize(): Promise<void>;
   control(options: { action: 'play' | 'pause' | 'next' | 'previous' | 'seek' | 'speed' | 'retry' | 'repeat' | 'shuffle' | 'jump' | 'showVideo' | 'closeVideo'; value?: number }): Promise<void>;
-  setSleep(options: { mode: 'off' | 'timer' | 'track'; minutes?: number }): Promise<void>;
+  setSleep(options: { mode: 'off' | 'timer' | 'track'; minutes?: number; shutdownPc?: boolean }): Promise<void>;
+  setSleepShutdown(options: { enabled: boolean }): Promise<void>;
+  getRemotePowerStatus(): Promise<RemotePowerStatus>;
+  cancelRemoteShutdown(): Promise<RemotePowerStatus>;
   getPlayback(): Promise<PlaybackState>;
   getFloatingLyricsState(): Promise<FloatingLyricsState>;
   setFloatingLyrics(options: { enabled?: boolean; locked?: boolean }): Promise<FloatingLyricsState>;
@@ -256,7 +279,7 @@ interface NativeApi {
 export const native = registerPlugin<NativeApi>('OnKyouMobile');
 
 export function validApiPath(path: string): boolean {
-  return /^\/v1\/(?:library|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+(?:\/thumb)?|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
+  return /^\/v1\/(?:library|power\/(?:status|shutdown|cancel)|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+(?:\/thumb)?|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
 }
 
 export function validLocalPath(path: string): boolean {

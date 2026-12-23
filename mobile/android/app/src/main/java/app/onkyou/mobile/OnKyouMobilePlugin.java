@@ -101,13 +101,20 @@ public final class OnKyouMobilePlugin extends Plugin {
     private LanClient activeClient;
     private String activeClientKey;
     private LocalLibraryStore localStore;
+    private String lastEmittedPowerPhase = "idle";
     private final Player.Listener playerListener = new Player.Listener() {
         @Override public void onEvents(Player player, Player.Events events) { emitPlayback(); }
     };
     private final Runnable playbackTick = new Runnable() {
         @Override public void run() {
             boolean active = controller != null && controller.isPlaying();
-            if (active || !"off".equals(PlaybackService.getSleepMode())) emitPlayback();
+            String powerPhase = PlaybackService.getRemoteShutdownPhase();
+            boolean powerTransition = !powerPhase.equals(lastEmittedPowerPhase);
+            if (active || !"off".equals(PlaybackService.getSleepMode())
+                    || "sending".equals(powerPhase) || "scheduled".equals(powerPhase)
+                    || powerTransition) {
+                emitPlayback(powerTransition);
+            }
             handler.postDelayed(this, active ? 250 : 1000);
         }
     };
@@ -143,6 +150,13 @@ public final class OnKyouMobilePlugin extends Plugin {
         FloatingLyricsService.setStateListener(null);
         handler.removeCallbacks(playbackTick);
         releaseController();
+        LanClient staleClient;
+        synchronized (this) {
+            staleClient = activeClient;
+            activeClient = null;
+            activeClientKey = null;
+        }
+        if (staleClient != null) staleClient.close();
         io.shutdown();
         syncIo.shutdown();
         updateCheckIo.shutdownNow();
@@ -220,6 +234,8 @@ public final class OnKyouMobilePlugin extends Plugin {
                 if (stale != null) stale.close();
                 handler.post(() -> {
                     dropLanPlayback();
+                    PlaybackService.clearRemoteShutdownState();
+                    emitPlayback(true);
                     call.resolve(publicPairing(pairing));
                 });
             } catch (Exception failure) { call.reject(failure.getMessage()); }
@@ -240,6 +256,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void disconnect(PluginCall call) {
         handler.post(() -> {
             dropLanPlayback();
+            PlaybackService.clearRemoteShutdownState();
             LanClient stale;
             synchronized (this) {
                 pairingEpoch++;
@@ -251,7 +268,7 @@ public final class OnKyouMobilePlugin extends Plugin {
             if (stale != null) {
                 try { io.execute(stale::close); } catch (RuntimeException ignored) {}
             }
-            emitPlayback();
+            emitPlayback(true);
             call.resolve();
         });
     }
@@ -551,6 +568,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void setSleep(PluginCall call) {
         String mode = call.getString("mode", "off");
         Integer minutes = call.getInt("minutes", 0);
+        boolean shutdownPc = Boolean.TRUE.equals(call.getBoolean("shutdownPc", false));
         if (!"off".equals(mode) && !"timer".equals(mode) && !"track".equals(mode)) {
             call.reject("未知的睡眠定时模式"); return;
         }
@@ -558,10 +576,169 @@ public final class OnKyouMobilePlugin extends Plugin {
         if ("timer".equals(mode) && (safeMinutes < 1 || safeMinutes > 240)) {
             call.reject("定时时长需在 1 到 240 分钟之间"); return;
         }
+        if (!"off".equals(mode) && shutdownPc && new PairingStore(getContext()).load() == null) {
+            call.reject("请先配对电脑后再开启定时关机"); return;
+        }
         handler.post(() -> {
-            PlaybackService.setSleep(mode, safeMinutes);
+            PlaybackService.setSleep(getContext(), mode, safeMinutes, !"off".equals(mode) && shutdownPc);
             notifyListeners("playback", controller != null ? playbackState(controller) : emptyPlayback());
             call.resolve();
+        });
+    }
+
+    @PluginMethod public void setSleepShutdown(PluginCall call) {
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", false));
+        if (enabled && new PairingStore(getContext()).load() == null) {
+            call.reject("请先配对电脑后再开启定时关机"); return;
+        }
+        handler.post(() -> {
+            PlaybackService.setSleepShutdown(getContext(), enabled);
+            notifyListeners("playback", controller != null ? playbackState(controller) : emptyPlayback());
+            call.resolve();
+        });
+    }
+
+    @PluginMethod public void getRemotePowerStatus(PluginCall call) {
+        io.execute(() -> {
+            final long requestEpoch;
+            synchronized (this) {
+                requestEpoch = pairingEpoch;
+            }
+            JSONObject pairing = new PairingStore(getContext()).load();
+            if (pairing == null) {
+                call.resolve(new JSObject()
+                        .put("paired", false)
+                        .put("reachable", false)
+                        .put("supported", false)
+                        .put("enabled", false)
+                        .put("delaySec", 60)
+                        .put("pending", false)
+                        .put("remainingSec", 0)
+                        .put("scheduledAt", JSONObject.NULL)
+                        .put("requestedBy", JSONObject.NULL)
+                        .put("error", ""));
+                return;
+            }
+            try (Response response = executeGetWithReconnect("/v1/power/status")) {
+                String raw = response.body() == null ? "{}" : response.body().string();
+                JSONObject data = new JSONObject(raw);
+                boolean epochMatched;
+                synchronized (this) {
+                    epochMatched = pairingEpoch == requestEpoch;
+                }
+                if (!epochMatched) {
+                    call.resolve(new JSObject()
+                            .put("paired", false)
+                            .put("reachable", false)
+                            .put("supported", false)
+                            .put("enabled", false)
+                            .put("delaySec", 60)
+                            .put("pending", false)
+                            .put("remainingSec", 0)
+                            .put("scheduledAt", JSONObject.NULL)
+                            .put("requestedBy", JSONObject.NULL)
+                            .put("error", ""));
+                    return;
+                }
+                boolean pending = data.optBoolean("pending", false);
+                int delaySec = Math.max(0, data.optInt("delaySec", 60));
+                int remainingSec = Math.max(0, data.optInt("remainingSec", 0));
+                if (pending && remainingSec > 0) {
+                    PlaybackService.syncRemoteShutdownState(
+                            "scheduled",
+                            remainingSec,
+                            delaySec,
+                            "电脑已计划关机，约 " + remainingSec + " 秒后关机。"
+                    );
+                } else if ("scheduled".equals(PlaybackService.getRemoteShutdownPhase())) {
+                    PlaybackService.syncRemoteShutdownState("idle", 0, delaySec, "");
+                }
+                JSObject result = new JSObject()
+                        .put("paired", true)
+                        .put("reachable", true)
+                        .put("supported", data.optBoolean("supported", true))
+                        .put("enabled", data.optBoolean("enabled", false))
+                        .put("delaySec", delaySec)
+                        .put("pending", pending)
+                        .put("remainingSec", remainingSec)
+                        .put("scheduledAt", data.isNull("scheduledAt") ? JSONObject.NULL : data.optString("scheduledAt", null))
+                        .put("requestedBy", data.isNull("requestedBy") ? JSONObject.NULL : data.optString("requestedBy", null))
+                        .put("error", "");
+                call.resolve(result);
+            } catch (LanClient.HttpStatusException statusFailure) {
+                String msg = statusFailure.status == 404
+                        ? "电脑端版本过旧，请先将电脑端音境更新至最新版本。"
+                        : statusFailure.status == 401
+                                ? "电脑已撤销此设备授权，请重新扫码配对。"
+                                : (statusFailure.getMessage() == null ? "无法查询电脑电源状态。" : statusFailure.getMessage());
+                call.resolve(new JSObject()
+                        .put("paired", true)
+                        .put("reachable", statusFailure.status != 401)
+                        .put("supported", false)
+                        .put("enabled", false)
+                        .put("delaySec", 60)
+                        .put("pending", false)
+                        .put("remainingSec", 0)
+                        .put("scheduledAt", JSONObject.NULL)
+                        .put("requestedBy", JSONObject.NULL)
+                        .put("error", msg));
+            } catch (Exception failure) {
+                call.resolve(new JSObject()
+                        .put("paired", true)
+                        .put("reachable", false)
+                        .put("supported", false)
+                        .put("enabled", false)
+                        .put("delaySec", 60)
+                        .put("pending", false)
+                        .put("remainingSec", 0)
+                        .put("scheduledAt", JSONObject.NULL)
+                        .put("requestedBy", JSONObject.NULL)
+                        .put("error", "当前无法连接电脑，请确认处于同一局域网并开启电脑同步服务。"));
+            }
+        });
+    }
+
+    @PluginMethod public void cancelRemoteShutdown(PluginCall call) {
+        io.execute(() -> {
+            final long requestEpoch;
+            synchronized (this) {
+                requestEpoch = pairingEpoch;
+            }
+            try (Response response = executeJsonWithReconnect("POST", "/v1/power/cancel", new JSONObject())) {
+                String raw = response.body() == null ? "{}" : response.body().string();
+                JSONObject data = new JSONObject(raw);
+                boolean epochMatched;
+                synchronized (this) {
+                    epochMatched = pairingEpoch == requestEpoch;
+                }
+                if (!epochMatched) {
+                    call.reject("配对状态已变更，请重试");
+                    return;
+                }
+                int delaySec = Math.max(0, data.optInt("delaySec", 60));
+                boolean cancelled = data.optBoolean("cancelled", false);
+                PlaybackService.syncRemoteShutdownState(
+                        "cancelled",
+                        0,
+                        delaySec,
+                        cancelled ? "已取消电脑关机计划。" : "电脑当前没有待执行的关机计划。"
+                );
+                JSObject result = new JSObject()
+                        .put("paired", true)
+                        .put("reachable", true)
+                        .put("supported", data.optBoolean("supported", true))
+                        .put("enabled", data.optBoolean("enabled", false))
+                        .put("delaySec", delaySec)
+                        .put("pending", false)
+                        .put("remainingSec", 0)
+                        .put("cancelled", cancelled)
+                        .put("scheduledAt", JSONObject.NULL)
+                        .put("requestedBy", JSONObject.NULL)
+                        .put("error", "");
+                call.resolve(result);
+            } catch (Exception failure) {
+                call.reject(failure.getMessage() == null ? "无法取消电脑关机计划" : failure.getMessage());
+            }
         });
     }
 
@@ -1407,7 +1584,14 @@ public final class OnKyouMobilePlugin extends Plugin {
                         if (pairingEpoch != requestEpoch || activeClient != failedClient) {
                             return false;
                         }
-                        store.save(candidatePairing);
+                        if (!store.updateHostPortIfMatches(
+                                fingerprint,
+                                pairing.optString("deviceId", ""),
+                                pairing.optString("token", ""),
+                                found.host,
+                                found.port)) {
+                            return false;
+                        }
                         activeClient = probe;
                         activeClientKey = candidatePairing.getString("host") + ":" + candidatePairing.getInt("port") + ":" + fingerprint + ":" + candidatePairing.getString("token");
                         adopted = true;
@@ -1454,9 +1638,21 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private void emitPlayback() {
-        if (Looper.myLooper() != Looper.getMainLooper()) { handler.post(this::emitPlayback); return; }
-        if (controller != null) notifyListeners("playback", playbackState(controller));
-        else if (!"off".equals(PlaybackService.getSleepMode())) notifyListeners("playback", emptyPlayback());
+        emitPlayback(false);
+    }
+
+    private void emitPlayback(boolean force) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { handler.post(() -> emitPlayback(force)); return; }
+        String powerPhase = PlaybackService.getRemoteShutdownPhase();
+        boolean emitted = false;
+        if (controller != null) {
+            notifyListeners("playback", playbackState(controller));
+            emitted = true;
+        } else if (force || !"off".equals(PlaybackService.getSleepMode()) || !"idle".equals(powerPhase)) {
+            notifyListeners("playback", emptyPlayback());
+            emitted = true;
+        }
+        if (emitted) lastEmittedPowerPhase = powerPhase;
     }
 
     private JSObject playbackState(MediaController media) {
@@ -1507,7 +1703,11 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("count", media.getMediaItemCount())
                 .put("queue", queue)
                 .put("sleepMode", PlaybackService.getSleepMode())
-                .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs());
+                .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs())
+                .put("sleepShutdownPc", PlaybackService.isSleepShutdownPc())
+                .put("remoteShutdownPhase", PlaybackService.getRemoteShutdownPhase())
+                .put("remoteShutdownRemainingSec", PlaybackService.getRemoteShutdownRemainingSec())
+                .put("remoteShutdownMessage", PlaybackService.getRemoteShutdownMessage());
     }
 
     private JSObject emptyPlayback() {
@@ -1522,6 +1722,10 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("speed", 1f)
                 .put("sleepMode", PlaybackService.getSleepMode())
                 .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs())
+                .put("sleepShutdownPc", PlaybackService.isSleepShutdownPc())
+                .put("remoteShutdownPhase", PlaybackService.getRemoteShutdownPhase())
+                .put("remoteShutdownRemainingSec", PlaybackService.getRemoteShutdownRemainingSec())
+                .put("remoteShutdownMessage", PlaybackService.getRemoteShutdownMessage())
                 .put("shuffle", prefs.getBoolean("shuffleMode", false))
                 .put("repeatMode", prefs.getInt("repeatMode", Player.REPEAT_MODE_OFF));
     }

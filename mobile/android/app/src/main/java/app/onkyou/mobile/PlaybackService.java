@@ -7,6 +7,7 @@ import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 
 import androidx.annotation.Nullable;
@@ -34,6 +35,11 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
+
+import okhttp3.Response;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class PlaybackService extends MediaSessionService {
@@ -41,23 +47,24 @@ public final class PlaybackService extends MediaSessionService {
 
     static final String PREFS_NAME = "onkyou_mobile_progress";
     private static final Handler SLEEP_HANDLER = new Handler(Looper.getMainLooper());
+    private static final ExecutorService POWER_IO = Executors.newSingleThreadExecutor();
+    private static final AtomicLong REMOTE_SHUTDOWN_SEQ = new AtomicLong(0L);
+    private static volatile Context appContext;
     private static PlaybackService activeInstance;
     private static SleepListener sleepListener;
     private static volatile String sleepMode = "off";
     private static volatile long sleepEndElapsedMs = 0L;
+    private static volatile boolean sleepShutdownPc = false;
+    private static volatile String remoteShutdownPhase = "idle";
+    private static volatile long remoteShutdownAtEpochMs = 0L;
+    private static volatile int remoteShutdownDelaySec = 0;
+    private static volatile String remoteShutdownMessage = "";
     private static final Runnable SLEEP_TICK = new Runnable() {
         @Override public void run() {
             if (!"timer".equals(sleepMode)) return;
             long remaining = sleepEndElapsedMs - SystemClock.elapsedRealtime();
             if (remaining <= 0L) {
-                PlaybackService service = activeInstance;
-                if (service != null && service.player != null) {
-                    service.player.pause();
-                    service.persistPosition();
-                }
-                sleepMode = "off";
-                sleepEndElapsedMs = 0L;
-                notifySleepChanged();
+                completeSleep();
                 return;
             }
             long delay = Math.min(1000L, Math.max(150L, remaining));
@@ -75,27 +82,92 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     static void setSleep(String mode, int minutes) {
+        setSleep(null, mode, minutes, false);
+    }
+
+    static void setSleep(@Nullable Context context, String mode, int minutes, boolean shutdownPc) {
+        Context app = context != null ? context.getApplicationContext() : null;
+        if (app != null) appContext = app;
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            SLEEP_HANDLER.post(() -> setSleep(mode, minutes));
+            SLEEP_HANDLER.post(() -> setSleep(app, mode, minutes, shutdownPc));
             return;
         }
         SLEEP_HANDLER.removeCallbacks(SLEEP_TICK);
         if ("timer".equals(mode) && minutes >= 1 && minutes <= 240) {
             sleepMode = "timer";
             sleepEndElapsedMs = SystemClock.elapsedRealtime() + minutes * 60_000L;
+            sleepShutdownPc = shutdownPc;
+            if ("error".equals(remoteShutdownPhase) || "cancelled".equals(remoteShutdownPhase)) {
+                remoteShutdownPhase = "idle";
+                remoteShutdownMessage = "";
+            }
             SLEEP_HANDLER.postDelayed(SLEEP_TICK, Math.min(1000L, Math.max(150L, minutes * 60_000L)));
         } else if ("track".equals(mode)) {
             sleepMode = "track";
             sleepEndElapsedMs = 0L;
+            sleepShutdownPc = shutdownPc;
+            if ("error".equals(remoteShutdownPhase) || "cancelled".equals(remoteShutdownPhase)) {
+                remoteShutdownPhase = "idle";
+                remoteShutdownMessage = "";
+            }
         } else {
             sleepMode = "off";
             sleepEndElapsedMs = 0L;
+            sleepShutdownPc = false;
+            if ("error".equals(remoteShutdownPhase) || "cancelled".equals(remoteShutdownPhase)) {
+                remoteShutdownPhase = "idle";
+                remoteShutdownMessage = "";
+            }
+        }
+        notifySleepChanged();
+    }
+
+    static void setSleepShutdown(@Nullable Context context, boolean shutdownPc) {
+        Context app = context != null ? context.getApplicationContext() : null;
+        if (app != null) appContext = app;
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            SLEEP_HANDLER.post(() -> setSleepShutdown(app, shutdownPc));
+            return;
+        }
+        if ("off".equals(sleepMode)) {
+            sleepShutdownPc = false;
+        } else {
+            sleepShutdownPc = shutdownPc;
         }
         notifySleepChanged();
     }
 
     static void clearSleep() {
-        setSleep("off", 0);
+        setSleep(null, "off", 0, false);
+    }
+
+    static void clearRemoteShutdownState() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            SLEEP_HANDLER.post(PlaybackService::clearRemoteShutdownState);
+            return;
+        }
+        REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+        sleepShutdownPc = false;
+        remoteShutdownPhase = "idle";
+        remoteShutdownAtEpochMs = 0L;
+        remoteShutdownDelaySec = 0;
+        remoteShutdownMessage = "";
+        notifySleepChanged();
+    }
+
+    static void syncRemoteShutdownState(String phase, int remainingSec, int delaySec, String message) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            SLEEP_HANDLER.post(() -> syncRemoteShutdownState(phase, remainingSec, delaySec, message));
+            return;
+        }
+        REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+        remoteShutdownPhase = phase == null ? "idle" : phase;
+        remoteShutdownDelaySec = Math.max(0, delaySec);
+        remoteShutdownAtEpochMs = "scheduled".equals(remoteShutdownPhase) && remainingSec > 0
+                ? System.currentTimeMillis() + remainingSec * 1000L
+                : 0L;
+        remoteShutdownMessage = message == null ? "" : message;
+        notifySleepChanged();
     }
 
     static String getSleepMode() {
@@ -105,6 +177,198 @@ public final class PlaybackService extends MediaSessionService {
     static long getSleepRemainingMs() {
         if (!"timer".equals(sleepMode)) return 0L;
         return Math.max(0L, sleepEndElapsedMs - SystemClock.elapsedRealtime());
+    }
+
+    static boolean isSleepShutdownPc() {
+        return !"off".equals(sleepMode) && sleepShutdownPc;
+    }
+
+    static String getRemoteShutdownPhase() {
+        if ("scheduled".equals(remoteShutdownPhase) && remoteShutdownAtEpochMs > 0L
+                && System.currentTimeMillis() >= remoteShutdownAtEpochMs + 5000L) {
+            return "idle";
+        }
+        return remoteShutdownPhase;
+    }
+
+    static int getRemoteShutdownRemainingSec() {
+        if (!"scheduled".equals(getRemoteShutdownPhase()) || remoteShutdownAtEpochMs <= 0L) return 0;
+        long remainingMs = Math.max(0L, remoteShutdownAtEpochMs - System.currentTimeMillis());
+        return (int) Math.ceil(remainingMs / 1000.0);
+    }
+
+    static String getRemoteShutdownMessage() {
+        return "idle".equals(getRemoteShutdownPhase()) ? "" : remoteShutdownMessage;
+    }
+
+    private static void completeSleep() {
+        SLEEP_HANDLER.removeCallbacks(SLEEP_TICK);
+        boolean shouldShutdown = sleepShutdownPc;
+        sleepMode = "off";
+        sleepEndElapsedMs = 0L;
+        sleepShutdownPc = false;
+        PlaybackService service = activeInstance;
+        Context context = service != null ? service.getApplicationContext() : appContext;
+        PowerManager.WakeLock wakeLock = null;
+        if (shouldShutdown && context != null) {
+            // 在 player.pause() 释放 ExoPlayer WAKE_MODE_NETWORK 之前提前接管唤醒锁，消除息屏挂起间隙。
+            wakeLock = acquireRemoteShutdownWakeLock(context);
+        }
+        if (service != null && service.player != null) {
+            service.player.pause();
+            service.persistPosition();
+        }
+        if (shouldShutdown) {
+            triggerRemoteShutdownLocked(context, wakeLock);
+        } else {
+            releaseWakeLockQuietly(wakeLock);
+        }
+        notifySleepChanged();
+    }
+
+    @Nullable
+    private static PowerManager.WakeLock acquireRemoteShutdownWakeLock(Context context) {
+        try {
+            PowerManager pm = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return null;
+            PowerManager.WakeLock lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "onkyou:remote_shutdown");
+            lock.setReferenceCounted(false);
+            lock.acquire(45_000L);
+            return lock;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private static void releaseWakeLockQuietly(@Nullable PowerManager.WakeLock wakeLock) {
+        if (wakeLock == null) return;
+        try {
+            if (wakeLock.isHeld()) wakeLock.release();
+        } catch (RuntimeException ignored) { }
+    }
+
+    private static void triggerRemoteShutdownLocked(@Nullable Context context, @Nullable PowerManager.WakeLock wakeLock) {
+        long seq = REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+        if (context == null) {
+            releaseWakeLockQuietly(wakeLock);
+            remoteShutdownPhase = "error";
+            remoteShutdownAtEpochMs = 0L;
+            remoteShutdownDelaySec = 0;
+            remoteShutdownMessage = "无法发送电脑关机指令：播放服务上下文不可用。";
+            return;
+        }
+        remoteShutdownPhase = "sending";
+        remoteShutdownAtEpochMs = 0L;
+        remoteShutdownDelaySec = 0;
+        remoteShutdownMessage = "正在发送电脑关机指令…";
+        try {
+            Context app = context.getApplicationContext();
+            POWER_IO.execute(() -> sendRemoteShutdown(app, seq, wakeLock));
+        } catch (RuntimeException rejected) {
+            releaseWakeLockQuietly(wakeLock);
+            remoteShutdownPhase = "error";
+            remoteShutdownAtEpochMs = 0L;
+            remoteShutdownDelaySec = 0;
+            remoteShutdownMessage = "无法调度电脑关机任务，请重试。";
+        }
+    }
+
+    private static boolean pairingMatches(JSONObject current, String fingerprint, String deviceId, String token) {
+        return current != null
+                && fingerprint.equals(current.optString("fingerprint", ""))
+                && deviceId.equals(current.optString("deviceId", ""))
+                && token.equals(current.optString("token", ""));
+    }
+
+    private static void sendRemoteShutdown(Context context, long seq, @Nullable PowerManager.WakeLock preAcquiredLock) {
+        PowerManager.WakeLock wakeLock = preAcquiredLock;
+        try {
+            if (REMOTE_SHUTDOWN_SEQ.get() != seq) return;
+            if (wakeLock == null) {
+                wakeLock = acquireRemoteShutdownWakeLock(context);
+            }
+            PairingStore store = new PairingStore(context);
+            JSONObject pairing = store.load();
+            if (REMOTE_SHUTDOWN_SEQ.get() != seq) return;
+            if (pairing == null) {
+                postRemoteShutdownResult(seq, "error", 0, 0, "手机未与电脑配对，无法发送关机指令。");
+                return;
+            }
+            JSONObject payload = executeShutdownRequest(store, pairing, seq);
+            if (payload == null || REMOTE_SHUTDOWN_SEQ.get() != seq) return;
+            int delaySec = Math.max(0, payload.optInt("delaySec", 60));
+            int remainingSec = Math.max(0, payload.optInt("remainingSec", delaySec));
+            boolean already = payload.optBoolean("alreadyScheduled", false);
+            int displaySec = remainingSec > 0 ? remainingSec : delaySec;
+            String message = already
+                    ? "电脑已有计划关机，约 " + displaySec + " 秒后关机。"
+                    : "已通知电脑，将在约 " + displaySec + " 秒后关机。";
+            postRemoteShutdownResult(seq, "scheduled", remainingSec, delaySec, message);
+        } catch (LanClient.HttpStatusException statusFailure) {
+            String msg = statusFailure.getMessage();
+            if (msg == null || msg.isEmpty()) msg = "电脑拒绝了关机请求（" + statusFailure.status + "）。";
+            postRemoteShutdownResult(seq, "error", 0, 0, msg);
+        } catch (Exception failure) {
+            postRemoteShutdownResult(seq, "error", 0, 0, "无法连接电脑执行关机，请检查局域网与后台同步服务。");
+        } finally {
+            releaseWakeLockQuietly(wakeLock);
+        }
+    }
+
+    @Nullable
+    private static JSONObject executeShutdownRequest(PairingStore store, JSONObject pairing, long seq) throws Exception {
+        String fingerprint = pairing.optString("fingerprint", "");
+        String deviceId = pairing.optString("deviceId", "");
+        String token = pairing.optString("token", "");
+        if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+            return null;
+        }
+        LanClient client = new LanClient(pairing);
+        try {
+            try (Response response = client.requestJson("POST", "/v1/power/shutdown", new JSONObject())) {
+                String raw = response.body() == null ? "{}" : response.body().string();
+                return new JSONObject(raw);
+            }
+        } catch (LanClient.HttpStatusException statusFailure) {
+            throw statusFailure;
+        } catch (IOException networkFailure) {
+            if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+                return null;
+            }
+            LanClient.DiscoveryResult found = LanClient.discover(fingerprint);
+            if (found == null) throw networkFailure;
+            if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+                return null;
+            }
+            JSONObject candidate = new JSONObject(pairing.toString());
+            candidate.put("host", found.host);
+            candidate.put("port", found.port);
+            LanClient retryClient = new LanClient(candidate);
+            try (Response retry = retryClient.requestJson("POST", "/v1/power/shutdown", new JSONObject())) {
+                String raw = retry.body() == null ? "{}" : retry.body().string();
+                try {
+                    store.updateHostPortIfMatches(fingerprint, deviceId, token, found.host, found.port);
+                } catch (Exception ignored) { }
+                return new JSONObject(raw);
+            } finally {
+                retryClient.close();
+            }
+        } finally {
+            client.close();
+        }
+    }
+
+    private static void postRemoteShutdownResult(long seq, String phase, int remainingSec, int delaySec, String message) {
+        SLEEP_HANDLER.post(() -> {
+            if (REMOTE_SHUTDOWN_SEQ.get() != seq) return;
+            remoteShutdownPhase = phase;
+            remoteShutdownDelaySec = Math.max(0, delaySec);
+            remoteShutdownAtEpochMs = "scheduled".equals(phase) && remainingSec > 0
+                    ? System.currentTimeMillis() + remainingSec * 1000L
+                    : 0L;
+            remoteShutdownMessage = message == null ? "" : message;
+            notifySleepChanged();
+        });
     }
 
     private static void notifySleepChanged() {
@@ -249,6 +513,7 @@ public final class PlaybackService extends MediaSessionService {
 
     @Override public void onCreate() {
         super.onCreate();
+        appContext = getApplicationContext();
         try {
             // Route content:// and file:// to Android DefaultDataSource, and https:// dynamically via PairingStore.
             DataSource.Factory lanHttpFactory = () -> {
@@ -327,13 +592,7 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private void finishTrackSleep() {
-        sleepMode = "off";
-        sleepEndElapsedMs = 0L;
-        if (player != null) {
-            player.pause();
-            persistPosition();
-        }
-        notifySleepChanged();
+        completeSleep();
     }
 
     @Override public int onStartCommand(@Nullable Intent intent, int flags, int startId) {

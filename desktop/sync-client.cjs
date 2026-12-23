@@ -288,6 +288,10 @@ class SyncDaemonClient {
     return this.request('revokeDevice', { id }, 5000);
   }
 
+  cancelRemoteShutdown() {
+    return this.request('cancelShutdown', {}, 5000);
+  }
+
   setHost(host) {
     return this.request('start', { host }, 10000);
   }

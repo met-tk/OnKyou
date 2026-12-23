@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   createLanPairing: invoke('createLanPairing'),
   listLanDevices: invoke('listLanDevices'),
   revokeLanDevice: invoke('revokeLanDevice'),
+  cancelRemoteShutdown: invoke('cancelRemoteShutdown'),
   addRoot: invoke('addRoot'),
   rescan: invoke('rescan'),
   removeRoot: invoke('removeRoot'),

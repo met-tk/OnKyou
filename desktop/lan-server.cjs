@@ -11,6 +11,7 @@ const { Readable } = require('node:stream');
 const forge = require('node-forge');
 const { mediaUrl, atomicReplaceFile } = require('./library.cjs');
 const { isSubtitleExtension } = require('./subtitles.cjs');
+const { createPowerController } = require('./power.cjs');
 
 const WORK_ID = /^[0-9a-f]{24}$/;
 const WORK_ID_ANY = /^[0-9a-f]{24}$/i;
@@ -107,11 +108,31 @@ async function bodyJson(req, maxBytes = 4096) {
   return value;
 }
 
+async function optionalBodyJson(req, maxBytes = 4096) {
+  let size = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > maxBytes) {
+      const err = new Error('请求内容过大。');
+      err.status = 413;
+      throw err;
+    }
+    chunks.push(chunk);
+  }
+  if (!size) return {};
+  if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) throw new Error('请求内容必须是 JSON。');
+  const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('请求内容无效。');
+  return value;
+}
+
 class LanServer {
-  constructor(library, dataDir) {
+  constructor(library, dataDir, options = {}) {
     if (!library || !dataDir) throw new Error('局域网服务缺少音声库或数据目录。');
     this.library = library;
     this.directory = path.join(dataDir, 'lan');
+    this.power = options.powerController || createPowerController();
     this.server = null;
     this.discoverySocket = null;
     this.discoveryBoundPort = null;
@@ -124,6 +145,7 @@ class LanServer {
     this.pairing = null;
     this.pairAttempts = new Map();
     this.discoveryAttempts = new Map();
+    this.powerAttempts = new Map();
     this.writeQueue = Promise.resolve();
     this.starting = null;
     this.sockets = new Set();
@@ -371,11 +393,109 @@ class LanServer {
     return job;
   }
 
-  authenticated(req) {
+  authenticatedDevice(req) {
     const match = /^Bearer ([A-Za-z0-9_-]{40,100})$/.exec(req.headers.authorization || '');
-    if (!match) return false;
+    if (!match) return null;
     const hash = crypto.createHash('sha256').update(match[1]).digest();
-    return this.devices.some(item => crypto.timingSafeEqual(hash, Buffer.from(item.tokenHash, 'hex')));
+    let matched = null;
+    for (const item of this.devices) {
+      if (crypto.timingSafeEqual(hash, Buffer.from(item.tokenHash, 'hex'))) {
+        matched = item;
+      }
+    }
+    return matched;
+  }
+
+  authenticated(req) {
+    return Boolean(this.authenticatedDevice(req));
+  }
+
+  powerAllowed(key) {
+    const now = Date.now();
+    if (this.powerAttempts.size > 256) {
+      for (const [entryKey, entry] of this.powerAttempts) {
+        if (entry.until < now) this.powerAttempts.delete(entryKey);
+      }
+    }
+    const attempt = this.powerAttempts.get(key);
+    if (!attempt || attempt.until < now) { this.powerAttempts.set(key, { count: 1, until: now + 60_000 }); return true; }
+    attempt.count += 1;
+    return attempt.count <= 10;
+  }
+
+  getPowerStatus() {
+    const settings = this.library.getLibrary().settings || {};
+    return this.power.getStatus({
+      enabled: Boolean(settings.remoteShutdownEnabled),
+      delaySec: settings.remoteShutdownDelaySec,
+    });
+  }
+
+  async cancelShutdown() {
+    const result = await this.power.cancelShutdown();
+    return {
+      ...this.getPowerStatus(),
+      cancelled: result.cancelled,
+    };
+  }
+
+  async handlePowerRoute(req, res, parts, device) {
+    if (parts.length === 3 && parts[2] === 'status') {
+      if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+      json(res, 200, this.getPowerStatus());
+      return;
+    }
+    if (parts.length === 3 && (parts[2] === 'shutdown' || parts[2] === 'cancel')) {
+      if (req.method !== 'POST') { json(res, 405, { error: '请求方法无效。' }); return; }
+      const remoteIp = normalizeRemoteIp(req.socket.remoteAddress || 'unknown');
+      const deviceAllowed = this.powerAllowed(`device:${device?.id || 'unknown'}`);
+      const ipAllowed = this.powerAllowed(`ip:${remoteIp}`);
+      if (!deviceAllowed || !ipAllowed) { json(res, 429, { error: '远程电源控制请求过于频繁，请稍后再试。' }); return; }
+      try { await optionalBodyJson(req); } catch (e) {
+        const status = Number.isInteger(e?.status) ? e.status : 400;
+        const extra = status === 413 ? { Connection: 'close' } : {};
+        json(res, status, { error: e?.message || '请求无效。' }, extra);
+        return;
+      }
+      // 读取请求体后复核设备是否仍处于有效配对列表中，防止慢速请求体窗口内的撤销 TOCTOU。
+      if (!device || !this.devices.some(item => item.id === device.id)) {
+        json(res, 401, { error: '设备未配对或授权已撤销。' });
+        return;
+      }
+      const settings = this.library.getLibrary().settings || {};
+      const enabled = Boolean(settings.remoteShutdownEnabled);
+      if (parts[2] === 'shutdown') {
+        if (!enabled) { json(res, 403, { error: '电脑端未开启允许手机远程关机。' }); return; }
+        try {
+          // 强制使用电脑端配置的安全延迟，不信任客户端参数跳过缓冲倒计时。
+          const scheduled = await this.power.scheduleShutdown({
+            delaySec: settings.remoteShutdownDelaySec,
+            deviceName: device?.name || '',
+          });
+          json(res, 200, {
+            ...this.getPowerStatus(),
+            alreadyScheduled: Boolean(scheduled.alreadyScheduled),
+          });
+        } catch (error) {
+          const status = Number.isInteger(error?.status) ? error.status : 500;
+          json(res, status, { error: error?.message || '无法执行电脑关机计划。' });
+        }
+        return;
+      }
+      if (!enabled && !this.power.getPending()) {
+        json(res, 403, { error: '电脑端未开启允许手机远程关机。' });
+        return;
+      }
+      try {
+        const result = await this.cancelShutdown();
+        json(res, 200, result);
+      } catch (error) {
+        const status = Number.isInteger(error?.status) ? error.status : 500;
+        json(res, status, { error: error?.message || '无法取消电脑关机计划。' });
+      }
+      return;
+    }
+    json(res, 404, { error: '电源控制接口不存在。' });
   }
 
   pairAllowed(address) {
@@ -487,10 +607,15 @@ class LanServer {
       json(res, 200, { deviceId, token });
       return;
     }
-    if (!this.authenticated(req)) { json(res, 401, { error: '设备未配对或授权已撤销。' }); return; }
+    const device = this.authenticatedDevice(req);
+    if (!device) { json(res, 401, { error: '设备未配对或授权已撤销。' }); return; }
     const parts = pathname.split('/').filter(Boolean);
     if (parts[0] === 'v1' && parts[1] === 'playlists') {
       await this.handlePlaylistRoute(req, res, parts);
+      return;
+    }
+    if (parts[0] === 'v1' && parts[1] === 'power') {
+      await this.handlePowerRoute(req, res, parts, device);
       return;
     }
     if (!['GET', 'HEAD'].includes(req.method)) { json(res, 405, { error: '首版仅支持浏览和收听。' }); return; }

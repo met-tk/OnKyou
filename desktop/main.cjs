@@ -9,6 +9,7 @@ const { prepareStorage } = require('./storage.cjs');
 const { createUpdater, activeUpdateWorker, cleanupStaleUpdates, trustedReleasePageUrl } = require('./updater.cjs');
 const { version: APP_VERSION } = require('../package.json');
 const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
+const { createPowerController } = require('./power.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
 const { guiPipePath, acquireGuiLock } = require('./single-instance.cjs');
 const { createAudioFocus } = require('./audio-focus.cjs');
@@ -94,6 +95,7 @@ function startMainProcess() {
   let library = null;
   let updater = null;
   let guiLock = null;
+  const localPower = createPowerController();
   let readyToQuit = false;
   let markGuiReady;
   const guiReady = new Promise(resolve => { markGuiReady = resolve; });
@@ -371,22 +373,33 @@ function startMainProcess() {
     }
   }
 
+  function getOfflinePowerStatus() {
+    const settings = library.getLibrary().settings;
+    return localPower.getStatus({
+      enabled: Boolean(settings.remoteShutdownEnabled),
+      delaySec: settings.remoteShutdownDelaySec,
+    });
+  }
+
   async function getBackgroundSyncStatus() {
     const settings = library.getLibrary().settings;
     let daemonRunning = false;
     let lastError = '';
     let lanStatus = null;
+    let powerStatus = null;
     try {
       const status = await syncClient.getStatus();
       daemonRunning = Boolean(status.running);
       lastError = status.lastError || '';
       lanStatus = status.lanStatus;
+      powerStatus = status.powerStatus || null;
     } catch (error) {
       if (error?.code !== 'DAEMON_OFFLINE') {
         lastError = error instanceof Error ? error.message : String(error);
       }
     }
     if (!lanStatus) lanStatus = await getOfflineLanStatus();
+    if (!powerStatus) powerStatus = getOfflinePowerStatus();
     return {
       enabled: Boolean(settings.backgroundSync),
       openAtLogin: app.isPackaged && !testMode ? getOpenAtLogin() : Boolean(settings.backgroundSync),
@@ -394,6 +407,7 @@ function startMainProcess() {
       daemonRunning,
       active: Boolean(lanStatus.active),
       lanStatus,
+      powerStatus,
       lastError,
     };
   }
@@ -643,6 +657,11 @@ function startMainProcess() {
       if (enabled) {
         await syncClient.ensureRunning({ host: syncDesiredHost() });
       } else {
+        // 若存在尚未执行的远程关机倒计时，关闭后台服务前先安全取消，避免页面失去取消入口。
+        const current = await syncClient.getStatus().catch(() => null);
+        if (current?.powerStatus?.pending) {
+          await syncClient.cancelRemoteShutdown().catch(() => localPower.cancelShutdown().catch(() => {}));
+        }
         await syncClient.stop();
       }
       return getBackgroundSyncStatus();
@@ -670,6 +689,18 @@ function startMainProcess() {
         if (error?.code === 'DAEMON_OFFLINE') return revokePersistedDevice(dataDir, id);
         throw error;
       }
+    });
+    handle('cancelRemoteShutdown', async () => {
+      try {
+        await syncClient.cancelRemoteShutdown();
+      } catch (error) {
+        if (error?.code === 'DAEMON_OFFLINE') {
+          await localPower.cancelShutdown();
+        } else {
+          throw error;
+        }
+      }
+      return getBackgroundSyncStatus();
     });
     handle('addRoot', notifyDaemonAfter(async folder => {
       if (!folder) {
@@ -753,7 +784,9 @@ function startMainProcess() {
       if (patch && 'autoCheckUpdates' in patch) {
         updater.configureAutoCheck({ enabled: !testMode && updated.autoCheckUpdates });
       }
-      if (patch && 'lanHost' in patch) void syncClient.notifyLibraryChanged();
+      if (patch && ('lanHost' in patch || 'remoteShutdownEnabled' in patch || 'remoteShutdownDelaySec' in patch)) {
+        await syncClient.notifyLibraryChanged();
+      }
       if (patch && 'theme' in patch) {
         latestLyricsPayload.theme = updated.theme;
         if (lyricsWindow && !lyricsWindow.isDestroyed()) {

@@ -55,10 +55,11 @@ final class LanClient {
     private static final int DISCOVERY_PORT = 38272;
     private static final Pattern IPV4 = Pattern.compile("(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}");
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
-    private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
+    private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|power/(?:status|shutdown|cancel)|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
     private final JSONObject pairing;
     private final OkHttpClient client;
     private final OkHttpClient noRetryClient;
+    private final OkHttpClient powerClient;
     private final String baseUrl;
 
     LanClient(JSONObject pairing) throws Exception {
@@ -106,6 +107,11 @@ final class LanClient {
                 .followSslRedirects(false)
                 .build();
         noRetryClient = client.newBuilder().retryOnConnectionFailure(false).build();
+        powerClient = noRetryClient.newBuilder()
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(12, TimeUnit.SECONDS)
+                .writeTimeout(8, TimeUnit.SECONDS)
+                .build();
         baseUrl = "https://" + host + ":" + port;
     }
 
@@ -189,7 +195,8 @@ final class LanClient {
         } else {
             throw new IllegalArgumentException("Unsupported method: " + method);
         }
-        Response response = noRetryClient.newCall(builder.build()).execute();
+        OkHttpClient targetClient = path.startsWith("/v1/power/") ? powerClient : noRetryClient;
+        Response response = targetClient.newCall(builder.build()).execute();
         if (!response.isSuccessful()) {
             int status = response.code();
             String message = "电脑请求失败（" + status + "）";

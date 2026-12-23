@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, RefreshCw, Repeat, Repeat1, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
 import type { BackgroundSyncStatus, DesktopLyricsCommand, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
 import { defaultDesktopLyrics, emptyLibrary, formatIpcError } from './defaults';
 import AudioFocusButton from './AudioFocusButton';
@@ -164,6 +164,7 @@ export default function App() {
   const [duplicateReport, setDuplicateReport] = useState<DuplicateReport>({ groups: [], ignoredGroups: [] });
   const [duplicateModal, setDuplicateModal] = useState<{ open: boolean; focusRjId?: string | null }>({ open: false });
   const [bgSync, setBgSync] = useState<BackgroundSyncStatus | null>(null), [bgSyncBusy, setBgSyncBusy] = useState(false);
+  const [remotePowerBusy, setRemotePowerBusy] = useState(false);
   const [updateState, setUpdateState] = useState<UpdateState | null>(null), [updateDialogOpen, setUpdateDialogOpen] = useState(false);
   const [updateCheckError, setUpdateCheckError] = useState('');
   const [libraryZoom, setLibraryZoom] = useState(1), [zoomHud, setZoomHud] = useState('');
@@ -199,6 +200,52 @@ export default function App() {
       notify(error instanceof Error ? error.message : String(error));
     } finally {
       setBgSyncBusy(false);
+    }
+  };
+  const remoteShutdownEnabled = Boolean(library.settings.remoteShutdownEnabled);
+  const remoteShutdownDelaySec = typeof library.settings.remoteShutdownDelaySec === 'number' ? library.settings.remoteShutdownDelaySec : 60;
+  const remoteShutdownDelayValues = [30, 60, 120, 300].includes(remoteShutdownDelaySec)
+    ? [30, 60, 120, 300]
+    : [30, 60, 120, 300, remoteShutdownDelaySec].sort((a, b) => a - b);
+  const remoteShutdownDelayOptions = remoteShutdownDelayValues.map(sec => ({ value: String(sec), label: sec === 60 ? '60 秒（推荐）' : `${sec} 秒` }));
+  const toggleRemoteShutdown = async (enabled: boolean) => {
+    if (!api || remotePowerBusy) return;
+    setRemotePowerBusy(true);
+    try {
+      const updated = await api.saveSettings({ remoteShutdownEnabled: enabled });
+      setLibrary(current => ({ ...current, settings: updated }));
+      await refreshBgSync();
+      notify(enabled ? `已允许已配对手机在定时结束后延迟 ${updated.remoteShutdownDelaySec ?? remoteShutdownDelaySec} 秒关闭本机。` : '已关闭手机远程关机权限。');
+    } catch (error) {
+      notify(error);
+    } finally {
+      setRemotePowerBusy(false);
+    }
+  };
+  const changeRemoteShutdownDelay = async (seconds: number) => {
+    if (!api || remotePowerBusy) return;
+    setRemotePowerBusy(true);
+    try {
+      const updated = await api.saveSettings({ remoteShutdownDelaySec: seconds });
+      setLibrary(current => ({ ...current, settings: updated }));
+      await refreshBgSync();
+    } catch (error) {
+      notify(error);
+    } finally {
+      setRemotePowerBusy(false);
+    }
+  };
+  const cancelPendingRemoteShutdown = async () => {
+    if (!api?.cancelRemoteShutdown || remotePowerBusy) return;
+    setRemotePowerBusy(true);
+    try {
+      const next = await api.cancelRemoteShutdown();
+      setBgSync(next);
+      notify('已取消计划中的远程关机。');
+    } catch (error) {
+      notify(error);
+    } finally {
+      setRemotePowerBusy(false);
     }
   };
   const toggleAutoCheckUpdates = async () => {
@@ -769,6 +816,8 @@ export default function App() {
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
         {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div><OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
+<div className="setting-row"><div><h3>允许已配对手机远程关机</h3><p>{remoteShutdownEnabled ? `已开启：已配对手机在睡眠定时结束时，可通知本机在延迟 ${remoteShutdownDelaySec} 秒后自动关机（倒计时内可取消；倒计时结束后系统会强制关闭未保存应用）。` : '默认关闭。开启后，已配对的手机可在睡眠定时结束时通过局域网通知本机延迟关机。'}</p>{bgSync?.powerStatus?.pending && <div className="remote-power-alert" role="status"><Power size={14} /><span>已收到{bgSync.powerStatus.requestedBy ? `「${bgSync.powerStatus.requestedBy}」` : '手机'}关机指令，约 {bgSync.powerStatus.remainingSec} 秒后关机。</span><button type="button" className="button danger" disabled={remotePowerBusy} onClick={() => void cancelPendingRemoteShutdown()}>取消关机</button></div>}</div><button type="button" role="switch" className={`toggle-switch ${remoteShutdownEnabled ? 'is-on' : ''}`} aria-checked={remoteShutdownEnabled} aria-label="允许已配对手机远程关机" disabled={!api || remotePowerBusy || bgSync?.powerStatus?.supported === false} onClick={() => void toggleRemoteShutdown(!remoteShutdownEnabled)}><span className="toggle-thumb" /></button></div>
+<div className="setting-row"><div><h3>远程关机延迟时间</h3><p>电脑收到手机关机指令后的缓冲倒计时，便于在误触发时及时取消；倒计时结束后 Windows 将自动关闭未保存应用并关机。</p></div><SelectMenu label="远程关机延迟时间" value={String(remoteShutdownDelaySec)} options={remoteShutdownDelayOptions} disabled={!api || !remoteShutdownEnabled || remotePowerBusy} onChange={value => void changeRemoteShutdownDelay(Number(value))} /></div>
           {api?.checkForUpdates && <UpdateSettings
             state={updateState}
             version={version}

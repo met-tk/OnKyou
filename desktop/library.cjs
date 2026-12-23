@@ -8,6 +8,7 @@ const { Readable } = require('node:stream');
 const { SUBTITLE, isSubtitleExtension, decodeTextBuffer, parseSubtitle, matchSubtitles } = require('./subtitles.cjs');
 const { DEFAULT_ORGANIZER, LOCALES, sanitizeOrganizerConfig, compileWorkName, applyFolderOperation, ensureDirectoryPlain, ensureExistingPrefixPlain } = require('./renamer.cjs');
 const { applyFolderIcon, inspectFolderIconState } = require('./folder-icon.cjs');
+const { DEFAULT_SHUTDOWN_DELAY_SEC, validShutdownDelaySec, sanitizeShutdownDelaySec } = require('./power.cjs');
 
 const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
 const FOLDER_ICON_SIG_VERSION = 'v1';
@@ -126,7 +127,7 @@ async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
   }
 }
 
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], recentSearches: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', remoteShutdownEnabled: false, remoteShutdownDelaySec: DEFAULT_SHUTDOWN_DELAY_SEC, autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], recentSearches: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
 const savedIgnoredVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value.trim()) ? value.trim() : '';
@@ -388,6 +389,8 @@ class LibraryStore {
         libraryZoom: savedZoom(saved.settings?.libraryZoom),
         backgroundSync: Boolean(saved.settings?.backgroundSync),
         lanHost: savedLanHost(saved.settings?.lanHost),
+        remoteShutdownEnabled: Boolean(saved.settings?.remoteShutdownEnabled),
+        remoteShutdownDelaySec: sanitizeShutdownDelaySec(saved.settings?.remoteShutdownDelaySec),
         autoCheckUpdates: saved.settings?.autoCheckUpdates !== false,
         ignoredUpdateVersion: savedIgnoredVersion(saved.settings?.ignoredUpdateVersion),
         ignoredDuplicateRjIds: savedIgnoredRjIds(saved.settings?.ignoredDuplicateRjIds),
@@ -674,6 +677,15 @@ class LibraryStore {
           }
         }
         this.state.playlists = playlists;
+        if (this.readOnly && diskState.settings && typeof diskState.settings === 'object') {
+          this.state.settings = {
+            ...this.state.settings,
+            backgroundSync: Boolean(diskState.settings.backgroundSync),
+            lanHost: savedLanHost(diskState.settings.lanHost),
+            remoteShutdownEnabled: Boolean(diskState.settings.remoteShutdownEnabled),
+            remoteShutdownDelaySec: sanitizeShutdownDelaySec(diskState.settings.remoteShutdownDelaySec),
+          };
+        }
         this.lastSyncedPlaylistsJson = JSON.stringify(playlists);
         this.stateVersion += 1;
         if (changed) this.onStateWritten?.();
@@ -805,32 +817,37 @@ class LibraryStore {
 
   reloadFromDisk() {
     const reload = async () => {
-      const startVersion = this.stateVersion;
-      const prevRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
-      const prevScanId = this.state.scanId || '';
-      const prevWorkIds = new Set(this.state.works.map(work => work.id));
-      const prevWarnings = this.state.warnings;
-      let loaded;
-      try {
-        loaded = await readJsonWithRetry(this.stateFile, 3, 80);
-      } catch {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const startVersion = this.stateVersion;
+        const prevRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
+        const prevScanId = this.state.scanId || '';
+        const prevWorkIds = new Set(this.state.works.map(work => work.id));
+        const prevWarnings = this.state.warnings;
+        let loaded;
+        try {
+          loaded = await readJsonWithRetry(this.stateFile, 3, 80);
+        } catch {
+          return this.getLibrary();
+        }
+        if (this.stateVersion !== startVersion) {
+          continue;
+        }
+        if (!loaded.found) {
+          this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
+          this.lastSyncedPlaylistsJson = '[]';
+          this.entries = new Map();
+          this.hasScanned = false;
+          return this.getLibrary();
+        }
+        this._applySavedState(loaded.data);
+        const nextRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
+        const nextScanId = this.state.scanId || '';
+        const hasNewMissingWork = this.state.works.some(work => !this.entries.has(work.id) && !prevWorkIds.has(work.id));
+        const needsRescan = !this.hasScanned || nextRoots !== prevRoots || nextScanId !== prevScanId || hasNewMissingWork;
+        if (needsRescan) await this._performRescan();
+        else this.state.warnings = prevWarnings;
         return this.getLibrary();
       }
-      if (this.stateVersion !== startVersion) return this.getLibrary();
-      if (!loaded.found) {
-        this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
-        this.lastSyncedPlaylistsJson = '[]';
-        this.entries = new Map();
-        this.hasScanned = false;
-        return this.getLibrary();
-      }
-      this._applySavedState(loaded.data);
-      const nextRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
-      const nextScanId = this.state.scanId || '';
-      const hasNewMissingWork = this.state.works.some(work => !this.entries.has(work.id) && !prevWorkIds.has(work.id));
-      const needsRescan = !this.hasScanned || nextRoots !== prevRoots || nextScanId !== prevScanId || hasNewMissingWork;
-      if (needsRescan) await this._performRescan();
-      else this.state.warnings = prevWarnings;
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(reload);
@@ -924,6 +941,14 @@ class LibraryStore {
     if ('lanHost' in patch) {
       if (!validLanHost(patch.lanHost)) throw new Error('局域网监听地址无效。');
       updated.lanHost = patch.lanHost;
+    }
+    if ('remoteShutdownEnabled' in patch) {
+      if (typeof patch.remoteShutdownEnabled !== 'boolean') throw new Error('远程关机权限设置无效。');
+      updated.remoteShutdownEnabled = patch.remoteShutdownEnabled;
+    }
+    if ('remoteShutdownDelaySec' in patch) {
+      if (!validShutdownDelaySec(patch.remoteShutdownDelaySec)) throw new Error('远程关机延迟时间超出允许范围（15~600 秒）。');
+      updated.remoteShutdownDelaySec = patch.remoteShutdownDelaySec;
     }
     if ('autoCheckUpdates' in patch) {
       if (typeof patch.autoCheckUpdates !== 'boolean') throw new Error('自动检查更新设置无效。');

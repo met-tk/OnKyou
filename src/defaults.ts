@@ -50,6 +50,8 @@ export const defaultSettings: Settings = {
   libraryZoom: 1,
   backgroundSync: false,
   lanHost: 'auto',
+  remoteShutdownEnabled: false,
+  remoteShutdownDelaySec: 60,
   autoCheckUpdates: true,
   ignoredUpdateVersion: '',
   ignoredDuplicateRjIds: [],

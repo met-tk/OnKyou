@@ -276,6 +276,9 @@ input[type='range']:disabled { opacity: .4; cursor: default; }
 .setting-row { padding: 25px 0; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); }
 .setting-row h3 { font-size: 13px; margin-bottom: 8px; }
 .setting-row p { font-size: 11px; color: var(--muted); }
+.remote-power-alert { margin-top: 10px; padding: 9px 12px; border-radius: 9px; border: 1px solid color-mix(in srgb, var(--danger) 45%, var(--line)); background: color-mix(in srgb, var(--danger) 10%, var(--rail)); display: inline-flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 11px; color: var(--text); }
+.remote-power-alert > svg { color: var(--danger); flex-shrink: 0; }
+.remote-power-alert .button { height: 28px; padding: 0 11px; font-size: 11px; }
 .setting-row .select-menu { min-width: 120px; }
 .toggle-switch { position: relative; flex-shrink: 0; width: 46px; height: 26px; padding: 3px; border-radius: 999px; border: 1px solid var(--line); background: var(--rail); transition: background-color .18s, border-color .18s; }
 .toggle-switch.is-on { background: var(--accent); border-color: var(--accent); }

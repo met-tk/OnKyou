@@ -3,7 +3,7 @@ import {
   ArrowDownUp, ArrowLeft, ArrowRight, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
   Clock3, Disc3, ExternalLink, FileText, FolderOpen, FolderPlus, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
-  ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus,
+  ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
   RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
   Shield, Shuffle, SkipBack, SkipForward, Smartphone, Sparkles, Trash2, Unplug, Video, Wifi, X,
 } from 'lucide-react';
@@ -12,7 +12,7 @@ import {
   fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getImage, native,
   type BatchSyncProgress, type FloatingLyricsState, type LibraryResponse, type LibrarySource, type LocalSettings,
   type MobileEntry, type MobileSubtitleOption, type MobileUpdateState, type MobileWork, type Pairing,
-  type PlaybackState, type QueueTrack, type SubtitleContentResponse,
+  type PlaybackState, type QueueTrack, type RemotePowerStatus, type RemoteShutdownPhase, type SubtitleContentResponse,
 } from './api';
 import ImageLightbox from './ImageLightbox';
 import MarqueeText from './MarqueeText';
@@ -115,6 +115,7 @@ const initialPlayback: PlaybackState = {
   workId: null, entryId: null, source: 'local', title: '', artist: '', coverPath: null,
   playing: false, error: null, positionMs: 0, durationMs: 0, index: 0, count: 0, repeatMode: 0,
   shuffle: false, speed: 1, queue: [], sleepMode: 'off', sleepRemainingMs: 0,
+  sleepShutdownPc: false, remoteShutdownPhase: 'idle', remoteShutdownRemainingSec: 0, remoteShutdownMessage: '',
 };
 
 const initialFloatingLyrics: FloatingLyricsState = {
@@ -322,6 +323,12 @@ function App() {
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [sleepSheetOpen, setSleepSheetOpen] = useState(false);
   const [sleepCustomMinutes, setSleepCustomMinutes] = useState('');
+  const [sleepShutdownIntent, setSleepShutdownIntent] = useState(false);
+  const [remotePower, setRemotePower] = useState<RemotePowerStatus | null>(null);
+  const [remotePowerLoading, setRemotePowerLoading] = useState(false);
+  const [remotePowerBusy, setRemotePowerBusy] = useState(false);
+  const powerReqSeqRef = useRef(0);
+  const prevPowerPhaseRef = useRef<RemoteShutdownPhase>('idle');
   const [queueSheetOpen, setQueueSheetOpen] = useState(false);
   const [playlistSheetTarget, setPlaylistSheetTarget] = useState<string[] | null>(null);
   const [textPreviewEntry, setTextPreviewEntry] = useState<MobileEntry | null>(null);
@@ -992,12 +999,17 @@ function App() {
     userNavigatedRef.current = true;
     const epoch = ++pairingEpochRef.current;
     refreshSeqRef.current.lan += 1;
+    powerReqSeqRef.current += 1;
+    setSleepShutdownIntent(false);
+    setRemotePower(null);
     setBusy(true);
     setError('');
     try {
       const connected = await native.pair({ qr: qr.trim(), deviceName: 'Android 音境' });
       if (epoch !== pairingEpochRef.current) return;
       setPairing(connected);
+      setSleepShutdownIntent(false);
+      setRemotePower(null);
       setQrInput('');
       setLibrarySource('lan');
       setScreen('library');
@@ -1015,6 +1027,7 @@ function App() {
     userNavigatedRef.current = true;
     pairingEpochRef.current += 1;
     refreshSeqRef.current.lan += 1;
+    powerReqSeqRef.current += 1;
     await native.disconnect();
     subtitleListCache.current.clear();
     subtitleContentCache.current.clear();
@@ -1027,6 +1040,8 @@ function App() {
     setPairing(null);
     setLanLibrary(null);
     setOnline(false);
+    setSleepShutdownIntent(false);
+    setRemotePower(null);
     setError('');
     setWorkError('');
     setSleepError('');
@@ -1188,14 +1203,103 @@ function App() {
     setScreen('player');
   };
 
-  const applySleep = async (mode: 'off' | 'timer' | 'track', minutes?: number) => {
+  const refreshRemotePower = useCallback(async () => {
+    const reqSeq = ++powerReqSeqRef.current;
+    const epoch = pairingEpochRef.current;
+    if (!pairing) {
+      setRemotePower(null);
+      setSleepShutdownIntent(false);
+      setRemotePowerLoading(false);
+      return;
+    }
+    setRemotePowerLoading(true);
     try {
-      await native.setSleep({ mode, minutes });
+      const status = await native.getRemotePowerStatus();
+      if (epoch !== pairingEpochRef.current || reqSeq !== powerReqSeqRef.current) return;
+      setRemotePower(status);
+      if (!status.paired || (status.reachable && (!status.supported || !status.enabled))) {
+        setSleepShutdownIntent(false);
+      }
+    } catch (failure) {
+      if (epoch === pairingEpochRef.current && reqSeq === powerReqSeqRef.current) {
+        setSleepError(errorMessage(failure));
+      }
+    } finally {
+      if (epoch === pairingEpochRef.current && reqSeq === powerReqSeqRef.current) {
+        setRemotePowerLoading(false);
+      }
+    }
+  }, [pairing]);
+
+  useEffect(() => {
+    if (!sleepSheetOpen) {
+      setSleepShutdownIntent(false);
+      return;
+    }
+    if (!pairing) return;
+    void refreshRemotePower();
+  }, [sleepSheetOpen, pairing, refreshRemotePower]);
+
+  const sleepMode = playback.sleepMode === 'timer' || playback.sleepMode === 'track' ? playback.sleepMode : 'off';
+  const canArmShutdown = Boolean(pairing && remotePower?.reachable && remotePower.supported && remotePower.enabled);
+  const sleepShutdownActive = sleepMode !== 'off'
+    ? Boolean(playback.sleepShutdownPc)
+    : (sleepShutdownIntent && canArmShutdown);
+
+  const toggleSleepShutdown = async (enabled: boolean) => {
+    setSleepError('');
+    if (enabled && !canArmShutdown) return;
+    if (sleepMode !== 'off') {
+      setRemotePowerBusy(true);
+      try {
+        await native.setSleepShutdown({ enabled });
+        setPlayback(previous => ({ ...previous, sleepShutdownPc: enabled }));
+        setSleepShutdownIntent(false);
+      } catch (failure) {
+        setSleepError(errorMessage(failure));
+      } finally {
+        setRemotePowerBusy(false);
+      }
+      return;
+    }
+    setSleepShutdownIntent(enabled);
+  };
+
+  const cancelRemoteShutdown = async () => {
+    const epoch = pairingEpochRef.current;
+    setRemotePowerBusy(true);
+    setSleepError('');
+    try {
+      const status = await native.cancelRemoteShutdown();
+      if (epoch !== pairingEpochRef.current) return;
+      setRemotePower(status);
+      setPlayback(previous => ({
+        ...previous,
+        remoteShutdownPhase: 'cancelled',
+        remoteShutdownRemainingSec: 0,
+        remoteShutdownMessage: status.cancelled ? '已取消电脑关机计划。' : '电脑当前没有待执行的关机计划。',
+      }));
+    } catch (failure) {
+      if (epoch === pairingEpochRef.current) setSleepError(errorMessage(failure));
+    } finally {
+      setRemotePowerBusy(false);
+    }
+  };
+
+  const applySleep = async (mode: 'off' | 'timer' | 'track', minutes?: number) => {
+    const shutdownPc = mode !== 'off' && Boolean(pairing) && (
+      sleepMode !== 'off' ? Boolean(playback.sleepShutdownPc) : (sleepShutdownIntent && canArmShutdown)
+    );
+    try {
+      await native.setSleep({ mode, minutes, shutdownPc });
       setPlayback(previous => ({
         ...previous,
         sleepMode: mode,
         sleepRemainingMs: mode === 'timer' && minutes ? minutes * 60_000 : 0,
+        sleepShutdownPc: shutdownPc,
       }));
+      // 一次性关机意图在提交或关闭定时后立即清零，防止跨睡眠定时周期粘滞误关电脑。
+      setSleepShutdownIntent(false);
       setSleepError('');
       setSleepSheetOpen(false);
     } catch (failure) { setSleepError(errorMessage(failure)); }
@@ -1819,10 +1923,37 @@ function App() {
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
   const shuffleEnabled = Boolean(playback.shuffle);
   const modeLabel = shuffleEnabled ? '随机播放' : ['顺序播放', '单曲循环', '列表循环'][repeatMode];
-  const sleepMode = playback.sleepMode === 'timer' || playback.sleepMode === 'track' ? playback.sleepMode : 'off';
   const sleepRemainingMs = typeof playback.sleepRemainingMs === 'number' ? playback.sleepRemainingMs : 0;
-  const sleepLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)}` : sleepMode === 'track' ? '播完本曲' : '定时';
-  const sleepAriaLabel = sleepMode === 'timer' ? `${formatSleepClock(sleepRemainingMs)} 后暂停` : sleepMode === 'track' ? '播完本曲暂停' : '睡眠定时';
+  const remoteShutdownPhase: RemoteShutdownPhase = (
+    playback.remoteShutdownPhase === 'sending'
+    || playback.remoteShutdownPhase === 'scheduled'
+    || playback.remoteShutdownPhase === 'cancelled'
+    || playback.remoteShutdownPhase === 'error'
+  ) ? playback.remoteShutdownPhase : 'idle';
+  const remoteShutdownRemainingSec = typeof playback.remoteShutdownRemainingSec === 'number' ? playback.remoteShutdownRemainingSec : 0;
+  const remoteShutdownMessage = typeof playback.remoteShutdownMessage === 'string' ? playback.remoteShutdownMessage : '';
+  useEffect(() => {
+    const previous = prevPowerPhaseRef.current;
+    prevPowerPhaseRef.current = remoteShutdownPhase;
+    if (previous === 'scheduled' && remoteShutdownPhase !== 'scheduled') {
+      setRemotePower(current => current ? { ...current, pending: false, remainingSec: 0 } : current);
+    }
+  }, [remoteShutdownPhase]);
+  const sleepShutdownPc = Boolean(playback.sleepShutdownPc) && sleepMode !== 'off';
+  const sleepLabel = sleepMode === 'timer'
+    ? `${formatSleepClock(sleepRemainingMs)}`
+    : sleepMode === 'track'
+      ? '播完本曲'
+      : remoteShutdownPhase === 'scheduled' && remoteShutdownRemainingSec > 0
+        ? `关机 ${remoteShutdownRemainingSec}s`
+        : '定时';
+  const sleepAriaLabel = sleepMode === 'timer'
+    ? `${formatSleepClock(sleepRemainingMs)} 后暂停${sleepShutdownPc ? '并关闭电脑' : ''}`
+    : sleepMode === 'track'
+      ? `播完本曲暂停${sleepShutdownPc ? '并关闭电脑' : ''}`
+      : remoteShutdownPhase === 'scheduled'
+        ? `电脑将在 ${remoteShutdownRemainingSec} 秒后关机，点击管理`
+        : '睡眠定时';
   const sortLabel = sortMode === 'added' ? '添加时间' : sortMode === 'title' ? '标题排序' : sortMode === 'recent' ? '最近收听' : '列表顺序';
   const queueItems = playback.queue ?? [];
 
@@ -2697,11 +2828,14 @@ function App() {
             </button>
             <button
               type="button"
-              className={`player-sleep-btn ${sleepMode !== 'off' ? 'active' : ''}`}
+              className={`player-sleep-btn ${sleepMode !== 'off' || remoteShutdownPhase === 'scheduled' ? 'active' : ''}`}
               aria-label={sleepAriaLabel}
               onClick={() => { setSleepError(''); setSleepSheetOpen(true); }}
             >
-              <Moon size={14} /><span>{sleepLabel}</span>
+              {sleepMode === 'off' && remoteShutdownPhase === 'scheduled'
+                ? <Power size={14} />
+                : <><Moon size={14} />{sleepShutdownPc && <Power size={12} />}</>}
+              <span>{sleepLabel}</span>
             </button>
           </div>
         </main>
@@ -2865,7 +2999,22 @@ function App() {
         customMinutes={sleepCustomMinutes}
         onCustomMinutesChange={setSleepCustomMinutes}
         onSelect={(mode, minutes) => void applySleep(mode, minutes)}
-        onClose={() => { setSleepError(''); setSleepSheetOpen(false); }}
+        onClose={() => {
+          setSleepError('');
+          if (sleepMode === 'off') setSleepShutdownIntent(false);
+          setSleepSheetOpen(false);
+        }}
+        paired={Boolean(pairing)}
+        shutdownPc={sleepShutdownActive}
+        onToggleShutdownPc={enabled => void toggleSleepShutdown(enabled)}
+        remotePower={remotePower}
+        remotePowerLoading={remotePowerLoading}
+        remotePowerBusy={remotePowerBusy}
+        remoteShutdownPhase={remoteShutdownPhase}
+        remoteShutdownRemainingSec={remoteShutdownRemainingSec}
+        remoteShutdownMessage={remoteShutdownMessage}
+        onRefreshRemotePower={() => void refreshRemotePower()}
+        onCancelRemoteShutdown={() => void cancelRemoteShutdown()}
         error={sleepError}
       />
 

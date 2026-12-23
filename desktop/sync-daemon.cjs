@@ -180,8 +180,12 @@ async function main() {
         pid: process.pid,
         preferredHost,
         lanStatus: lanServer.getStatus(),
+        powerStatus: lanServer.getPowerStatus(),
         lastError,
       };
+    }
+    if (method === 'cancelShutdown') {
+      return lanServer.cancelShutdown();
     }
     if (method === 'getHosts') return lanServer.getHosts();
     if (method === 'start') {
@@ -193,6 +197,7 @@ async function main() {
         pid: process.pid,
         preferredHost,
         lanStatus,
+        powerStatus: lanServer.getPowerStatus(),
         lastError,
       };
     }
@@ -200,7 +205,12 @@ async function main() {
     if (method === 'listDevices') return lanServer.listDevices();
     if (method === 'revokeDevice') return lanServer.revokeDevice(params?.id);
     if (method === 'reload') {
+      const before = await readFileSignature();
       await library.reloadFromDisk();
+      const after = await readFileSignature();
+      if (after && after !== before) {
+        await library.reloadFromDisk();
+      }
       lastFileSignature = await readFileSignature();
       preferredHost = syncDesiredHost();
       return { reloaded: true };

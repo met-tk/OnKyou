@@ -23,6 +23,7 @@ import javax.crypto.spec.GCMParameterSpec;
 final class PairingStore {
     private static final String ALIAS = "onkyou_mobile_pairing_v1";
     private static final String PREFERENCES = "onkyou_mobile_secure";
+    private static final Object STORE_LOCK = new Object();
     private final SharedPreferences preferences;
 
     PairingStore(Context context) {
@@ -30,42 +31,65 @@ final class PairingStore {
     }
 
     JSONObject load() {
-        String blob = preferences.getString("pairing", null);
-        if (blob == null) return null;
-        try {
-            byte[] encrypted = Base64.decode(blob, Base64.NO_WRAP);
-            if (encrypted.length <= 12) throw new IllegalArgumentException("Invalid pairing");
-            byte[] iv = new byte[12];
-            System.arraycopy(encrypted, 0, iv, 0, iv.length);
-            SecretKey secret = key(false);
-            if (secret == null) return null;
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
-            byte[] plaintext = cipher.doFinal(encrypted, iv.length, encrypted.length - iv.length);
-            return new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
-        } catch (BadPaddingException | IllegalBlockSizeException | InvalidKeyException | IllegalArgumentException | JSONException corrupted) {
-            clear();
-            return null;
-        } catch (Exception transientFailure) {
-            return null;
+        synchronized (STORE_LOCK) {
+            String blob = preferences.getString("pairing", null);
+            if (blob == null) return null;
+            try {
+                byte[] encrypted = Base64.decode(blob, Base64.NO_WRAP);
+                if (encrypted.length <= 12) throw new IllegalArgumentException("Invalid pairing");
+                byte[] iv = new byte[12];
+                System.arraycopy(encrypted, 0, iv, 0, iv.length);
+                SecretKey secret = key(false);
+                if (secret == null) return null;
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
+                byte[] plaintext = cipher.doFinal(encrypted, iv.length, encrypted.length - iv.length);
+                return new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
+            } catch (BadPaddingException | IllegalBlockSizeException | InvalidKeyException | IllegalArgumentException | JSONException corrupted) {
+                clear();
+                return null;
+            } catch (Exception transientFailure) {
+                return null;
+            }
         }
     }
 
     void save(JSONObject pairing) throws Exception {
-        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key(true));
-        byte[] iv = cipher.getIV();
-        if (iv == null || iv.length != 12) throw new IllegalStateException("Unsupported pairing IV");
-        byte[] ciphertext = cipher.doFinal(pairing.toString().getBytes(StandardCharsets.UTF_8));
-        byte[] encrypted = new byte[iv.length + ciphertext.length];
-        System.arraycopy(iv, 0, encrypted, 0, iv.length);
-        System.arraycopy(ciphertext, 0, encrypted, iv.length, ciphertext.length);
-        if (!preferences.edit().putString("pairing", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()) {
-            throw new IllegalStateException("Unable to save pairing");
+        synchronized (STORE_LOCK) {
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, key(true));
+            byte[] iv = cipher.getIV();
+            if (iv == null || iv.length != 12) throw new IllegalStateException("Unsupported pairing IV");
+            byte[] ciphertext = cipher.doFinal(pairing.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] encrypted = new byte[iv.length + ciphertext.length];
+            System.arraycopy(iv, 0, encrypted, 0, iv.length);
+            System.arraycopy(ciphertext, 0, encrypted, iv.length, ciphertext.length);
+            if (!preferences.edit().putString("pairing", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()) {
+                throw new IllegalStateException("Unable to save pairing");
+            }
         }
     }
 
-    void clear() { preferences.edit().remove("pairing").apply(); }
+    boolean updateHostPortIfMatches(String fingerprint, String deviceId, String token, String host, int port) throws Exception {
+        synchronized (STORE_LOCK) {
+            JSONObject current = load();
+            if (current == null) return false;
+            if (!fingerprint.equals(current.optString("fingerprint", ""))
+                    || !deviceId.equals(current.optString("deviceId", ""))
+                    || !token.equals(current.optString("token", ""))) {
+                return false;
+            }
+            current.put("host", host).put("port", port);
+            save(current);
+            return true;
+        }
+    }
+
+    void clear() {
+        synchronized (STORE_LOCK) {
+            preferences.edit().remove("pairing").commit();
+        }
+    }
 
     private SecretKey key(boolean allowRegenerate) throws Exception {
         KeyStore store = KeyStore.getInstance("AndroidKeyStore");
