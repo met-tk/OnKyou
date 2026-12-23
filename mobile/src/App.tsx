@@ -25,6 +25,7 @@ import UpdateSheet, { UpdateSettings } from './UpdateSheet';
 import { isUpdating, updateError } from '../../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../../shared/recentSearches';
 import { scoreWorkSearch, tokenizeSearchQuery } from '../../shared/search';
+import { compareReleaseDate, compareWorkCode } from '../../shared/sort';
 import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../../shared/copyText';
 import { version as appVersion } from '../package.json';
 
@@ -33,7 +34,7 @@ type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings' | 'sourc
 type ThemeId = 'dark-pink' | 'night-blue' | 'ink-green' | 'light-pink' | 'mist-blue' | 'warm-cream';
 type GridColumns = 1 | 2 | 3;
 type ViewMode = 'grid' | 'list';
-type SortMode = 'added' | 'title' | 'recent' | 'playlist';
+type SortMode = 'added' | 'title' | 'recent' | 'rj-asc' | 'rj-desc' | 'release-desc' | 'release-asc' | 'playlist';
 type FormatFilter = 'all' | 'FLAC' | 'WAV' | 'MP3' | 'MP4';
 type LibraryFilter = { kind: 'tag' | 'circle' | 'cv'; value: string } | null;
 
@@ -145,6 +146,7 @@ const initialFloatingLyrics: FloatingLyricsState = {
   locked: false,
   overlayGranted: false,
   ignoringBatteryOptimizations: true,
+  compactContext: 'next',
 };
 
 function formatTime(ms: number) {
@@ -397,6 +399,7 @@ function App() {
   const [renamingPlaylistValue, setRenamingPlaylistValue] = useState('');
   const [confirmDeleteDrawerPlaylistId, setConfirmDeleteDrawerPlaylistId] = useState<string | null>(null);
   const [confirmRemoveRootId, setConfirmRemoveRootId] = useState<string | null>(null);
+  const [confirmRemoveSelectedWorks, setConfirmRemoveSelectedWorks] = useState(false);
 
   // Work detail inline metadata editor
   const [workEditorOpen, setWorkEditorOpen] = useState(false);
@@ -1253,7 +1256,7 @@ function App() {
     setQuery('');
     clearLibraryFilter();
     setPlaylistDrawerOpen(false);
-    setSortMode(next !== 'all' && next !== 'recent' && next !== 'favorites' ? 'playlist' : 'added');
+    setSortMode(next !== 'all' && next !== 'recent' && next !== 'favorites' ? 'playlist' : next === 'recent' ? 'recent' : 'added');
   };
 
   const openSettings = (from: 'library' | 'connection') => {
@@ -1525,6 +1528,16 @@ function App() {
     }
   };
 
+  const setFloatingLyricsContext = async (compactContext: 'next' | 'prev') => {
+    if (!Capacitor.isNativePlatform()) return;
+    try {
+      const state = await native.setFloatingLyrics({ compactContext });
+      setFloatingLyrics(state);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    }
+  };
+
   const requestKeepAliveExemption = async () => {
     if (!Capacitor.isNativePlatform()) return;
     try {
@@ -1720,6 +1733,43 @@ function App() {
     } catch (failure) { setError(errorMessage(failure)); }
     finally {
       if (latest) setLocalLibrary(latest);
+      setBusy(false);
+    }
+  };
+
+  const handleBulkRemoveWorks = async () => {
+    if (librarySource !== 'local' || selectedWorkIds.size === 0 || busy) return;
+    const ids = [...selectedWorkIds];
+    setBusy(true);
+    try {
+      const nextLib = await native.localRemoveWorks({ workIds: ids });
+      setLocalLibrary(nextLib);
+      if (work && ids.includes(work.id)) {
+        setWork(null);
+        setEntries([]);
+        setScreen('library');
+      }
+      setSelectMode(false);
+      setSelectedWorkIds(new Set());
+      setConfirmRemoveSelectedWorks(false);
+      showToast(`已移出 ${ids.length} 部作品索引（源文件已保留）`);
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreIgnoredWorks = async (ids: string[]) => {
+    if (!ids.length || busy) return;
+    setBusy(true);
+    try {
+      const nextLib = await native.localRestoreIgnoredWorks({ workIds: ids });
+      setLocalLibrary(nextLib);
+      showToast(ids.length > 1 ? `已恢复 ${ids.length} 部作品索引` : '已恢复作品索引');
+    } catch (failure) {
+      setError(errorMessage(failure));
+    } finally {
       setBusy(false);
     }
   };
@@ -1961,6 +2011,10 @@ function App() {
 
     const compareBase = (a: MobileWork, b: MobileWork) => {
       if (sortMode === 'title') return a.title.localeCompare(b.title, 'zh-CN');
+      if (sortMode === 'rj-asc') return compareWorkCode(a, b, 'asc');
+      if (sortMode === 'rj-desc') return compareWorkCode(a, b, 'desc');
+      if (sortMode === 'release-desc') return compareReleaseDate(a, b, 'desc');
+      if (sortMode === 'release-asc') return compareReleaseDate(a, b, 'asc');
       if (sortMode === 'recent') return String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || ''));
       if (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist) return String(b.addedAt || '').localeCompare(String(a.addedAt || ''));
       return 0;
@@ -1972,7 +2026,7 @@ function App() {
         .map(entry => entry.item);
     }
     const matched = scored.map(entry => entry.item);
-    if (sortMode === 'title' || sortMode === 'recent' || (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist)) {
+    if (sortMode === 'title' || sortMode === 'rj-asc' || sortMode === 'rj-desc' || sortMode === 'release-desc' || sortMode === 'release-asc' || sortMode === 'recent' || (sortMode === 'added' && shelf !== 'recent' && !currentPlaylist)) {
       return matched.slice().sort(compareBase);
     }
     return matched;
@@ -2048,11 +2102,31 @@ function App() {
       : remoteShutdownPhase === 'scheduled'
         ? `电脑将在 ${remoteShutdownRemainingSec} 秒后关机，点击管理`
         : '睡眠定时';
-  const sortLabel = sortMode === 'added' ? '添加时间' : sortMode === 'title' ? '标题排序' : sortMode === 'recent' ? '最近收听' : '列表顺序';
+  useEffect(() => {
+    if (!selectMode || selectedWorkIds.size === 0) setConfirmRemoveSelectedWorks(false);
+  }, [selectMode, selectedWorkIds.size]);
+
+  const sortLabel = sortMode === 'added'
+    ? '添加时间'
+    : sortMode === 'title'
+      ? '标题排序'
+      : sortMode === 'rj-asc'
+        ? 'RJ 号升序'
+        : sortMode === 'rj-desc'
+          ? 'RJ 号降序'
+          : sortMode === 'release-desc'
+            ? '发售日期降序'
+            : sortMode === 'release-asc'
+              ? '发售日期升序'
+              : sortMode === 'recent'
+                ? '最近收听'
+                : '列表顺序';
   const queueItems = playback.queue ?? [];
 
   const cycleSort = () => {
-    const order: SortMode[] = currentPlaylist ? ['playlist', 'added', 'title', 'recent'] : ['added', 'title', 'recent'];
+    const order: SortMode[] = currentPlaylist
+      ? ['playlist', 'added', 'title', 'recent', 'rj-asc', 'rj-desc', 'release-desc', 'release-asc']
+      : ['added', 'title', 'recent', 'rj-asc', 'rj-desc', 'release-desc', 'release-asc'];
     const next = order[(order.indexOf(sortMode) + 1) % order.length];
     setSortMode(next);
   };
@@ -2456,6 +2530,45 @@ function App() {
                 ))}
               </div>
             )}
+            {(localLibrary?.ignoredWorks?.length ?? 0) > 0 && (
+              <section className="ignored-works-section" aria-label="已移出索引的作品">
+                <div className="ignored-works-head">
+                  <strong>已移出索引 ({localLibrary!.ignoredWorks!.length})</strong>
+                  {localLibrary!.ignoredWorks!.length > 1 && (
+                    <button
+                      type="button"
+                      className="icon-chip-btn"
+                      aria-label="全部恢复作品索引"
+                      title="全部恢复"
+                      disabled={busy}
+                      onClick={() => void handleRestoreIgnoredWorks(localLibrary!.ignoredWorks!.map(item => item.id))}
+                    >
+                      <RotateCcw size={16} />
+                    </button>
+                  )}
+                </div>
+                <div className="roots-list">
+                  {localLibrary!.ignoredWorks!.map(item => (
+                    <div key={item.id} className="root-card">
+                      <div className="root-info">
+                        <strong>{item.title}</strong>
+                        <small>{item.rjId || '本地作品'}</small>
+                      </div>
+                      <button
+                        type="button"
+                        className="icon-chip-btn"
+                        aria-label={`恢复 ${item.title}`}
+                        title="恢复索引"
+                        disabled={busy}
+                        onClick={() => void handleRestoreIgnoredWorks([item.id])}
+                      >
+                        <RotateCcw size={16} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
             {error && <p className="error-box" role="alert">{error}</p>}
           </div>
         </main>
@@ -2533,6 +2646,27 @@ function App() {
                       )}
                       <button type="button" className={`icon-chip-btn ${floatingLyrics.enabled ? 'active' : ''}`} aria-label={floatingLyrics.enabled ? '关闭桌面悬浮歌词' : '开启桌面悬浮歌词'} aria-pressed={floatingLyrics.enabled} onClick={() => void toggleFloatingLyrics()}>
                         <Captions size={17} />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="setting-row stacked">
+                    <span>悬浮歌词双行显示</span>
+                    <div className="setting-options" role="group" aria-label="悬浮歌词双行显示">
+                      <button
+                        type="button"
+                        className={(floatingLyrics.compactContext ?? 'next') === 'next' ? 'selected' : ''}
+                        aria-pressed={(floatingLyrics.compactContext ?? 'next') === 'next'}
+                        onClick={() => void setFloatingLyricsContext('next')}
+                      >
+                        当前 + 下句
+                      </button>
+                      <button
+                        type="button"
+                        className={floatingLyrics.compactContext === 'prev' ? 'selected' : ''}
+                        aria-pressed={floatingLyrics.compactContext === 'prev'}
+                        onClick={() => void setFloatingLyricsContext('prev')}
+                      >
+                        上句 + 当前
                       </button>
                     </div>
                   </div>
@@ -2953,7 +3087,21 @@ function App() {
           <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || busy || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds])}>
             <Sparkles size={19} />
           </button>
-          <button type="button" aria-label="退出多选" title="取消" disabled={busy} onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); }}>
+          {librarySource === 'local' && (confirmRemoveSelectedWorks ? (
+            <>
+              <button type="button" className="multiselect-danger" aria-label="确认移出音声库（不删除源文件）" title="确认移出索引（保留源文件）" disabled={selectedWorkIds.size === 0 || busy} onClick={() => void handleBulkRemoveWorks()}>
+                <Check size={19} />
+              </button>
+              <button type="button" aria-label="取消移出" title="取消移出" disabled={busy} onClick={() => setConfirmRemoveSelectedWorks(false)}>
+                <X size={19} />
+              </button>
+            </>
+          ) : (
+            <button type="button" className="multiselect-danger" aria-label="移出音声库（不删除源文件）" title="移出索引（不删除源文件）" disabled={selectedWorkIds.size === 0 || busy} onClick={() => setConfirmRemoveSelectedWorks(true)}>
+              <Trash2 size={19} />
+            </button>
+          ))}
+          <button type="button" aria-label="退出多选" title="取消" disabled={busy} onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); setConfirmRemoveSelectedWorks(false); }}>
             <X size={19} />
           </button>
         </div>

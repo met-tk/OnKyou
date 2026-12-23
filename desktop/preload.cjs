@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   addRoot: invoke('addRoot'),
   rescan: invoke('rescan'),
   removeRoot: invoke('removeRoot'),
+  removeWorks: invoke('removeWorks'),
+  restoreIgnoredWorks: invoke('restoreIgnoredWorks'),
   createPlaylist: invoke('createPlaylist'),
   renamePlaylist: invoke('renamePlaylist'),
   deletePlaylist: invoke('deletePlaylist'),

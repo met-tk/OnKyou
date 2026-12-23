@@ -457,6 +457,10 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .player-icon-extra.active { color: var(--accent) !important; background: var(--raised); }
 .multiselect-bar { position: fixed; z-index: 9; left: 50%; bottom: calc(12px + var(--safe-area-inset-bottom, env(safe-area-inset-bottom))); transform: translateX(-50%); width: min(calc(100% - 24px), 520px); height: 56px; display: flex; align-items: center; justify-content: space-around; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--raised-strong); box-shadow: 0 12px 28px var(--shadow); }
 .multiselect-bar button { width: 44px; height: 44px; display: grid; place-items: center; border: 0; border-radius: 10px; background: transparent; color: var(--accent); }
+.multiselect-bar button.multiselect-danger { color: var(--danger, #e57a7f); }
+.ignored-works-section { margin-top: 22px; display: flex; flex-direction: column; gap: 10px; }
+.ignored-works-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 0 2px; }
+.ignored-works-head strong { font-size: 13px; color: var(--muted); font-weight: 550; }
 .drawer-header-actions { display: flex; align-items: center; gap: 4px; }
 .drawer-playlist-create { display: flex; gap: 6px; padding: 6px 8px 10px; }
 .drawer-playlist-create input, .drawer-playlist-rename input, .playlist-create-row input { flex: 1; min-width: 0; height: 38px; padding: 0 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--raised); color: var(--text); font-size: 12px; }

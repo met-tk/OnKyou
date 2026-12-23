@@ -21,12 +21,14 @@ const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac',
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
 const DESKTOP_LYRICS_MODES = new Set(['scroll', 'compact']);
 const DESKTOP_LYRICS_ALIGNS = new Set(['center', 'stagger']);
+const DESKTOP_LYRICS_COMPACT_CONTEXTS = new Set(['next', 'prev']);
 const DESKTOP_LYRICS_PALETTES = new Set(['theme', 'sakura', 'amber', 'cyan', 'emerald', 'pure']);
 const DEFAULT_DESKTOP_LYRICS = {
   enabled: false,
   locked: false,
   mode: 'scroll',
   align: 'center',
+  compactContext: 'next',
   fontSize: 28,
   palette: 'theme',
   offsetMs: 0,
@@ -130,6 +132,50 @@ async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
 const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', remoteShutdownEnabled: false, remoteShutdownDelaySec: DEFAULT_SHUTDOWN_DELAY_SEC, autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], recentSearches: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
+const WORK_ID_HEX_RE = /^[0-9a-f]{24}$/i;
+const MAX_IGNORED_WORKS = 10000;
+const savedIgnoredWorks = value => {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rawId = typeof item.id === 'string' ? item.id.trim().toLowerCase() : '';
+    const rawPath = typeof item.path === 'string' ? item.path.trim() : '';
+    if (!WORK_ID_HEX_RE.test(rawId) || !rawPath || rawPath.length > 4096 || seen.has(rawId)) continue;
+    seen.add(rawId);
+    const rjId = typeof item.rjId === 'string' && WORKNO_RE.test(item.rjId.trim().toUpperCase())
+      ? item.rjId.trim().toUpperCase()
+      : null;
+    result.push({
+      id: rawId,
+      rootId: typeof item.rootId === 'string' ? item.rootId.trim().slice(0, 64) : '',
+      path: rawPath,
+      title: typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 1000) : path.basename(rawPath),
+      rjId,
+      removedAt: typeof item.removedAt === 'string' && Number.isFinite(Date.parse(item.removedAt))
+        ? new Date(item.removedAt).toISOString()
+        : new Date(0).toISOString(),
+    });
+    if (result.length >= MAX_IGNORED_WORKS) break;
+  }
+  return result;
+};
+const normalizeWorkIdList = value => {
+  const list = Array.isArray(value) ? value : [value];
+  if (!list.length || list.length > MAX_IGNORED_WORKS) throw new Error('作品索引无效。');
+  const seen = new Set();
+  const ids = [];
+  for (const raw of list) {
+    if (typeof raw !== 'string' || !WORK_ID_HEX_RE.test(raw.trim())) throw new Error('作品索引无效。');
+    const id = raw.trim().toLowerCase();
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+  return ids;
+};
 const savedIgnoredVersion = value => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value.trim()) ? value.trim() : '';
 const savedIgnoredRjIds = value => Array.isArray(value)
   ? [...new Set(value.map(item => typeof item === 'string' ? item.trim().toUpperCase() : '').filter(item => WORKNO_RE.test(item)))].slice(0, 5000)
@@ -184,6 +230,7 @@ function sanitizeDesktopLyrics(raw, fallback = DEFAULT_DESKTOP_LYRICS) {
     locked: typeof raw.locked === 'boolean' ? raw.locked : base.locked,
     mode: DESKTOP_LYRICS_MODES.has(raw.mode) ? raw.mode : base.mode,
     align: DESKTOP_LYRICS_ALIGNS.has(raw.align) ? raw.align : base.align,
+    compactContext: DESKTOP_LYRICS_COMPACT_CONTEXTS.has(raw.compactContext) ? raw.compactContext : (base.compactContext || 'next'),
     fontSize,
     palette: DESKTOP_LYRICS_PALETTES.has(raw.palette) ? raw.palette : base.palette,
     offsetMs,
@@ -362,7 +409,7 @@ class LibraryStore {
     this.metadataCache = null;
     this.cacheWriteQueue = Promise.resolve();
     this.logWriteQueue = Promise.resolve();
-    this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
+    this.state = { version: 1, roots: [], works: [], playlists: [], ignoredWorks: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
     this.entries = new Map();
     this.hasScanned = false;
     this.stateVersion = 0;
@@ -383,6 +430,7 @@ class LibraryStore {
       ...saved,
       scanId: typeof saved.scanId === 'string' ? saved.scanId : '',
       playlists: savedPlaylists(saved.playlists),
+      ignoredWorks: savedIgnoredWorks(saved.ignoredWorks),
       settings: {
         ...DEFAULT_SETTINGS,
         ...saved.settings,
@@ -484,7 +532,7 @@ class LibraryStore {
     return copy;
   }
 
-  getLibrary() { return structuredClone({ roots: this.state.roots, works: this.state.works.map(work => this.publicWork(work)), playlists: this.state.playlists, settings: this.state.settings, warnings: this.state.warnings }); }
+  getLibrary() { return structuredClone({ roots: this.state.roots, works: this.state.works.map(work => this.publicWork(work)), playlists: this.state.playlists, ignoredWorks: this.state.ignoredWorks || [], settings: this.state.settings, warnings: this.state.warnings }); }
   work(id) { const work = this.state.works.find(item => item.id === id); if (!work) throw new Error('作品不在音声库中，请重新扫描。'); return work; }
 
   playlist(id) {
@@ -723,6 +771,10 @@ class LibraryStore {
     // 只更新索引，绝不操作作品源文件。
     const runRemove = async () => {
       this.state.roots = this.state.roots.filter(root => root.id !== id);
+      const remainingRootIds = new Set(this.state.roots.map(root => root.id));
+      if (Array.isArray(this.state.ignoredWorks) && this.state.ignoredWorks.length) {
+        this.state.ignoredWorks = this.state.ignoredWorks.filter(item => !item.rootId || item.rootId !== id || remainingRootIds.has(item.rootId));
+      }
       await this._performRescan();
       if (!this.readOnly) {
         this.state.scanId = crypto.randomUUID();
@@ -734,8 +786,77 @@ class LibraryStore {
     return this.scanQueue;
   }
 
+  removeWorks(workIdOrIds) {
+    // 仅从音声库索引移除并加入忽略名单，绝不删除磁盘源文件。
+    const ids = normalizeWorkIdList(workIdOrIds);
+    const runRemoveWorks = async () => {
+      if (this.readOnly) throw new Error('只读音声库不允许写入。');
+      const idSet = new Set(ids);
+      const existingIgnored = new Map((this.state.ignoredWorks || []).map(item => [item.id, item]));
+      const removedIds = new Set();
+      const now = new Date().toISOString();
+      const remainingWorks = [];
+      for (const work of this.state.works) {
+        if (idSet.has(work.id.toLowerCase())) {
+          removedIds.add(work.id);
+          existingIgnored.set(work.id.toLowerCase(), {
+            id: work.id.toLowerCase(),
+            rootId: work.rootId || '',
+            path: work.path,
+            title: work.title || path.basename(work.path),
+            rjId: typeof work.rjId === 'string' && WORKNO_RE.test(work.rjId.trim().toUpperCase()) ? work.rjId.trim().toUpperCase() : null,
+            removedAt: now,
+          });
+          this.entries.delete(work.id);
+        } else {
+          remainingWorks.push(work);
+        }
+      }
+      if (!removedIds.size) return this.getLibrary();
+      this.state.works = remainingWorks;
+      this.state.ignoredWorks = [...existingIgnored.values()].slice(-MAX_IGNORED_WORKS);
+      if (this.state.settings.playback && removedIds.has(this.state.settings.playback.workId)) {
+        this.state.settings.playback = null;
+      }
+      for (const playlist of this.state.playlists) {
+        const nextIds = playlist.workIds.filter(workId => !removedIds.has(workId));
+        if (nextIds.length !== playlist.workIds.length) {
+          playlist.workIds = nextIds;
+          playlist.updatedAt = now;
+        }
+      }
+      this.state.scanId = crypto.randomUUID();
+      await this.persist();
+      return this.getLibrary();
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runRemoveWorks);
+    return this.scanQueue;
+  }
+
+  restoreIgnoredWorks(workIdOrIds) {
+    // 恢复已移出索引的作品记录，并重新扫描使其回到音声库。
+    const ids = normalizeWorkIdList(workIdOrIds);
+    const runRestore = async () => {
+      if (this.readOnly) throw new Error('只读音声库不允许写入。');
+      const idSet = new Set(ids);
+      const before = this.state.ignoredWorks || [];
+      const after = before.filter(item => !idSet.has(item.id.toLowerCase()));
+      if (after.length === before.length) return this.getLibrary();
+      this.state.ignoredWorks = after;
+      await this._performRescan();
+      this.state.scanId = crypto.randomUUID();
+      await this.persist();
+      return this.getLibrary();
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runRestore);
+    return this.scanQueue;
+  }
+
   async _performRescan() {
     const previous = new Map(this.state.works.map(work => [work.id, work]));
+    const ignoredItems = this.state.ignoredWorks || [];
+    const ignoredIds = new Set(ignoredItems.map(item => item.id.toLowerCase()));
+    const ignoredPaths = new Set(ignoredItems.map(item => canonical(item.path)));
     const works = [];
     const allEntries = new Map();
     const seenMedia = new Set();
@@ -749,7 +870,7 @@ class LibraryStore {
         root.error = error.message;
         warnings.push(`${root.name}：${error.message}`);
         // 离线磁盘保留收藏和播放记录，重新接入后可继续扫描。
-        for (const work of previous.values()) if (work.rootId === root.id && !works.some(item => item.id === work.id)) works.push(work);
+        for (const work of previous.values()) if (work.rootId === root.id && !ignoredIds.has(work.id.toLowerCase()) && !ignoredPaths.has(canonical(work.path)) && !works.some(item => item.id === work.id)) works.push(work);
         continue;
       }
       const groups = new Map();
@@ -770,6 +891,7 @@ class LibraryStore {
       for (const [relative, media] of groups) {
         const workPath = path.join(root.path, ...relative.split('/').filter(Boolean));
         const id = idFor(workPath);
+        if (ignoredIds.has(id.toLowerCase()) || ignoredPaths.has(canonical(workPath))) continue;
         if (works.some(work => work.id === id)) continue;
         const old = previous.get(id);
         const local = parseFolderName(path.basename(workPath));
@@ -838,7 +960,7 @@ class LibraryStore {
           continue;
         }
         if (!loaded.found) {
-          this.state = { version: 1, roots: [], works: [], playlists: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
+          this.state = { version: 1, roots: [], works: [], playlists: [], ignoredWorks: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
           this.lastSyncedPlaylistsJson = '[]';
           this.entries = new Map();
           this.hasScanned = false;

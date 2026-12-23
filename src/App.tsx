@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
-import type { BackgroundSyncStatus, DesktopLyricsCommand, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCcw, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
+import type { BackgroundSyncStatus, DesktopLyricsCommand, DesktopLyricsCompactContext, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
 import { defaultDesktopLyrics, emptyLibrary, formatIpcError } from './defaults';
 import AudioFocusButton from './AudioFocusButton';
 import FolderTree from './FolderTree';
@@ -15,6 +15,7 @@ import UpdateDialog, { UpdateSettings } from './UpdateDialog';
 import { isUpdating, updateError } from '../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../shared/recentSearches';
 import { scoreWorkSearch, tokenizeSearchQuery } from '../shared/search';
+import { compareReleaseDate, compareWorkCode } from '../shared/sort';
 import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../shared/copyText';
 import SelectMenu from './SelectMenu';
 import SleepPopover from './SleepPopover';
@@ -155,6 +156,7 @@ export default function App() {
   const [batchFailures, setBatchFailures] = useState<string[]>([]);
   const [batchProgress, setBatchProgress] = useState<{ processed: number; total: number } | null>(null);
   const [multiSelect, setMultiSelect] = useState(false), [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [confirmRemoveSelected, setConfirmRemoveSelected] = useState(false);
   const [draggedWorkId, setDraggedWorkId] = useState<string | null>(null), [dropTargetId, setDropTargetId] = useState<string | null>(null);
   const [busy, setBusy] = useState(''), [toast, setToast] = useState(''), [queueOpen, setQueueOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView | null>(null);
@@ -475,7 +477,7 @@ export default function App() {
     } finally { setBatchProgress(null); }
   });
   const toggleFavorite = async (work: Work) => { try { if (api) updateWork(await api.updateWork(work.id, { favorite: !work.favorite })); } catch (error) { notify(error); } };
-  const stopMultiSelect = () => { setMultiSelect(false); setSelectedIds(new Set()); };
+  const stopMultiSelect = () => { setMultiSelect(false); setSelectedIds(new Set()); setConfirmRemoveSelected(false); };
   const toggleSelected = (workId: string) => setSelectedIds(current => { const next = new Set(current); if (next.has(workId)) next.delete(workId); else next.add(workId); return next; });
   const bulkChange = (label: string, workIds: string[], action: (workId: string) => Promise<unknown>, success: string) => {
     if (!api || !workIds.length) return;
@@ -528,7 +530,7 @@ export default function App() {
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [searchOpen]);
-  const navigate = (nextView: View, nextPlaylistId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : 'added'); };
+  const navigate = (nextView: View, nextPlaylistId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : nextView === 'recent' ? 'recent' : 'added'); };
   const openWork = (workId: string) => {
     if (query.trim()) recordRecentSearch(query);
     setSearchOpen(false);
@@ -544,7 +546,15 @@ export default function App() {
   const featured = library.works.find(work => work.id === player.work?.id) || [...library.works].sort((a, b) => (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || ''))[0];
   const formats = [...new Set(library.works.flatMap(work => work.formats))].sort();
   const searchTokens = tokenizeSearchQuery(query);
-  const compareWorks = (a: Work, b: Work) => sort === 'playlist' && activePlaylist ? activePlaylist.workIds.indexOf(a.id) - activePlaylist.workIds.indexOf(b.id) : sort === 'title' ? a.title.localeCompare(b.title, 'zh-CN', { numeric: true }) : sort === 'recent' || view === 'recent' ? (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || '') : b.addedAt.localeCompare(a.addedAt);
+  const compareWorks = (a: Work, b: Work) =>
+    sort === 'playlist' && activePlaylist ? activePlaylist.workIds.indexOf(a.id) - activePlaylist.workIds.indexOf(b.id)
+      : sort === 'title' ? a.title.localeCompare(b.title, 'zh-CN', { numeric: true })
+        : sort === 'rj-asc' ? compareWorkCode(a, b, 'asc')
+          : sort === 'rj-desc' ? compareWorkCode(a, b, 'desc')
+            : sort === 'release-desc' ? compareReleaseDate(a, b, 'desc')
+              : sort === 'release-asc' ? compareReleaseDate(a, b, 'asc')
+                : sort === 'recent' ? (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || '')
+                  : b.addedAt.localeCompare(a.addedAt);
   const filtered = library.works.reduce<Array<{ work: Work; score: number }>>((acc, work) => {
     if (view === 'favorites' && !work.favorite || view === 'recent' && !work.lastPlayedAt) return acc;
     if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return acc;
@@ -560,7 +570,8 @@ export default function App() {
     return acc;
   }, []).sort((a, b) => (searchTokens.length > 0 ? b.score - a.score : 0) || compareWorks(a.work, b.work)).map(item => item.work);
   const selectedWorks = library.works.filter(work => selectedIds.has(work.id));
-  useEffect(() => { setSelectedIds(new Set()); }, [view, playlistId, tagFilter, query, format]);
+  useEffect(() => { setSelectedIds(new Set()); setConfirmRemoveSelected(false); }, [view, playlistId, tagFilter, query, format]);
+  useEffect(() => { if (!multiSelect || !selectedIds.size) setConfirmRemoveSelected(false); }, [multiSelect, selectedIds.size]);
   const currentWork = library.works.find(work => work.id === player.work?.id) || player.work;
   const currentTrack = player.queue[player.index] || null;
   const desktopLyricsEnabled = desktopLyrics.enabled;
@@ -767,6 +778,16 @@ export default function App() {
     });
   }, [api, desktopLyrics.locked, notify]);
 
+  const changeDesktopLyricsCompactContext = useCallback((compactContext: DesktopLyricsCompactContext) => {
+    if (!api?.updateDesktopLyricsSettings) return;
+    const prevContext = desktopLyrics.compactContext;
+    setDesktopLyrics(prev => ({ ...prev, compactContext }));
+    void api.updateDesktopLyricsSettings({ compactContext }).then(setDesktopLyrics).catch(error => {
+      setDesktopLyrics(prev => ({ ...prev, compactContext: prevContext }));
+      notify(error instanceof Error ? error.message : String(error));
+    });
+  }, [api, desktopLyrics.compactContext, notify]);
+
   const subtitlePanel = playingDetail ? (
     <TrackSubtitle
       subtitles={trackSubtitles} selectedPath={selectedSubtitlePath} content={subtitleContent}
@@ -815,7 +836,7 @@ export default function App() {
       <div className="scroll-content" ref={contentRef}>
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
-        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p></section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div><OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
+        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p>{(library.ignoredWorks?.length ?? 0) > 0 && <div className="ignored-works-section"><div className="ignored-works-head"><h2>已移出索引的作品 ({library.ignoredWorks!.length})</h2>{api?.restoreIgnoredWorks && library.ignoredWorks!.length > 1 && <IconButton label="全部恢复作品索引" disabled={!!busy} onClick={() => void run('正在恢复作品索引…', async () => { const allIds = (library.ignoredWorks || []).map(item => item.id); setLibrary(await api.restoreIgnoredWorks!(allIds)); void refreshDuplicates(); notify('已恢复全部已移出作品'); })}><RotateCcw size={16} /></IconButton>}</div><div className="ignored-works-list">{library.ignoredWorks!.map(item => <div className="ignored-work-row" key={item.id}><div><strong>{item.title}</strong><small>{[item.rjId, item.path].filter(Boolean).join(' · ')}</small></div>{api?.restoreIgnoredWorks && <IconButton label={`恢复 ${item.title}`} disabled={!!busy} onClick={() => void run('正在恢复作品索引…', async () => { setLibrary(await api.restoreIgnoredWorks!(item.id)); void refreshDuplicates(); notify(`已恢复「${item.title}」`); })}><RotateCcw size={16} /></IconButton>}</div>)}</div></div>}</section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div>{api?.updateDesktopLyricsSettings && <div className="setting-row"><div><h3>桌面歌词双行显示</h3><p>控制精简双行模式下显示「当前句 + 下一句」或防剧透的「上一句 + 当前句」。</p></div><SelectMenu label="桌面歌词双行显示" value={desktopLyrics.compactContext || 'next'} options={[{ value: 'next', label: '当前句 + 下一句' }, { value: 'prev', label: '上一句 + 当前句' }]} onChange={value => changeDesktopLyricsCompactContext(value === 'prev' ? 'prev' : 'next')} /></div>}<OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
 <div className="setting-row"><div><h3>允许已配对手机远程关机</h3><p>{remoteShutdownEnabled ? `已开启：已配对手机在睡眠定时结束时，可通知本机在延迟 ${remoteShutdownDelaySec} 秒后自动关机（倒计时内可取消；倒计时结束后系统会强制关闭未保存应用）。` : '默认关闭。开启后，已配对的手机可在睡眠定时结束时通过局域网通知本机延迟关机。'}</p>{bgSync?.powerStatus?.pending && <div className="remote-power-alert" role="status"><Power size={14} /><span>已收到{bgSync.powerStatus.requestedBy ? `「${bgSync.powerStatus.requestedBy}」` : '手机'}关机指令，约 {bgSync.powerStatus.remainingSec} 秒后关机。</span><button type="button" className="button danger" disabled={remotePowerBusy} onClick={() => void cancelPendingRemoteShutdown()}>取消关机</button></div>}</div><button type="button" role="switch" className={`toggle-switch ${remoteShutdownEnabled ? 'is-on' : ''}`} aria-checked={remoteShutdownEnabled} aria-label="允许已配对手机远程关机" disabled={!api || remotePowerBusy || bgSync?.powerStatus?.supported === false} onClick={() => void toggleRemoteShutdown(!remoteShutdownEnabled)}><span className="toggle-thumb" /></button></div>
 <div className="setting-row"><div><h3>远程关机延迟时间</h3><p>电脑收到手机关机指令后的缓冲倒计时，便于在误触发时及时取消；倒计时结束后 Windows 将自动关闭未保存应用并关机。</p></div><SelectMenu label="远程关机延迟时间" value={String(remoteShutdownDelaySec)} options={remoteShutdownDelayOptions} disabled={!api || !remoteShutdownEnabled || remotePowerBusy} onChange={value => void changeRemoteShutdownDelay(Number(value))} /></div>
           {api?.checkForUpdates && <UpdateSettings
@@ -851,7 +872,7 @@ export default function App() {
             <div className="sort-controls">
               <button className={'multi-toggle' + (multiSelect ? ' selected' : '')} type="button" aria-pressed={multiSelect} onClick={() => multiSelect ? stopMultiSelect() : (setMultiSelect(true), setSelectedIds(new Set()))} disabled={!!busy || !api || !filtered.length}><ListChecks size={16} />{multiSelect ? '完成多选' : '多选'}</button>
               <ArrowDownWideNarrow size={16} />
-              <SelectMenu label="作品排序" value={sort} onChange={setSort} options={[...(view === 'playlist' ? [{ value: 'playlist', label: '列表顺序' }] : []), { value: 'added', label: '最近添加' }, { value: 'title', label: '作品名称' }, { value: 'recent', label: '最近收听' }]} />
+              <SelectMenu label="作品排序" value={sort} onChange={setSort} options={[...(view === 'playlist' ? [{ value: 'playlist', label: '列表顺序' }] : []), { value: 'added', label: '最近添加' }, { value: 'title', label: '作品名称' }, { value: 'recent', label: '最近收听' }, { value: 'rj-asc', label: 'RJ 号升序' }, { value: 'rj-desc', label: 'RJ 号降序' }, { value: 'release-desc', label: '发售日期降序' }, { value: 'release-asc', label: '发售日期升序' }]} />
               <span className="control-divider" />
               {Math.abs(libraryZoom - 1) > 0.001 && <button type="button" className="zoom-reset" title="点击重置缩放 (Ctrl + 0)" aria-label="重置布局缩放" onClick={() => applyLibraryZoom(1)}>{Math.round(libraryZoom * 100)}%</button>}
               <IconButton label="封面视图" active={layout === 'grid'} onClick={() => setLayout('grid')}><LayoutGrid size={17} /></IconButton>
@@ -863,6 +884,24 @@ export default function App() {
             <button className="text-button" onClick={() => setSelectedIds(new Set(filtered.map(work => work.id)))} disabled={!!busy || selectedIds.size === filtered.length}>全选当前结果</button>
             <button className="text-button" onClick={() => setSelectedIds(new Set())} disabled={!!busy || !selectedIds.size}>清空</button>
             <span className="bulk-spacer" />
+            {api?.removeWorks && (confirmRemoveSelected ? (
+              <span className="bulk-remove-confirm" role="group" aria-label="确认移出音声库">
+                <small>仅移出索引</small>
+                <IconButton className="bulk-remove-btn" label="确认移出音声库（不删除源文件）" disabled={!!busy || !selectedIds.size} onClick={() => void run('正在移出索引…', async () => {
+                  const ids = [...selectedIds];
+                  if (currentWork && ids.includes(currentWork.id)) player.stop();
+                  const nextLibrary = await api.removeWorks!(ids);
+                  setLibrary(nextLibrary);
+                  if (selected && ids.includes(selected)) setSelected(null);
+                  void refreshDuplicates();
+                  notify(`已移出 ${ids.length} 部作品索引（源文件已保留）`);
+                  stopMultiSelect();
+                })}><Check size={15} /></IconButton>
+                <IconButton label="取消移出" disabled={!!busy} onClick={() => setConfirmRemoveSelected(false)}><X size={15} /></IconButton>
+              </span>
+            ) : (
+              <IconButton className="bulk-remove-btn" label="移出音声库（不删除源文件）" disabled={!!busy || !selectedIds.size} onClick={() => setConfirmRemoveSelected(true)}><Trash2 size={15} /></IconButton>
+            ))}
             <button className="button" onClick={() => setPlaylistDialog({ mode: 'pick', workIds: [...selectedIds] })} disabled={!!busy || !selectedIds.size}><ListMusic size={15} />加入播放列表</button>
             {view === 'playlist' && activePlaylist && <button className="button" onClick={() => void run('正在移出播放列表…', async () => {
               const ids = [...selectedIds];

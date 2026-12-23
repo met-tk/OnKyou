@@ -448,6 +448,21 @@ html.is-desktop-lyrics *::after {
   padding-right: 4px;
 }
 
+.dl-compact-stage.is-stagger.is-prev-mode .dl-compact-cue.is-prev {
+  align-self: flex-start;
+  text-align: left;
+  padding-left: 2px;
+  padding-right: 24px;
+}
+
+.dl-compact-stage.is-stagger.is-prev-mode .dl-compact-cue.is-current {
+  align-self: flex-end;
+  text-align: right;
+  padding-left: 24px;
+  padding-right: 4px;
+}
+
+.dl-compact-cue.is-prev,
 .dl-compact-cue.is-next {
   opacity: 0.74;
 }

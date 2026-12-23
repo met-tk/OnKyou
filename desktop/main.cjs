@@ -712,6 +712,8 @@ function startMainProcess() {
     }));
     handle('rescan', notifyDaemonAfter(() => library.rescan()));
     handle('removeRoot', notifyDaemonAfter(id => library.removeRoot(id)));
+    handle('removeWorks', notifyDaemonAfter(workIds => library.removeWorks(workIds)));
+    handle('restoreIgnoredWorks', notifyDaemonAfter(workIds => library.restoreIgnoredWorks(workIds)));
     handle('createPlaylist', notifyDaemonAfter(name => library.createPlaylist(name)));
     handle('renamePlaylist', notifyDaemonAfter((id, name) => library.renamePlaylist(id, name)));
     handle('deletePlaylist', notifyDaemonAfter(id => library.deletePlaylist(id)));

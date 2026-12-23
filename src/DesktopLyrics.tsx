@@ -5,6 +5,7 @@ import { defaultDesktopLyrics } from './defaults';
 import type {
   DesktopLyricsAlign,
   DesktopLyricsCommand,
+  DesktopLyricsCompactContext,
   DesktopLyricsCursorEvent,
   DesktopLyricsMode,
   DesktopLyricsPalette,
@@ -65,7 +66,7 @@ function splitBilingualLines(text: string): { primary: string; secondary: string
 }
 
 function findCuePosition(cues: SubtitleCue[], timed: boolean, effectiveMs: number) {
-  if (!timed || !cues.length) return { activeIndex: -1, focusIndex: -1, nextIndex: -1 };
+  if (!timed || !cues.length) return { activeIndex: -1, focusIndex: -1, prevIndex: -1, nextIndex: -1 };
   let active = -1;
   let latestStarted = -1;
   for (let i = cues.length - 1; i >= 0; i--) {
@@ -79,12 +80,13 @@ function findCuePosition(cues: SubtitleCue[], timed: boolean, effectiveMs: numbe
     }
   }
   const focusIndex = active >= 0 ? active : latestStarted >= 0 ? latestStarted : 0;
+  const prevIndex = focusIndex > 0 ? focusIndex - 1 : -1;
   const nextIndex = active >= 0
     ? (active + 1 < cues.length ? active + 1 : -1)
     : latestStarted >= 0
       ? (latestStarted + 1 < cues.length ? latestStarted + 1 : -1)
       : (cues.length > 1 ? 1 : -1);
-  return { activeIndex: active, focusIndex, nextIndex };
+  return { activeIndex: active, focusIndex, prevIndex, nextIndex };
 }
 
 function pointInExpandedRect(
@@ -145,6 +147,27 @@ function AlignGlyph({ align }: { align: DesktopLyricsAlign }) {
     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
       <path d="M2.5 5.5H13.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" />
       <path d="M4.5 10.5H11.5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" opacity="0.7" />
+    </svg>
+  );
+}
+
+function CompactContextGlyph({ context }: { context: DesktopLyricsCompactContext }) {
+  if (context === 'prev') {
+    // 上一句（细淡）+ 当前句（粗亮），用于防剧透模式
+    return (
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <path d="M4.2 4.8H11.8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" opacity="0.48" />
+        <path d="M2.4 9.2H13.6" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+        <path d="M5.8 12.2H10.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.72" />
+      </svg>
+    );
+  }
+  // 当前句（粗亮）+ 下一句（细淡）
+  return (
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M2.4 4.8H13.6" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" />
+      <path d="M5.8 7.8H10.2" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" opacity="0.72" />
+      <path d="M4.2 11.4H11.8" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" opacity="0.48" />
     </svg>
   );
 }
@@ -352,7 +375,7 @@ export default function DesktopLyrics() {
 
   const cues = payload.content?.cues ?? [];
   const timed = Boolean(payload.content?.timed);
-  const { activeIndex, focusIndex, nextIndex } = useMemo(
+  const { activeIndex, focusIndex, prevIndex, nextIndex } = useMemo(
     () => findCuePosition(cues, timed, effectivePositionMs),
     [cues, timed, effectivePositionMs],
   );
@@ -438,6 +461,14 @@ export default function DesktopLyrics() {
 
   const handleToggleAlign = useCallback(() => {
     patchSettings({ align: settingsRef.current.align === 'center' ? 'stagger' : 'center' });
+  }, [patchSettings]);
+
+  const handleToggleCompactContext = useCallback(() => {
+    const nextContext: DesktopLyricsCompactContext = settingsRef.current.compactContext === 'prev' ? 'next' : 'prev';
+    patchSettings({
+      compactContext: nextContext,
+      ...(settingsRef.current.mode !== 'compact' ? { mode: 'compact' } : {}),
+    });
   }, [patchSettings]);
 
   const handleCyclePalette = useCallback(() => {
@@ -740,16 +771,47 @@ export default function DesktopLyrics() {
     );
   };
 
-  // 渲染精简双行模式（按时间轴完整保留当前句含译文 + 下一句含译文）
+  // 渲染精简双行模式（支持「当前句 + 下一句」或防剧透「上一句 + 当前句」，保留译文）
   const renderCompactLyrics = () => {
     const currentIdx = focusIndex >= 0 ? focusIndex : 0;
     const currentCue = cues[currentIdx];
-    const nextCue = nextIndex >= 0 && nextIndex < cues.length ? cues[nextIndex] : null;
     if (!currentCue) return renderFallbackStatus();
 
+    const showPrev = settings.compactContext === 'prev';
     const currentLines = splitBilingualLines(currentCue.text);
-    const nextLines = nextCue ? splitBilingualLines(nextCue.text) : null;
     const isStagger = settings.align === 'stagger';
+
+    if (showPrev) {
+      const prevCue = prevIndex >= 0 && prevIndex < cues.length ? cues[prevIndex] : null;
+      const prevLines = prevCue ? splitBilingualLines(prevCue.text) : null;
+      return (
+        <div className={`dl-compact-stage is-prev-mode ${isStagger ? 'is-stagger' : 'is-center'}`}>
+          {prevCue && prevLines && (
+            <div
+              key={`prev-${prevIndex}-${prevCue.startMs}`}
+              className="dl-compact-cue is-prev dl-text-hit"
+            >
+              <span className="dl-line-primary is-secondary-cue">{prevLines.primary}</span>
+              {prevLines.secondary.map((line, i) => (
+                <span key={i} className="dl-line-translation">{line}</span>
+              ))}
+            </div>
+          )}
+          <div
+            key={`cur-${currentIdx}-${currentCue.startMs}`}
+            className={`dl-compact-cue is-current ${activeIndex === currentIdx ? 'is-live' : ''} dl-text-hit`}
+          >
+            <span className="dl-line-primary">{currentLines.primary}</span>
+            {currentLines.secondary.map((line, i) => (
+              <span key={i} className="dl-line-translation">{line}</span>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    const nextCue = nextIndex >= 0 && nextIndex < cues.length ? cues[nextIndex] : null;
+    const nextLines = nextCue ? splitBilingualLines(nextCue.text) : null;
 
     return (
       <div className={`dl-compact-stage ${isStagger ? 'is-stagger' : 'is-center'}`}>
@@ -932,6 +994,15 @@ export default function DesktopLyrics() {
               onClick={handleToggleAlign}
             >
               <AlignGlyph align={settings.align} />
+            </button>
+            <button
+              type="button"
+              className={`dl-icon-btn ${settings.compactContext === 'prev' ? 'is-active' : ''}`}
+              aria-label={settings.compactContext === 'prev' ? '双行显示：上一句与当前句（点击切回当前句与下一句）' : '双行显示：当前句与下一句（点击切至上一句与当前句）'}
+              title={settings.compactContext === 'prev' ? '切换为当前句 + 下一句' : '切换为上一句 + 当前句'}
+              onClick={handleToggleCompactContext}
+            >
+              <CompactContextGlyph context={settings.compactContext} />
             </button>
 
             <span className="dl-bar-sep" aria-hidden="true" />

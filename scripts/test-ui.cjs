@@ -527,7 +527,7 @@ async function checkSeekLayout(selector) {
     await confirmation.getByRole('button', { name: '删除列表', exact: true }).click();
     const remaining = await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists.length === 0, 'playlist deletion');
     assert.equal(remaining.works.length, 2);
-    assert.equal(await page.locator('.work-card').count(), 2);
+    await poll(() => page.locator('.work-card').count(), count => count === 2, 'library cards after playlist deletion');
   });
   await check('desktop lyrics floating window: transparent, fallback bar, dual modes, resize, lock passthrough and 0.8s hover unlock', async () => {
     const toggleBtn = page.locator('.player-bar').getByRole('button', { name: '桌面歌词 (Ctrl+Shift+D)', exact: true });
@@ -589,6 +589,15 @@ async function checkSeekLayout(selector) {
     assert.equal(await lyricsPage.locator('.dl-compact-cue').count(), 2);
     assert.match(await lyricsPage.locator('.dl-compact-cue.is-current').innerText(), /第二句桌面字幕/);
     assert.match(await lyricsPage.locator('.dl-compact-cue.is-next').innerText(), /第三句定点跳转字幕/);
+
+    // Toggle compact dual-line context to previous + current (anti-spoiler) and toggle back
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: /双行显示：当前句与下一句/ }).click();
+    await lyricsPage.locator('.dl-compact-stage.is-prev-mode').waitFor({ state: 'visible' });
+    assert.equal(await lyricsPage.locator('.dl-compact-cue.is-next').count(), 0);
+    assert.match(await lyricsPage.locator('.dl-compact-cue.is-prev').innerText(), /第一句桌面字幕/);
+    assert.match(await lyricsPage.locator('.dl-compact-cue.is-current').innerText(), /第二句桌面字幕/);
+    await lyricsPage.locator('.dl-controls').getByRole('button', { name: /双行显示：上一句与当前句/ }).click();
+    await lyricsPage.locator('.dl-compact-stage:not(.is-prev-mode)').waitFor({ state: 'visible' });
 
     // Switch to track 01 without subtitles -> verify transparent fallback title bar
     await page.locator('.player-bar').getByRole('button', { name: '上一首', exact: true }).click();
@@ -657,6 +666,33 @@ async function checkSeekLayout(selector) {
     await poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().length), count => count === 1, 'desktop lyrics window closes cleanly');
   });
   let pairedToken = '';
+  await check('sort options (RJ / release date) and bulk remove index with restore keep sources intact', async () => {
+    await page.locator('aside.sidebar').getByRole('button', { name: /全部作品/ }).click();
+    await poll(() => page.locator('.work-card').count(), count => count === 2, 'all works visible');
+    const sortTrigger = page.getByRole('button', { name: '作品排序', exact: true });
+    await sortTrigger.click();
+    await page.getByRole('menuitemradio', { name: 'RJ 号升序', exact: true }).click();
+    assert.match(await page.locator('.work-card .card-meta-id').first().innerText(), /RJ123456/);
+    await sortTrigger.click();
+    await page.getByRole('menuitemradio', { name: 'RJ 号降序', exact: true }).click();
+    assert.match(await page.locator('.work-card .card-meta-id').first().innerText(), /RJ654321/);
+    await sortTrigger.click();
+    await page.getByRole('menuitemradio', { name: '发售日期降序', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('menuitemradio', { name: '发售日期升序', exact: true }).waitFor({ state: 'visible' });
+    await page.getByRole('menuitemradio', { name: 'RJ 号升序', exact: true }).click();
+
+    await page.getByRole('button', { name: '多选', exact: true }).click();
+    await page.locator('.card-select-hit').last().click();
+    await page.locator('.bulk-bar').getByRole('button', { name: '移出音声库（不删除源文件）', exact: true }).click();
+    await page.locator('.bulk-bar').getByRole('button', { name: '确认移出音声库（不删除源文件）', exact: true }).click();
+    await poll(() => page.locator('.work-card').count(), count => count === 1, 'work removed from index');
+    await page.locator('aside.sidebar').getByRole('button', { name: /本地文件夹/ }).click();
+    await page.locator('.ignored-work-row').waitFor({ state: 'visible' });
+    await page.locator('.ignored-work-row').getByRole('button', { name: /恢复/ }).click();
+    await poll(() => page.locator('.ignored-work-row').count(), count => count === 0, 'ignored work restored');
+    await page.locator('aside.sidebar').getByRole('button', { name: /全部作品/ }).click();
+    await poll(() => page.locator('.work-card').count(), count => count === 2, 'both works back in library');
+  });
   let syncPort = 0;
   await check('single instance guard keeps exactly one main window across duplicate launches', async () => {
     const electronExe = require('electron');

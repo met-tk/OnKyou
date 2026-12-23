@@ -151,6 +151,11 @@ kbd { font-family: inherit; font-size: 9px; color: var(--muted); border: 1px sol
 .bulk-bar .text-button { font-size: 11px; padding: 5px; }
 .bulk-bar .button { min-height: 30px; padding: 0 10px; font-size: 11px; }
 .bulk-spacer { margin-left: auto; }
+.bulk-remove-btn { width: 30px; height: 30px; color: var(--secondary); border: 1px solid var(--line); border-radius: 7px; }
+.bulk-remove-btn:hover:not(:disabled) { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 48%, var(--line)); background: color-mix(in srgb, var(--danger) 10%, var(--hover)); }
+.bulk-remove-confirm { display: inline-flex; align-items: center; gap: 5px; padding-left: 8px; border-radius: 7px; border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--line)); background: color-mix(in srgb, var(--danger) 8%, var(--rail)); }
+.bulk-remove-confirm small { font-size: 10px; color: var(--secondary); white-space: nowrap; }
+.bulk-remove-confirm .icon-button { width: 28px; height: 28px; border: 0; }
 .select-menu { position: relative; display: inline-flex; min-width: 106px; }
 .select-menu:has(.select-popover) { z-index: 40; }
 .select-trigger { display: flex; justify-content: space-between; align-items: center; gap: 11px; width: 100%; min-height: 34px; padding: 7px 11px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: var(--text); text-align: left; font-size: 12px; white-space: nowrap; }
@@ -271,6 +276,14 @@ input[type='range']:disabled { opacity: .4; cursor: default; }
 .quiet-note { font-size: 11px; line-height: 1.7; margin-top: 20px; }
 .remove-confirm { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; max-width: 240px; }
 .remove-confirm span { flex: 0 0 100%; font-size: 10px; color: var(--muted); text-align: right; }
+.ignored-works-section { margin-top: 34px; padding-top: 22px; border-top: 1px solid var(--line); }
+.ignored-works-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.ignored-works-head h2 { font-size: 14px; color: var(--secondary); }
+.ignored-works-list { display: flex; flex-direction: column; }
+.ignored-work-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 4px; border-bottom: 1px solid var(--line); }
+.ignored-work-row > div { flex: 1; min-width: 0; }
+.ignored-work-row strong { display: block; font-size: 12px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ignored-work-row small { display: block; font-size: 10px; color: var(--muted); margin-top: 4px; overflow-wrap: anywhere; }
 .settings-page { max-width: 850px; }
 .settings-page h2 { font-size: 16px; margin: 35px 0 6px; }
 .setting-row { padding: 25px 0; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--line); }

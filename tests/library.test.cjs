@@ -534,6 +534,7 @@ test('桌面歌词设置默认值、合并更新、越界钳制与异常参数�
       locked: true,
       mode: 'compact',
       align: 'stagger',
+      compactContext: 'prev',
       fontSize: 99,
       palette: 'cyan',
       offsetMs: -45000,
@@ -546,21 +547,64 @@ test('桌面歌词设置默认值、合并更新、越界钳制与异常参数�
   assert.equal(saved.locked, true);
   assert.equal(saved.mode, 'compact');
   assert.equal(saved.align, 'stagger');
+  assert.equal(saved.compactContext, 'prev');
   assert.equal(saved.fontSize, 56);
   assert.equal(saved.palette, 'cyan');
   assert.equal(saved.offsetMs, -30000);
   assert.deepEqual(saved.bounds, { x: 120, y: 89, width: 360, height: 96 });
 
-  await store.saveSettings({ desktopLyrics: { fontSize: 10, offsetMs: 500, mode: 'unknown' } });
+  await store.saveSettings({ desktopLyrics: { fontSize: 10, offsetMs: 500, mode: 'unknown', compactContext: 'invalid' } });
   const merged = store.getLibrary().settings.desktopLyrics;
   assert.equal(merged.enabled, true);
   assert.equal(merged.mode, 'compact');
+  assert.equal(merged.compactContext, 'prev');
   assert.equal(merged.fontSize, 16);
   assert.equal(merged.offsetMs, 500);
 
   const reloaded = new LibraryStore(path.join(directory, 'data'));
   const restored = await reloaded.init();
   assert.deepEqual(restored.settings.desktopLyrics, merged);
+});
+
+test('移出单个或批量作品仅移除索引、绝不删除源文件，且重扫不复活、支持恢复', async t => {
+  const { directory, root, write, store } = await fixture(t);
+  await write('RJ100001/01.mp3', 'audio-a');
+  await write('RJ100002/01.mp3', 'audio-b');
+  await store.addRoot(root);
+  const initial = store.getLibrary();
+  assert.equal(initial.works.length, 2);
+
+  const target = initial.works.find(w => w.rjId === 'RJ100001');
+  const keep = initial.works.find(w => w.rjId === 'RJ100002');
+  const withList = await store.createPlaylist('收藏合集');
+  await store.addWorkToPlaylist(withList.playlists[0].id, [target.id, keep.id]);
+  await store.saveSettings({ playback: { workId: target.id, trackPath: '01.mp3', currentTime: 12 } });
+
+  await assert.rejects(() => Promise.resolve().then(() => store.removeWorks('../invalid')), /作品索引无效/);
+
+  const afterRemove = await store.removeWorks(target.id);
+  assert.deepEqual(afterRemove.works.map(w => w.rjId), ['RJ100002']);
+  assert.equal(afterRemove.ignoredWorks.length, 1);
+  assert.equal(afterRemove.ignoredWorks[0].rjId, 'RJ100001');
+  assert.equal(afterRemove.settings.playback, null);
+  assert.deepEqual(afterRemove.playlists[0].workIds, [keep.id]);
+
+  // 确认磁盘源文件完全保留未被删除
+  const diskContent = await fs.readFile(path.join(root, 'RJ100001/01.mp3'), 'utf8');
+  assert.equal(diskContent, 'audio-a');
+
+  // 重新扫描与重启后仍保持移出状态
+  const rescanned = await store.rescan();
+  assert.deepEqual(rescanned.works.map(w => w.rjId), ['RJ100002']);
+  const reloaded = new LibraryStore(path.join(directory, 'data'));
+  const restoredLib = await reloaded.init();
+  assert.deepEqual(restoredLib.works.map(w => w.rjId), ['RJ100002']);
+  assert.equal(restoredLib.ignoredWorks.length, 1);
+
+  // 恢复后重新出现在索引中
+  const restoredAfter = await reloaded.restoreIgnoredWorks(target.id);
+  assert.equal(restoredAfter.ignoredWorks.length, 0);
+  assert.deepEqual(restoredAfter.works.map(w => w.rjId).sort(), ['RJ100001', 'RJ100002']);
 });
 
 test('DLsite 同步失败保留真实超时与接口错误详情并写入诊断日志', async t => {

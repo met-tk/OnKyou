@@ -49,6 +49,7 @@ export interface FileEntry {
 }
 export type DesktopLyricsMode = 'scroll' | 'compact';
 export type DesktopLyricsAlign = 'center' | 'stagger';
+export type DesktopLyricsCompactContext = 'next' | 'prev';
 export type DesktopLyricsPalette = 'theme' | 'sakura' | 'amber' | 'cyan' | 'emerald' | 'pure';
 
 export interface DesktopLyricsBounds {
@@ -63,6 +64,7 @@ export interface DesktopLyricsSettings {
   locked: boolean;
   mode: DesktopLyricsMode;
   align: DesktopLyricsAlign;
+  compactContext: DesktopLyricsCompactContext;
   fontSize: number;
   palette: DesktopLyricsPalette;
   offsetMs: number;
@@ -163,7 +165,8 @@ export interface SubtitleContent {
   timed: boolean;
   cues: SubtitleCue[];
 }
-export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; settings: Settings; warnings: string[] }
+export interface IgnoredWork { id: string; path?: string; rootId?: string; title: string; rjId: string | null; removedAt: string }
+export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; ignoredWorks?: IgnoredWork[]; settings: Settings; warnings: string[] }
 export interface LanHost { name: string; address: string }
 export interface RemotePowerStatus {
   supported: boolean;
@@ -298,6 +301,8 @@ export interface LibraryAPI {
   addRoot(path?: string): Promise<Library | null>;
   rescan(): Promise<Library>;
   removeRoot(id: string): Promise<Library>;
+  removeWorks?(workId: string | string[]): Promise<Library>;
+  restoreIgnoredWorks?(workId: string | string[]): Promise<Library>;
   createPlaylist(name: string): Promise<Library>;
   renamePlaylist(id: string, name: string): Promise<Library>;
   deletePlaylist(id: string): Promise<Library>;

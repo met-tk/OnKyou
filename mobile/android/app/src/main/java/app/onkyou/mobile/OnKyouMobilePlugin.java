@@ -782,7 +782,13 @@ public final class OnKyouMobilePlugin extends Plugin {
         Boolean enabledObj = hasEnabled ? call.getBoolean("enabled") : null;
         boolean hasLocked = call.getData().has("locked");
         Boolean lockedObj = hasLocked ? call.getBoolean("locked") : null;
+        boolean hasCompactContext = call.getData().has("compactContext");
+        String compactContext = hasCompactContext ? call.getString("compactContext", "next") : null;
         Context ctx = getContext();
+
+        if (compactContext != null) {
+            FloatingLyricsService.setCompactContext(ctx, compactContext);
+        }
 
         if (enabledObj == null) {
             if (lockedObj != null && FloatingLyricsService.isEnabled(ctx) && FloatingLyricsService.canDrawOverlays(ctx)) {
@@ -1192,7 +1198,8 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("enabled", FloatingLyricsService.isEnabled(ctx))
                 .put("locked", FloatingLyricsService.isLocked(ctx))
                 .put("overlayGranted", FloatingLyricsService.canDrawOverlays(ctx))
-                .put("ignoringBatteryOptimizations", FloatingLyricsService.isIgnoringBatteryOptimizations(ctx));
+                .put("ignoringBatteryOptimizations", FloatingLyricsService.isIgnoringBatteryOptimizations(ctx))
+                .put("compactContext", FloatingLyricsService.getCompactContext(ctx));
     }
 
     // ---- Local Library Plugin Methods ----
@@ -1238,6 +1245,36 @@ public final class OnKyouMobilePlugin extends Plugin {
                 call.resolve(toJsObject(localStore.removeRoot(rootId)));
             } catch (Exception err) { call.reject(err.getMessage()); }
         });
+    }
+
+    @PluginMethod public void localRemoveWorks(PluginCall call) {
+        List<String> workIds = stringListArg(call, "workIds");
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.removeWorks(workIds)));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localRestoreIgnoredWorks(PluginCall call) {
+        List<String> workIds = stringListArg(call, "workIds");
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.restoreIgnoredWorks(workIds)));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    private static List<String> stringListArg(PluginCall call, String key) {
+        JSArray arr = call.getArray(key);
+        List<String> out = new ArrayList<>();
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String value = arr.optString(i, "");
+                if (!value.trim().isEmpty()) out.add(value.trim());
+            }
+        }
+        return out;
     }
 
     @PluginMethod public void localRescan(PluginCall call) {

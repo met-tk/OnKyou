@@ -5,6 +5,7 @@ export const defaultDesktopLyrics: DesktopLyricsSettings = {
   locked: false,
   mode: 'scroll',
   align: 'center',
+  compactContext: 'next',
   fontSize: 28,
   palette: 'theme',
   offsetMs: 0,

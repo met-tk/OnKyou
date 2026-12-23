@@ -37,6 +37,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
 import android.view.WindowManager;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -83,6 +84,7 @@ public final class FloatingLyricsService extends Service {
     private static final String KEY_LOCKED = "locked";
     private static final String KEY_FONT_SIZE = "fontSizeSp";
     private static final String KEY_PALETTE = "paletteIndex";
+    private static final String KEY_COMPACT_CONTEXT = "compactContext";
     private static final String KEY_POS_X = "posX";
     private static final String KEY_POS_Y = "posY";
 
@@ -145,6 +147,21 @@ public final class FloatingLyricsService extends Service {
 
     static boolean isLocked(Context context) {
         return prefs(context).getBoolean(KEY_LOCKED, false);
+    }
+
+    static String getCompactContext(Context context) {
+        String value = prefs(context).getString(KEY_COMPACT_CONTEXT, "next");
+        return "prev".equals(value) ? "prev" : "next";
+    }
+
+    static void setCompactContext(Context context, @Nullable String value) {
+        String normalized = "prev".equals(value) ? "prev" : "next";
+        prefs(context).edit().putString(KEY_COMPACT_CONTEXT, normalized).apply();
+        FloatingLyricsService svc = runningInstance;
+        if (svc != null) {
+            MAIN_HANDLER.post(() -> svc.applyCompactContext(normalized));
+        }
+        notifyStateChanged();
     }
 
     static boolean canDrawOverlays(Context context) {
@@ -281,12 +298,14 @@ public final class FloatingLyricsService extends Service {
     private WindowManager.LayoutParams windowParams;
     private LinearLayout rootView;
     private GradientDrawable panelBackground;
-    private LinearLayout controlsContainer;
+    private HorizontalScrollView controlsContainer;
     private ImageButton playPauseBtn;
     private ImageButton prevCueBtn;
     private ImageButton nextCueBtn;
+    private ImageButton contextBtn;
     private VectorIconDrawable playPauseIcon;
-    private VectorIconDrawable paletteIcon;
+    private VectorIconDrawable contextIcon;
+    private StrokedLyricsTextView prevCueView;
     private StrokedLyricsTextView primaryView;
     private StrokedLyricsTextView translationView;
     private StrokedLyricsTextView nextCueView;
@@ -303,6 +322,7 @@ public final class FloatingLyricsService extends Service {
     private boolean toolbarExpanded = true;
     private int fontSizeSp = 20;
     private int paletteIndex = 0;
+    private String compactContext = "next";
 
     private String currentWorkId;
     private String currentEntryId;
@@ -311,6 +331,7 @@ public final class FloatingLyricsService extends Service {
     private boolean currentTimed = false;
     private List<Cue> currentCues = Collections.emptyList();
     private String lastNotifBody = "";
+    private String lastPrevCueText = null;
     private String lastPrimaryText = null;
     private String lastTranslationText = null;
     private String lastNextCueText = null;
@@ -363,6 +384,7 @@ public final class FloatingLyricsService extends Service {
         locked = p.getBoolean(KEY_LOCKED, false);
         fontSizeSp = Math.max(14, Math.min(32, p.getInt(KEY_FONT_SIZE, 20)));
         paletteIndex = Math.max(0, Math.min(PALETTE_PRIMARY.length - 1, p.getInt(KEY_PALETTE, 0)));
+        compactContext = "prev".equals(p.getString(KEY_COMPACT_CONTEXT, "next")) ? "prev" : "next";
 
         if (!ensureForegroundNotification()) {
             return;
@@ -470,9 +492,12 @@ public final class FloatingLyricsService extends Service {
             } catch (Exception ignored) {}
             rootView = null;
         }
+        prevCueView = null;
         primaryView = null;
         translationView = null;
         nextCueView = null;
+        contextBtn = null;
+        contextIcon = null;
         synchronized (lanLock) {
             if (cachedLanClient != null) cachedLanClient.close();
             cachedLanClient = null;
@@ -575,9 +600,9 @@ public final class FloatingLyricsService extends Service {
         panelBackground.setCornerRadius(dp(16));
         rootView.setBackground(panelBackground);
 
-        controlsContainer = new LinearLayout(this);
-        controlsContainer.setOrientation(LinearLayout.VERTICAL);
-        controlsContainer.setGravity(Gravity.CENTER_HORIZONTAL);
+        controlsContainer = new HorizontalScrollView(this);
+        controlsContainer.setHorizontalScrollBarEnabled(false);
+        controlsContainer.setOverScrollMode(View.OVER_SCROLL_NEVER);
         LinearLayout.LayoutParams controlsLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -585,15 +610,15 @@ public final class FloatingLyricsService extends Service {
         controlsLp.bottomMargin = dp(6);
         rootView.addView(controlsContainer, controlsLp);
 
-        LinearLayout transportRow = new LinearLayout(this);
-        transportRow.setOrientation(LinearLayout.HORIZONTAL);
-        transportRow.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
-        controlsContainer.addView(transportRow, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+        LinearLayout controlsRow = new LinearLayout(this);
+        controlsRow.setOrientation(LinearLayout.HORIZONTAL);
+        controlsRow.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
+        controlsContainer.addView(controlsRow, new HorizontalScrollView.LayoutParams(
+                HorizontalScrollView.LayoutParams.WRAP_CONTENT,
+                HorizontalScrollView.LayoutParams.WRAP_CONTENT
         ));
 
-        transportRow.addView(makeToolButton(VectorIconDrawable.ICON_PREV_TRACK, "上一首", v -> {
+        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_PREV_TRACK, "上一首", v -> {
             if (mediaController != null) mediaController.seekToPreviousMediaItem();
             scheduleToolbarAutoHide();
         }));
@@ -612,63 +637,58 @@ public final class FloatingLyricsService extends Service {
             }
             scheduleToolbarAutoHide();
         });
-        transportRow.addView(playPauseBtn);
+        controlsRow.addView(playPauseBtn);
 
-        transportRow.addView(makeToolButton(VectorIconDrawable.ICON_NEXT_TRACK, "下一首", v -> {
+        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_NEXT_TRACK, "下一首", v -> {
             if (mediaController != null) mediaController.seekToNextMediaItem();
             scheduleToolbarAutoHide();
         }));
 
-        transportRow.addView(makeBarDivider());
+        controlsRow.addView(makeBarDivider());
 
         prevCueBtn = makeToolButton(VectorIconDrawable.ICON_PREV_CUE, "后退到上一句", v -> {
             stepCue(-1);
             scheduleToolbarAutoHide();
         });
-        transportRow.addView(prevCueBtn);
+        controlsRow.addView(prevCueBtn);
 
         nextCueBtn = makeToolButton(VectorIconDrawable.ICON_NEXT_CUE, "前进到下一句", v -> {
             stepCue(1);
             scheduleToolbarAutoHide();
         });
-        transportRow.addView(nextCueBtn);
+        controlsRow.addView(nextCueBtn);
 
-        LinearLayout toolsRow = new LinearLayout(this);
-        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
-        toolsRow.setGravity(Gravity.CENTER_VERTICAL | Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams toolsRowLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+        boolean prevModeInit = "prev".equals(compactContext);
+        contextIcon = new VectorIconDrawable(
+                this,
+                prevModeInit ? VectorIconDrawable.ICON_CONTEXT_PREV : VectorIconDrawable.ICON_CONTEXT_NEXT,
+                prevModeInit ? PALETTE_ACCENT[paletteIndex] : 0xFFF5ECF1
         );
-        toolsRowLp.topMargin = dp(5);
-        controlsContainer.addView(toolsRow, toolsRowLp);
+        contextBtn = makeToolButton(
+                contextIcon,
+                prevModeInit ? "切换为当前句与下一句" : "切换为上一句与当前句",
+                v -> {
+                    String nextMode = "prev".equals(compactContext) ? "next" : "prev";
+                    setCompactContext(this, nextMode);
+                    scheduleToolbarAutoHide();
+                }
+        );
+        controlsRow.addView(contextBtn);
 
-        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_MINUS, "减小字号", v -> {
+        controlsRow.addView(makeBarDivider());
+
+        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_MINUS, "减小字号", v -> {
             adjustFontSize(-2);
             scheduleToolbarAutoHide();
         }));
-        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_PLUS, "增大字号", v -> {
+        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_FONT_PLUS, "增大字号", v -> {
             adjustFontSize(2);
             scheduleToolbarAutoHide();
         }));
-
-        paletteIcon = new VectorIconDrawable(this, VectorIconDrawable.ICON_PALETTE, PALETTE_ACCENT[paletteIndex]);
-        toolsRow.addView(makeToolButton(paletteIcon, "切换配色", v -> {
-            cyclePalette();
-            scheduleToolbarAutoHide();
-        }));
-
-        toolsRow.addView(makeBarDivider());
-
-        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_LOCK, "锁定桌面歌词", v -> {
+        controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_LOCK, "锁定桌面歌词", v -> {
             prefs(this).edit().putBoolean(KEY_LOCKED, true).apply();
             applyLockedState(true, true);
             notifyStateChanged();
-        }));
-        toolsRow.addView(makeToolButton(VectorIconDrawable.ICON_CLOSE, "关闭桌面歌词", v -> {
-            prefs(this).edit().putBoolean(KEY_ENABLED, false).putBoolean(KEY_LOCKED, false).apply();
-            notifyStateChanged();
-            stopSelf();
         }));
 
         LinearLayout lyricsBox = new LinearLayout(this);
@@ -679,6 +699,19 @@ public final class FloatingLyricsService extends Service {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
         ));
+
+        prevCueView = new StrokedLyricsTextView(this);
+        prevCueView.setGravity(Gravity.CENTER_HORIZONTAL);
+        prevCueView.setMaxLines(1);
+        prevCueView.setEllipsize(TextUtils.TruncateAt.END);
+        prevCueView.setAlpha(0.76f);
+        LinearLayout.LayoutParams prevLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        prevLp.bottomMargin = dp(3);
+        lyricsBox.addView(prevCueView, prevLp);
+        prevCueView.setVisibility(View.GONE);
 
         primaryView = new StrokedLyricsTextView(this);
         primaryView.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -735,7 +768,7 @@ public final class FloatingLyricsService extends Service {
         btn.setBackground(bg);
         btn.setOnClickListener(listener);
 
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(30), dp(30));
         lp.leftMargin = dp(2);
         lp.rightMargin = dp(2);
         btn.setLayoutParams(lp);
@@ -745,9 +778,9 @@ public final class FloatingLyricsService extends Service {
     private View makeBarDivider() {
         View divider = new View(this);
         divider.setBackgroundColor(0x2EFFFFFF);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(16));
-        lp.leftMargin = dp(5);
-        lp.rightMargin = dp(5);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(15));
+        lp.leftMargin = dp(4);
+        lp.rightMargin = dp(4);
         divider.setLayoutParams(lp);
         return divider;
     }
@@ -934,10 +967,18 @@ public final class FloatingLyricsService extends Service {
         applyVisualStyle();
     }
 
-    private void cyclePalette() {
-        paletteIndex = (paletteIndex + 1) % PALETTE_PRIMARY.length;
-        prefs(this).edit().putInt(KEY_PALETTE, paletteIndex).apply();
-        applyVisualStyle();
+    private void applyCompactContext(String mode) {
+        compactContext = "prev".equals(mode) ? "prev" : "next";
+        boolean isPrev = "prev".equals(compactContext);
+        if (contextIcon != null) {
+            contextIcon.setIconType(isPrev ? VectorIconDrawable.ICON_CONTEXT_PREV : VectorIconDrawable.ICON_CONTEXT_NEXT);
+            contextIcon.setColor(isPrev ? PALETTE_ACCENT[paletteIndex] : 0xFFF5ECF1);
+        }
+        if (contextBtn != null) {
+            contextBtn.setContentDescription(isPrev ? "切换为当前句与下一句" : "切换为上一句与当前句");
+            contextBtn.invalidate();
+        }
+        refreshLyricsDisplay();
     }
 
     private void applyVisualStyle() {
@@ -946,6 +987,10 @@ public final class FloatingLyricsService extends Service {
         int accentColor = PALETTE_ACCENT[paletteIndex];
         float strokeWidth = dpF(3.0f);
 
+        if (prevCueView != null) {
+            prevCueView.setTextSize(Math.max(11f, fontSizeSp * 0.80f));
+            prevCueView.setStrokeStyle(strokeWidth * 0.88f, STROKE_DARK, 0xFFD8CED5, GLOW_SHADOW);
+        }
         if (primaryView != null) {
             primaryView.setTextSize(fontSizeSp);
             primaryView.setStrokeStyle(strokeWidth, STROKE_DARK, primaryColor, GLOW_SHADOW);
@@ -962,8 +1007,9 @@ public final class FloatingLyricsService extends Service {
             playPauseIcon.setColor(accentColor);
             if (playPauseBtn != null) playPauseBtn.invalidate();
         }
-        if (paletteIcon != null) {
-            paletteIcon.setColor(accentColor);
+        if (contextIcon != null) {
+            contextIcon.setColor("prev".equals(compactContext) ? accentColor : 0xFFF5ECF1);
+            if (contextBtn != null) contextBtn.invalidate();
         }
     }
 
@@ -1273,7 +1319,17 @@ public final class FloatingLyricsService extends Service {
         }
     }
 
-    private void applyOverlayTexts(String primary, @Nullable String secondary, @Nullable String nextLine) {
+    private void applyOverlayTexts(@Nullable String prevLine, String primary, @Nullable String secondary, @Nullable String nextLine) {
+        String safePrev = prevLine == null ? "" : prevLine;
+        if (!safePrev.equals(lastPrevCueText)) {
+            lastPrevCueText = safePrev;
+            if (safePrev.isEmpty()) {
+                if (prevCueView.getVisibility() != View.GONE) prevCueView.setVisibility(View.GONE);
+            } else {
+                prevCueView.setText(safePrev);
+                if (prevCueView.getVisibility() != View.VISIBLE) prevCueView.setVisibility(View.VISIBLE);
+            }
+        }
         String safePrimary = primary == null ? "" : primary;
         if (!safePrimary.equals(lastPrimaryText)) {
             lastPrimaryText = safePrimary;
@@ -1302,13 +1358,13 @@ public final class FloatingLyricsService extends Service {
     }
 
     private void refreshLyricsDisplay() {
-        if (destroyed || primaryView == null || translationView == null || nextCueView == null) return;
+        if (destroyed || prevCueView == null || primaryView == null || translationView == null || nextCueView == null) return;
         boolean canStep = mediaController != null && currentTimed && !currentCues.isEmpty();
         long posMs = mediaController == null ? 0L : Math.max(0L, mediaController.getCurrentPosition());
 
         if (currentCues.isEmpty()) {
             String fallback = currentTrackTitle.isEmpty() ? "音境 · OnKyou" : currentTrackTitle;
-            applyOverlayTexts(fallback, null, null);
+            applyOverlayTexts(null, fallback, null, null);
             updateCueStepButtons(false, 0);
             maybeUpdateNotifBody(fallback);
             return;
@@ -1317,7 +1373,7 @@ public final class FloatingLyricsService extends Service {
         if (!currentTimed) {
             Cue first = currentCues.get(0);
             String title = first.primary.isEmpty() ? (currentTrackTitle.isEmpty() ? "音境 · OnKyou" : currentTrackTitle) : first.primary;
-            applyOverlayTexts(title, first.secondary, null);
+            applyOverlayTexts(null, title, first.secondary, null);
             updateCueStepButtons(false, 0);
             maybeUpdateNotifBody(first.primary);
             return;
@@ -1325,8 +1381,10 @@ public final class FloatingLyricsService extends Service {
 
         int focus = Math.max(0, findFocusCueIndex(posMs));
         Cue cur = currentCues.get(focus);
-        String nextLine = focus + 1 < currentCues.size() ? currentCues.get(focus + 1).previewLine() : null;
-        applyOverlayTexts(cur.primary, cur.secondary, nextLine);
+        boolean showPrev = "prev".equals(compactContext);
+        String prevLine = showPrev && focus > 0 ? currentCues.get(focus - 1).previewLine() : null;
+        String nextLine = !showPrev && focus + 1 < currentCues.size() ? currentCues.get(focus + 1).previewLine() : null;
+        applyOverlayTexts(prevLine, cur.primary, cur.secondary, nextLine);
 
         updateCueStepButtons(canStep, focus);
         maybeUpdateNotifBody(cur.primary);
@@ -1426,9 +1484,9 @@ public final class FloatingLyricsService extends Service {
         static final int ICON_NEXT_CUE = 6;
         static final int ICON_FONT_MINUS = 7;
         static final int ICON_FONT_PLUS = 8;
-        static final int ICON_PALETTE = 9;
-        static final int ICON_LOCK = 10;
-        static final int ICON_CLOSE = 11;
+        static final int ICON_LOCK = 9;
+        static final int ICON_CONTEXT_NEXT = 10;
+        static final int ICON_CONTEXT_PREV = 11;
 
         private final float density;
         private int iconType;
@@ -1460,11 +1518,11 @@ public final class FloatingLyricsService extends Service {
         }
 
         @Override public int getIntrinsicWidth() {
-            return Math.round(17f * density);
+            return Math.round(16f * density);
         }
 
         @Override public int getIntrinsicHeight() {
-            return Math.round(17f * density);
+            return Math.round(16f * density);
         }
 
         @Override public void draw(@NonNull Canvas canvas) {
@@ -1530,21 +1588,42 @@ public final class FloatingLyricsService extends Service {
                     canvas.drawLine(ox + 3.6f * s, oy + 8.0f * s, ox + 12.4f * s, oy + 8.0f * s, strokePaint);
                     canvas.drawLine(ox + 8.0f * s, oy + 3.6f * s, ox + 8.0f * s, oy + 12.4f * s, strokePaint);
                     break;
-                case ICON_PALETTE:
-                    strokePaint.setColor(0xFFF5ECF1);
-                    canvas.drawCircle(ox + 8.0f * s, oy + 8.0f * s, 5.5f * s, strokePaint);
-                    canvas.drawCircle(ox + 8.0f * s, oy + 8.0f * s, 2.7f * s, fillPaint);
-                    break;
                 case ICON_LOCK:
                     rect.set(ox + 3.6f * s, oy + 7.2f * s, ox + 12.4f * s, oy + 13.0f * s);
                     canvas.drawRoundRect(rect, 1.5f * s, 1.5f * s, strokePaint);
                     rect.set(ox + 5.2f * s, oy + 2.8f * s, ox + 10.8f * s, oy + 10.2f * s);
                     canvas.drawArc(rect, 180f, 180f, false, strokePaint);
                     break;
-                case ICON_CLOSE:
-                    canvas.drawLine(ox + 4.2f * s, oy + 4.2f * s, ox + 11.8f * s, oy + 11.8f * s, strokePaint);
-                    canvas.drawLine(ox + 11.8f * s, oy + 4.2f * s, ox + 4.2f * s, oy + 11.8f * s, strokePaint);
+                case ICON_CONTEXT_NEXT: {
+                    float prevWidth = strokePaint.getStrokeWidth();
+                    int prevAlpha = strokePaint.getAlpha();
+                    strokePaint.setStrokeWidth(2.1f * density);
+                    canvas.drawLine(ox + 2.5f * s, oy + 5.0f * s, ox + 13.5f * s, oy + 5.0f * s, strokePaint);
+                    strokePaint.setStrokeWidth(1.3f * density);
+                    strokePaint.setAlpha(Math.round(prevAlpha * 0.72f));
+                    canvas.drawLine(ox + 5.6f * s, oy + 8.0f * s, ox + 10.4f * s, oy + 8.0f * s, strokePaint);
+                    strokePaint.setAlpha(Math.round(prevAlpha * 0.48f));
+                    canvas.drawLine(ox + 4.2f * s, oy + 11.4f * s, ox + 11.8f * s, oy + 11.4f * s, strokePaint);
+                    strokePaint.setStrokeWidth(prevWidth);
+                    strokePaint.setAlpha(prevAlpha);
                     break;
+                }
+                case ICON_CONTEXT_PREV: {
+                    float prevWidth = strokePaint.getStrokeWidth();
+                    int prevAlpha = strokePaint.getAlpha();
+                    strokePaint.setStrokeWidth(1.3f * density);
+                    strokePaint.setAlpha(Math.round(prevAlpha * 0.48f));
+                    canvas.drawLine(ox + 4.2f * s, oy + 4.8f * s, ox + 11.8f * s, oy + 4.8f * s, strokePaint);
+                    strokePaint.setStrokeWidth(2.1f * density);
+                    strokePaint.setAlpha(prevAlpha);
+                    canvas.drawLine(ox + 2.5f * s, oy + 9.2f * s, ox + 13.5f * s, oy + 9.2f * s, strokePaint);
+                    strokePaint.setStrokeWidth(1.3f * density);
+                    strokePaint.setAlpha(Math.round(prevAlpha * 0.72f));
+                    canvas.drawLine(ox + 5.6f * s, oy + 12.2f * s, ox + 10.4f * s, oy + 12.2f * s, strokePaint);
+                    strokePaint.setStrokeWidth(prevWidth);
+                    strokePaint.setAlpha(prevAlpha);
+                    break;
+                }
                 default:
                     break;
             }

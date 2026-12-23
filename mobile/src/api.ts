@@ -47,11 +47,20 @@ export interface LocalSettings {
 
 export interface MobilePlaylist { id: string; name: string; workIds: string[] }
 
+export interface MobileIgnoredWork {
+  id: string;
+  rootId?: string;
+  title: string;
+  rjId: string | null;
+  removedAt: string;
+}
+
 export interface LibraryResponse {
   revision: string | number;
   works: MobileWork[];
   playlists: MobilePlaylist[];
   roots?: LocalRoot[];
+  ignoredWorks?: MobileIgnoredWork[];
 }
 
 export interface MobileEntry {
@@ -174,6 +183,7 @@ export interface FloatingLyricsState {
   locked: boolean;
   overlayGranted: boolean;
   ignoringBatteryOptimizations: boolean;
+  compactContext?: 'next' | 'prev';
 }
 
 export interface BatchSyncProgress {
@@ -237,12 +247,14 @@ interface NativeApi {
   cancelRemoteShutdown(): Promise<RemotePowerStatus>;
   getPlayback(): Promise<PlaybackState>;
   getFloatingLyricsState(): Promise<FloatingLyricsState>;
-  setFloatingLyrics(options: { enabled?: boolean; locked?: boolean }): Promise<FloatingLyricsState>;
+  setFloatingLyrics(options: { enabled?: boolean; locked?: boolean; compactContext?: 'next' | 'prev' }): Promise<FloatingLyricsState>;
   setFloatingLyricsSubtitle(options: { workId: string; trackId: string; subtitleId: string | null }): Promise<void>;
   requestBatteryOptimizationExemption(): Promise<FloatingLyricsState>;
   localGetLibrary(): Promise<LibraryResponse>;
   localPickRoot(): Promise<LibraryResponse>;
   localRemoveRoot(options: { rootId: string }): Promise<LibraryResponse>;
+  localRemoveWorks(options: { workIds: string[] }): Promise<LibraryResponse>;
+  localRestoreIgnoredWorks(options: { workIds: string[] }): Promise<LibraryResponse>;
   localRescan(): Promise<LibraryResponse>;
   localGetEntries(options: { workId: string }): Promise<{ entries: MobileEntry[] }>;
   localGetText(options: { workId: string; entryId: string }): Promise<{ text: string }>;

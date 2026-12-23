@@ -250,13 +250,121 @@ final class LocalLibraryStore {
                     }
                 }
             }
+            JSONArray ignored = ensureIgnoredWorksLocked();
+            JSONArray nextIgnored = new JSONArray();
+            for (int i = 0; i < ignored.length(); i++) {
+                JSONObject item = ignored.optJSONObject(i);
+                if (item != null && !rootId.equals(item.optString("rootId"))) {
+                    nextIgnored.put(item);
+                }
+            }
             state.put("roots", nextRoots);
             state.put("works", nextWorks);
+            state.put("ignoredWorks", nextIgnored);
             pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
             bumpRevisionLocked();
             saveStateLocked();
             return buildPublicLibraryLocked();
         }
+    }
+
+    JSONObject removeWorks(List<String> rawWorkIds) throws Exception {
+        if (rawWorkIds == null || rawWorkIds.isEmpty()) {
+            throw new IllegalArgumentException("请选择要移出的作品");
+        }
+        Set<String> removeSet = new HashSet<>();
+        for (String id : rawWorkIds) {
+            if (id != null && !id.trim().isEmpty()) removeSet.add(id.trim());
+        }
+        if (removeSet.isEmpty()) {
+            throw new IllegalArgumentException("请选择要移出的作品");
+        }
+        synchronized (stateLock) {
+            JSONArray works = state.optJSONArray("works");
+            JSONArray nextWorks = new JSONArray();
+            Set<String> validWorkIds = new HashSet<>();
+            List<JSONObject> removedWorks = new ArrayList<>();
+            Map<String, Integer> countByRoot = new HashMap<>();
+            if (works != null) {
+                for (int i = 0; i < works.length(); i++) {
+                    JSONObject w = works.optJSONObject(i);
+                    if (w == null) continue;
+                    String wid = w.optString("id");
+                    if (removeSet.contains(wid)) {
+                        removedWorks.add(w);
+                    } else {
+                        nextWorks.put(w);
+                        validWorkIds.add(wid);
+                        String rid = w.optString("rootId", "");
+                        countByRoot.put(rid, countByRoot.getOrDefault(rid, 0) + 1);
+                    }
+                }
+            }
+            if (removedWorks.isEmpty()) {
+                return buildPublicLibraryLocked();
+            }
+            JSONArray ignored = ensureIgnoredWorksLocked();
+            Set<String> existingIgnoredIds = new HashSet<>();
+            for (int i = 0; i < ignored.length(); i++) {
+                JSONObject item = ignored.optJSONObject(i);
+                if (item != null) existingIgnoredIds.add(item.optString("id"));
+            }
+            String nowIso = isoNow();
+            for (JSONObject removed : removedWorks) {
+                String wid = removed.optString("id");
+                if (!existingIgnoredIds.add(wid)) continue;
+                String rj = removed.isNull("rjId") ? "" : removed.optString("rjId", "").trim();
+                ignored.put(new JSONObject()
+                        .put("id", wid)
+                        .put("rootId", removed.optString("rootId", ""))
+                        .put("title", removed.optString("title", "未命名作品"))
+                        .put("rjId", rj.isEmpty() ? JSONObject.NULL : rj)
+                        .put("removedAt", nowIso));
+            }
+            JSONArray roots = state.optJSONArray("roots");
+            if (roots != null) {
+                for (int i = 0; i < roots.length(); i++) {
+                    JSONObject r = roots.optJSONObject(i);
+                    if (r != null && r.optString("error", "").isEmpty()) {
+                        r.put("workCount", countByRoot.getOrDefault(r.optString("id", ""), 0));
+                    }
+                }
+            }
+            state.put("works", nextWorks);
+            state.put("ignoredWorks", ignored);
+            pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
+            bumpRevisionLocked();
+            saveStateLocked();
+            return buildPublicLibraryLocked();
+        }
+    }
+
+    JSONObject restoreIgnoredWorks(List<String> rawWorkIds) throws Exception {
+        if (rawWorkIds == null || rawWorkIds.isEmpty()) {
+            throw new IllegalArgumentException("请选择要恢复的作品");
+        }
+        Set<String> restoreSet = new HashSet<>();
+        for (String id : rawWorkIds) {
+            if (id != null && !id.trim().isEmpty()) restoreSet.add(id.trim());
+        }
+        boolean changed = false;
+        synchronized (stateLock) {
+            JSONArray ignored = ensureIgnoredWorksLocked();
+            JSONArray nextIgnored = new JSONArray();
+            for (int i = 0; i < ignored.length(); i++) {
+                JSONObject item = ignored.optJSONObject(i);
+                if (item == null) continue;
+                if (restoreSet.contains(item.optString("id"))) {
+                    changed = true;
+                } else {
+                    nextIgnored.put(item);
+                }
+            }
+            if (!changed) return buildPublicLibraryLocked();
+            state.put("ignoredWorks", nextIgnored);
+            saveStateLocked();
+        }
+        return rescanAll();
     }
 
     JSONObject rescanAll() throws Exception {
@@ -306,6 +414,15 @@ final class LocalLibraryStore {
 
             List<JSONObject> nextWorksList = new ArrayList<>();
             Set<String> seenIds = new HashSet<>();
+            Set<String> ignoredIds = new HashSet<>();
+            JSONArray ignoredArr = ensureIgnoredWorksLocked();
+            for (int i = 0; i < ignoredArr.length(); i++) {
+                JSONObject item = ignoredArr.optJSONObject(i);
+                if (item != null) {
+                    String iid = item.optString("id", "");
+                    if (!iid.isEmpty()) ignoredIds.add(iid);
+                }
+            }
             JSONArray roots = state.optJSONArray("roots");
             if (roots != null) {
                 for (int i = 0; i < roots.length(); i++) {
@@ -322,7 +439,7 @@ final class LocalLibraryStore {
                         if (existingWorks != null) {
                             for (int j = 0; j < existingWorks.length(); j++) {
                                 JSONObject old = existingWorks.optJSONObject(j);
-                                if (old != null && rootId.equals(old.optString("rootId")) && seenIds.add(old.optString("id"))) {
+                                if (old != null && rootId.equals(old.optString("rootId")) && !ignoredIds.contains(old.optString("id")) && seenIds.add(old.optString("id"))) {
                                     nextWorksList.add(old);
                                 }
                             }
@@ -335,7 +452,7 @@ final class LocalLibraryStore {
                         if (fresh != null) {
                             for (JSONObject scannedWork : fresh) {
                                 String id = scannedWork.optString("id");
-                                if (!seenIds.add(id)) continue;
+                                if (ignoredIds.contains(id) || !seenIds.add(id)) continue;
                                 JSONObject old = existingById.get(id);
                                 JSONObject merged = mergeScannedWork(scannedWork, old);
                                 nextWorksList.add(merged);
@@ -1652,6 +1769,7 @@ final class LocalLibraryStore {
             }
         }
         JSONArray playlists = ensurePlaylistsLocked();
+        JSONArray ignoredWorks = ensureIgnoredWorksLocked();
         JSONArray roots = state.optJSONArray("roots");
         if (roots == null) roots = new JSONArray();
 
@@ -1659,7 +1777,8 @@ final class LocalLibraryStore {
                 .put("revision", state.optLong("revision", 1L))
                 .put("works", publicWorks)
                 .put("playlists", new JSONArray(playlists.toString()))
-                .put("roots", new JSONArray(roots.toString()));
+                .put("roots", new JSONArray(roots.toString()))
+                .put("ignoredWorks", new JSONArray(ignoredWorks.toString()));
     }
 
     private JSONObject sanitizeWork(JSONObject w) throws Exception {
@@ -1768,6 +1887,15 @@ final class LocalLibraryStore {
             state.put("playlists", playlists);
         }
         return playlists;
+    }
+
+    private JSONArray ensureIgnoredWorksLocked() throws Exception {
+        JSONArray ignored = state.optJSONArray("ignoredWorks");
+        if (ignored == null) {
+            ignored = new JSONArray();
+            state.put("ignoredWorks", ignored);
+        }
+        return ignored;
     }
 
     private JSONObject findPlaylistLocked(String playlistId) {
@@ -1978,6 +2106,7 @@ final class LocalLibraryStore {
                 if (!state.has("roots")) state.put("roots", new JSONArray());
                 if (!state.has("works")) state.put("works", new JSONArray());
                 if (!state.has("playlists")) state.put("playlists", new JSONArray());
+                if (!state.has("ignoredWorks")) state.put("ignoredWorks", new JSONArray());
                 if (!state.has("settings")) state.put("settings", defaultSettings());
                 if (!state.has("revision")) state.put("revision", 1L);
             } catch (Exception ignored) {
@@ -2006,6 +2135,7 @@ final class LocalLibraryStore {
                     .put("roots", new JSONArray())
                     .put("works", new JSONArray())
                     .put("playlists", new JSONArray())
+                    .put("ignoredWorks", new JSONArray())
                     .put("settings", defaultSettings());
         } catch (Exception e) {
             return new JSONObject();
