@@ -5,6 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -28,8 +30,11 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
+
+import com.google.common.util.concurrent.ListenableFuture;
 
 import org.json.JSONObject;
 
@@ -41,6 +46,8 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 import okhttp3.Response;
@@ -60,6 +67,9 @@ public final class PlaybackService extends MediaSessionService {
     private static volatile long sleepEndElapsedMs = 0L;
     private static volatile boolean sleepShutdownPc = false;
     private static volatile String remoteShutdownPhase = "idle";
+    private static volatile boolean keepForegroundForShutdown = false;
+    private static volatile Future<?> activeRemoteShutdownTask;
+    private static volatile Runnable activeRemoteShutdownLockCleanup;
     private static volatile long remoteShutdownAtEpochMs = 0L;
     private static volatile int remoteShutdownDelaySec = 0;
     private static volatile String remoteShutdownMessage = "";
@@ -150,12 +160,16 @@ public final class PlaybackService extends MediaSessionService {
             SLEEP_HANDLER.post(PlaybackService::clearRemoteShutdownState);
             return;
         }
+        boolean wasSending = "sending".equals(remoteShutdownPhase) || keepForegroundForShutdown;
         REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+        cancelActiveRemoteShutdownTask();
         sleepShutdownPc = false;
+        keepForegroundForShutdown = false;
         remoteShutdownPhase = "idle";
         remoteShutdownAtEpochMs = 0L;
         remoteShutdownDelaySec = 0;
         remoteShutdownMessage = "";
+        if (wasSending) refreshServiceNotification();
         notifySleepChanged();
     }
 
@@ -164,14 +178,34 @@ public final class PlaybackService extends MediaSessionService {
             SLEEP_HANDLER.post(() -> syncRemoteShutdownState(phase, remainingSec, delaySec, message));
             return;
         }
+        boolean wasSending = "sending".equals(remoteShutdownPhase) || keepForegroundForShutdown;
         REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+        cancelActiveRemoteShutdownTask();
         remoteShutdownPhase = phase == null ? "idle" : phase;
+        if (!"sending".equals(remoteShutdownPhase)) keepForegroundForShutdown = false;
         remoteShutdownDelaySec = Math.max(0, delaySec);
         remoteShutdownAtEpochMs = "scheduled".equals(remoteShutdownPhase) && remainingSec > 0
                 ? System.currentTimeMillis() + remainingSec * 1000L
                 : 0L;
         remoteShutdownMessage = message == null ? "" : message;
+        if (wasSending && !"sending".equals(remoteShutdownPhase)) refreshServiceNotification();
         notifySleepChanged();
+    }
+
+    private static void cancelActiveRemoteShutdownTask() {
+        Future<?> task = activeRemoteShutdownTask;
+        Runnable cleanup = activeRemoteShutdownLockCleanup;
+        activeRemoteShutdownTask = null;
+        activeRemoteShutdownLockCleanup = null;
+        if (task != null) task.cancel(true);
+        if (cleanup != null) cleanup.run();
+    }
+
+    private static void refreshServiceNotification() {
+        PlaybackService service = activeInstance;
+        if (service != null) {
+            try { service.triggerNotificationUpdate(); } catch (RuntimeException ignored) { }
+        }
     }
 
     static String getSleepMode() {
@@ -214,18 +248,52 @@ public final class PlaybackService extends MediaSessionService {
         PlaybackService service = activeInstance;
         Context context = service != null ? service.getApplicationContext() : appContext;
         PowerManager.WakeLock wakeLock = null;
-        if (shouldShutdown && context != null) {
-            // 在 player.pause() 释放 ExoPlayer WAKE_MODE_NETWORK 之前提前接管唤醒锁，消除息屏挂起间隙。
-            wakeLock = acquireRemoteShutdownWakeLock(context);
-        }
-        if (service != null && service.player != null) {
-            service.player.pause();
-            service.persistPosition();
-        }
-        if (shouldShutdown) {
-            triggerRemoteShutdownLocked(context, wakeLock);
-        } else {
-            releaseWakeLockQuietly(wakeLock);
+        WifiManager.WifiLock wifiLock = null;
+        long shutdownSeq = 0L;
+        boolean locksTransferred = false;
+        try {
+            if (shouldShutdown) {
+                shutdownSeq = REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+                cancelActiveRemoteShutdownTask();
+                if (context != null) {
+                    // 仅在播放器处于真正活跃的前台播放态（READY/BUFFERING 且无错误）时维持前台服务，
+                    // 排除已自然播完（STATE_ENDED）或空闲/报错态，杜绝 Android 12+ 后台拉前台异常。
+                    boolean inActiveForeground = service != null && service.player != null
+                            && service.player.getPlayWhenReady()
+                            && service.player.getMediaItemCount() > 0
+                            && service.player.getPlayerError() == null
+                            && (service.player.getPlaybackState() == Player.STATE_READY
+                                || service.player.getPlaybackState() == Player.STATE_BUFFERING);
+                    keepForegroundForShutdown = inActiveForeground;
+                    remoteShutdownPhase = "sending";
+                    remoteShutdownAtEpochMs = 0L;
+                    remoteShutdownDelaySec = 0;
+                    remoteShutdownMessage = "正在发送电脑关机指令…";
+                    wakeLock = acquireRemoteShutdownWakeLock(context);
+                    wifiLock = acquireRemoteShutdownWifiLock(context);
+                }
+            }
+            if (service != null && service.player != null) {
+                service.player.pause();
+                service.persistPosition();
+            }
+            if (shouldShutdown) {
+                locksTransferred = true;
+                triggerRemoteShutdownLocked(context, shutdownSeq, wakeLock, wifiLock);
+            }
+        } finally {
+            if (!locksTransferred) {
+                releaseWifiLockQuietly(wifiLock);
+                releaseWakeLockQuietly(wakeLock);
+                if (shouldShutdown) {
+                    keepForegroundForShutdown = false;
+                    if ("sending".equals(remoteShutdownPhase)) {
+                        remoteShutdownPhase = "error";
+                        remoteShutdownMessage = "暂停播放状态异常，已中止自动关机。";
+                        refreshServiceNotification();
+                    }
+                }
+            }
         }
         notifySleepChanged();
     }
@@ -244,6 +312,24 @@ public final class PlaybackService extends MediaSessionService {
         }
     }
 
+    @Nullable
+    @SuppressWarnings("deprecation")
+    private static WifiManager.WifiLock acquireRemoteShutdownWifiLock(Context context) {
+        try {
+            WifiManager wm = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return null;
+            int mode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            WifiManager.WifiLock lock = wm.createWifiLock(mode, "onkyou:remote_shutdown_wifi");
+            lock.setReferenceCounted(false);
+            lock.acquire();
+            return lock;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
     private static void releaseWakeLockQuietly(@Nullable PowerManager.WakeLock wakeLock) {
         if (wakeLock == null) return;
         try {
@@ -251,29 +337,52 @@ public final class PlaybackService extends MediaSessionService {
         } catch (RuntimeException ignored) { }
     }
 
-    private static void triggerRemoteShutdownLocked(@Nullable Context context, @Nullable PowerManager.WakeLock wakeLock) {
-        long seq = REMOTE_SHUTDOWN_SEQ.incrementAndGet();
+    private static void releaseWifiLockQuietly(@Nullable WifiManager.WifiLock wifiLock) {
+        if (wifiLock == null) return;
+        try {
+            if (wifiLock.isHeld()) wifiLock.release();
+        } catch (RuntimeException ignored) { }
+    }
+
+    private static void triggerRemoteShutdownLocked(
+            @Nullable Context context,
+            long seq,
+            @Nullable PowerManager.WakeLock wakeLock,
+            @Nullable WifiManager.WifiLock wifiLock) {
+        AtomicBoolean preLocksReleased = new AtomicBoolean(false);
+        Runnable releasePreAcquired = () -> {
+            if (preLocksReleased.compareAndSet(false, true)) {
+                releaseWifiLockQuietly(wifiLock);
+                releaseWakeLockQuietly(wakeLock);
+            }
+        };
         if (context == null) {
-            releaseWakeLockQuietly(wakeLock);
+            releasePreAcquired.run();
+            keepForegroundForShutdown = false;
             remoteShutdownPhase = "error";
             remoteShutdownAtEpochMs = 0L;
             remoteShutdownDelaySec = 0;
             remoteShutdownMessage = "无法发送电脑关机指令：播放服务上下文不可用。";
+            refreshServiceNotification();
             return;
         }
         remoteShutdownPhase = "sending";
         remoteShutdownAtEpochMs = 0L;
         remoteShutdownDelaySec = 0;
         remoteShutdownMessage = "正在发送电脑关机指令…";
+        activeRemoteShutdownLockCleanup = releasePreAcquired;
         try {
             Context app = context.getApplicationContext();
-            POWER_IO.execute(() -> sendRemoteShutdown(app, seq, wakeLock));
+            activeRemoteShutdownTask = POWER_IO.submit(() -> sendRemoteShutdown(app, seq, wakeLock, wifiLock, releasePreAcquired));
         } catch (RuntimeException rejected) {
-            releaseWakeLockQuietly(wakeLock);
+            activeRemoteShutdownLockCleanup = null;
+            releasePreAcquired.run();
+            keepForegroundForShutdown = false;
             remoteShutdownPhase = "error";
             remoteShutdownAtEpochMs = 0L;
             remoteShutdownDelaySec = 0;
             remoteShutdownMessage = "无法调度电脑关机任务，请重试。";
+            refreshServiceNotification();
         }
     }
 
@@ -284,12 +393,21 @@ public final class PlaybackService extends MediaSessionService {
                 && token.equals(current.optString("token", ""));
     }
 
-    private static void sendRemoteShutdown(Context context, long seq, @Nullable PowerManager.WakeLock preAcquiredLock) {
-        PowerManager.WakeLock wakeLock = preAcquiredLock;
+    private static void sendRemoteShutdown(
+            Context context,
+            long seq,
+            @Nullable PowerManager.WakeLock preAcquiredLock,
+            @Nullable WifiManager.WifiLock preAcquiredWifiLock,
+            Runnable releasePreAcquired) {
+        PowerManager.WakeLock fallbackWakeLock = null;
+        WifiManager.WifiLock fallbackWifiLock = null;
         try {
             if (REMOTE_SHUTDOWN_SEQ.get() != seq) return;
-            if (wakeLock == null) {
-                wakeLock = acquireRemoteShutdownWakeLock(context);
+            if (preAcquiredLock == null) {
+                fallbackWakeLock = acquireRemoteShutdownWakeLock(context);
+            }
+            if (preAcquiredWifiLock == null) {
+                fallbackWifiLock = acquireRemoteShutdownWifiLock(context);
             }
             PairingStore store = new PairingStore(context);
             JSONObject pairing = store.load();
@@ -313,9 +431,20 @@ public final class PlaybackService extends MediaSessionService {
             if (msg == null || msg.isEmpty()) msg = "电脑拒绝了关机请求（" + statusFailure.status + "）。";
             postRemoteShutdownResult(seq, "error", 0, 0, msg);
         } catch (Exception failure) {
-            postRemoteShutdownResult(seq, "error", 0, 0, "无法连接电脑执行关机，请检查局域网与后台同步服务。");
+            postRemoteShutdownResult(
+                    seq,
+                    "error",
+                    0,
+                    0,
+                    "无法连接电脑执行关机（" + LanClient.describeFailure(failure) + "），请检查局域网与后台同步服务。"
+            );
         } finally {
-            releaseWakeLockQuietly(wakeLock);
+            if (activeRemoteShutdownLockCleanup == releasePreAcquired) {
+                activeRemoteShutdownLockCleanup = null;
+            }
+            releasePreAcquired.run();
+            releaseWifiLockQuietly(fallbackWifiLock);
+            releaseWakeLockQuietly(fallbackWakeLock);
         }
     }
 
@@ -328,6 +457,7 @@ public final class PlaybackService extends MediaSessionService {
             return null;
         }
         LanClient client = new LanClient(pairing);
+        IOException firstFailure;
         try {
             try (Response response = client.requestJson("POST", "/v1/power/shutdown", new JSONObject())) {
                 String raw = response.body() == null ? "{}" : response.body().string();
@@ -336,29 +466,57 @@ public final class PlaybackService extends MediaSessionService {
         } catch (LanClient.HttpStatusException statusFailure) {
             throw statusFailure;
         } catch (IOException networkFailure) {
-            if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
-                return null;
-            }
-            LanClient.DiscoveryResult found = LanClient.discover(fingerprint);
-            if (found == null) throw networkFailure;
-            if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
-                return null;
-            }
-            JSONObject candidate = new JSONObject(pairing.toString());
-            candidate.put("host", found.host);
-            candidate.put("port", found.port);
-            LanClient retryClient = new LanClient(candidate);
-            try (Response retry = retryClient.requestJson("POST", "/v1/power/shutdown", new JSONObject())) {
-                String raw = retry.body() == null ? "{}" : retry.body().string();
-                try {
-                    store.updateHostPortIfMatches(fingerprint, deviceId, token, found.host, found.port);
-                } catch (Exception ignored) { }
-                return new JSONObject(raw);
-            } finally {
-                retryClient.close();
-            }
+            firstFailure = networkFailure;
         } finally {
             client.close();
+        }
+        if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+            return null;
+        }
+        // 电脑端 /v1/power/shutdown 天然幂等，短暂退避后同地址重连一次，抵御息屏瞬间 Wi-Fi 抖动。
+        try {
+            Thread.sleep(600L);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw firstFailure;
+        }
+        if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+            return null;
+        }
+        LanClient secondClient = new LanClient(pairing);
+        IOException lastFailure = firstFailure;
+        try {
+            try (Response response = secondClient.requestJson("POST", "/v1/power/shutdown", new JSONObject())) {
+                String raw = response.body() == null ? "{}" : response.body().string();
+                return new JSONObject(raw);
+            }
+        } catch (LanClient.HttpStatusException statusFailure) {
+            throw statusFailure;
+        } catch (IOException retryFailure) {
+            lastFailure = retryFailure;
+        } finally {
+            secondClient.close();
+        }
+        if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+            return null;
+        }
+        LanClient.DiscoveryResult found = LanClient.discover(fingerprint);
+        if (found == null) throw lastFailure;
+        if (REMOTE_SHUTDOWN_SEQ.get() != seq || !pairingMatches(store.load(), fingerprint, deviceId, token)) {
+            return null;
+        }
+        JSONObject candidate = new JSONObject(pairing.toString());
+        candidate.put("host", found.host);
+        candidate.put("port", found.port);
+        LanClient rediscoveredClient = new LanClient(candidate);
+        try (Response retry = rediscoveredClient.requestJson("POST", "/v1/power/shutdown", new JSONObject())) {
+            String raw = retry.body() == null ? "{}" : retry.body().string();
+            try {
+                store.updateHostPortIfMatches(fingerprint, deviceId, token, found.host, found.port);
+            } catch (Exception ignored) { }
+            return new JSONObject(raw);
+        } finally {
+            rediscoveredClient.close();
         }
     }
 
@@ -366,11 +524,13 @@ public final class PlaybackService extends MediaSessionService {
         SLEEP_HANDLER.post(() -> {
             if (REMOTE_SHUTDOWN_SEQ.get() != seq) return;
             remoteShutdownPhase = phase;
+            if (!"sending".equals(phase)) keepForegroundForShutdown = false;
             remoteShutdownDelaySec = Math.max(0, delaySec);
             remoteShutdownAtEpochMs = "scheduled".equals(phase) && remainingSec > 0
                     ? System.currentTimeMillis() + remainingSec * 1000L
                     : 0L;
             remoteShutdownMessage = message == null ? "" : message;
+            if (!"sending".equals(phase)) refreshServiceNotification();
             notifySleepChanged();
         });
     }
@@ -534,18 +694,42 @@ public final class PlaybackService extends MediaSessionService {
             DefaultDataSource.Factory sourceFactory = new DefaultDataSource.Factory(this, lanHttpFactory);
 
             DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(20_000, 60_000, 1_000, 2_000)
-                    .setTargetBufferBytes(32 * 1024 * 1024)
+                    .setBufferDurationsMs(30_000, 90_000, 1_500, 3_000)
+                    .setTargetBufferBytes(48 * 1024 * 1024)
                     .setPrioritizeTimeOverSizeThresholds(false)
+                    .build();
+
+            DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(5) {
+                @Override
+                public long getRetryDelayMsFor(LoadErrorInfo loadErrorInfo) {
+                    if (loadErrorInfo.exception instanceof HttpDataSource.InvalidResponseCodeException) {
+                        int code = ((HttpDataSource.InvalidResponseCodeException) loadErrorInfo.exception).responseCode;
+                        if (code >= 400 && code < 500 && code != 408 && code != 429) {
+                            return C.TIME_UNSET;
+                        }
+                    }
+                    long base = super.getRetryDelayMsFor(loadErrorInfo);
+                    if (base == C.TIME_UNSET) return C.TIME_UNSET;
+                    return Math.min(base, 1_500L);
+                }
+            };
+
+            DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(this)
+                    .setDataSourceFactory(sourceFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy);
+
+            AudioAttributes audioAttributes = new AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                     .build();
 
             player = new ExoPlayer.Builder(this)
                     .setLoadControl(loadControl)
                     .setHandleAudioBecomingNoisy(true)
-                    .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(sourceFactory))
+                    .setMediaSourceFactory(mediaSourceFactory)
                     .build();
             player.setWakeMode(C.WAKE_MODE_NETWORK);
-            player.setAudioAttributes(AudioAttributes.DEFAULT, true);
+            player.setAudioAttributes(audioAttributes, true);
 
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             int repeatMode = prefs.getInt("repeatMode", Player.REPEAT_MODE_OFF);
@@ -686,6 +870,7 @@ public final class PlaybackService extends MediaSessionService {
     private final class ReconnectingLanDataSource implements DataSource {
         private final List<TransferListener> transferListeners = new ArrayList<>();
         private DataSource delegate;
+        private LanClient currentClient;
 
         @Override public void addTransferListener(TransferListener transferListener) {
             if (transferListener == null) return;
@@ -702,6 +887,7 @@ public final class PlaybackService extends MediaSessionService {
                 throw failure instanceof IOException ? (IOException) failure : new IOException(failure.getMessage(), failure);
             }
             DataSpec targetSpec = rewriteLanUri(dataSpec, client);
+            IOException lastNetworkFailure;
             try {
                 return openWithClient(client, targetSpec);
             } catch (HttpDataSource.InvalidResponseCodeException statusFailure) {
@@ -709,27 +895,39 @@ public final class PlaybackService extends MediaSessionService {
             } catch (IOException networkFailure) {
                 close();
                 if (serviceDestroyed || isCancelledFailure(networkFailure)) throw networkFailure;
-                JSONObject meta = new JSONObject();
-                LanClient candidate = discoverLanCandidate(client, meta);
-                if (candidate == null) throw networkFailure;
-                boolean isProbe = meta.optBoolean("isProbe", false);
-                boolean adopted = false;
-                try {
-                    long len = openWithClient(candidate, rewriteLanUri(dataSpec, candidate));
-                    if (isProbe) {
-                        if (!adoptRediscoveredLanClient(client, candidate, meta)) {
-                            close();
-                            throw new IOException("配对状态已变更");
-                        }
-                        adopted = true;
+                lastNetworkFailure = networkFailure;
+            }
+            // 先驱逐可能已半开假死的空闲长连接，在原地址快速建新连接重试一次，避免无谓等待 UDP 广播超时。
+            client.evictConnections();
+            try {
+                return openWithClient(client, targetSpec);
+            } catch (HttpDataSource.InvalidResponseCodeException statusFailure) {
+                throw statusFailure;
+            } catch (IOException retrySameHostFailure) {
+                close();
+                if (serviceDestroyed || isCancelledFailure(retrySameHostFailure)) throw retrySameHostFailure;
+                lastNetworkFailure = retrySameHostFailure;
+            }
+            JSONObject meta = new JSONObject();
+            LanClient candidate = discoverLanCandidate(client, meta);
+            if (candidate == null) throw lastNetworkFailure;
+            boolean isProbe = meta.optBoolean("isProbe", false);
+            boolean adopted = false;
+            try {
+                long len = openWithClient(candidate, rewriteLanUri(dataSpec, candidate));
+                if (isProbe) {
+                    if (!adoptRediscoveredLanClient(client, candidate, meta)) {
+                        close();
+                        throw new IOException("配对状态已变更");
                     }
-                    return len;
-                } catch (IOException retryFailure) {
-                    close();
-                    throw retryFailure;
-                } finally {
-                    if (isProbe && !adopted) candidate.close();
+                    adopted = true;
                 }
+                return len;
+            } catch (IOException retryFailure) {
+                close();
+                throw retryFailure;
+            } finally {
+                if (isProbe && !adopted) candidate.close();
             }
         }
 
@@ -753,12 +951,21 @@ public final class PlaybackService extends MediaSessionService {
                     .createDataSource();
             for (TransferListener listener : transferListeners) next.addTransferListener(listener);
             delegate = next;
+            currentClient = client;
             return next.open(spec);
         }
 
         @Override public int read(byte[] buffer, int offset, int length) throws IOException {
             if (delegate == null) return C.RESULT_END_OF_INPUT;
-            return delegate.read(buffer, offset, length);
+            try {
+                return delegate.read(buffer, offset, length);
+            } catch (IOException failure) {
+                if (!serviceDestroyed && !isCancelledFailure(failure)) {
+                    LanClient active = currentClient;
+                    if (active != null) active.evictConnections();
+                }
+                throw failure;
+            }
         }
 
         @Override @Nullable public Uri getUri() {
@@ -770,6 +977,7 @@ public final class PlaybackService extends MediaSessionService {
         }
 
         @Override public void close() throws IOException {
+            currentClient = null;
             if (delegate != null) {
                 DataSource current = delegate;
                 delegate = null;
@@ -803,6 +1011,21 @@ public final class PlaybackService extends MediaSessionService {
             return;
         }
         stopSelf();
+    }
+
+    @Override
+    public ListenableFuture<Void> onUpdateNotificationAsync(MediaSession session, boolean startInForegroundRequired) {
+        // 定时结束后发送关机请求期间保持已有前台服务，避免暂停瞬间被系统降级并掐断后台网络。
+        boolean forceFg = !startInForegroundRequired && keepForegroundForShutdown && "sending".equals(remoteShutdownPhase);
+        try {
+            return super.onUpdateNotificationAsync(session, startInForegroundRequired || forceFg);
+        } catch (RuntimeException failure) {
+            if (forceFg) {
+                keepForegroundForShutdown = false;
+                return super.onUpdateNotificationAsync(session, false);
+            }
+            throw failure;
+        }
     }
 
     @Override public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) { return mediaSession; }

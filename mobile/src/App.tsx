@@ -9,7 +9,7 @@ import {
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
-  fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getImage, native,
+  fetchLanLibraryIfChanged, fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getImage, native,
   type BatchSyncProgress, type FloatingLyricsState, type LibraryResponse, type LibrarySource, type LocalSettings,
   type MobileEntry, type MobileSubtitleOption, type MobileUpdateState, type MobileWork, type Pairing,
   type PlaybackState, type QueueTrack, type RemotePowerStatus, type RemoteShutdownPhase, type SubtitleContentResponse,
@@ -117,6 +117,28 @@ const initialPlayback: PlaybackState = {
   shuffle: false, speed: 1, queue: [], sleepMode: 'off', sleepRemainingMs: 0,
   sleepShutdownPc: false, remoteShutdownPhase: 'idle', remoteShutdownRemainingSec: 0, remoteShutdownMessage: '',
 };
+
+function sameBackgroundPlaybackSnapshot(prev: PlaybackState, next: PlaybackState): boolean {
+  return prev.workId === next.workId
+    && prev.entryId === next.entryId
+    && prev.source === next.source
+    && Boolean(prev.video) === Boolean(next.video)
+    && prev.title === next.title
+    && prev.artist === next.artist
+    && prev.coverPath === next.coverPath
+    && prev.playing === next.playing
+    && prev.error === next.error
+    && prev.index === next.index
+    && prev.count === next.count
+    && prev.repeatMode === next.repeatMode
+    && Boolean(prev.shuffle) === Boolean(next.shuffle)
+    && prev.speed === next.speed
+    && prev.sleepMode === next.sleepMode
+    && Boolean(prev.sleepShutdownPc) === Boolean(next.sleepShutdownPc)
+    && prev.remoteShutdownPhase === next.remoteShutdownPhase
+    && prev.remoteShutdownRemainingSec === next.remoteShutdownRemainingSec
+    && prev.remoteShutdownMessage === next.remoteShutdownMessage;
+}
 
 const initialFloatingLyrics: FloatingLyricsState = {
   enabled: false,
@@ -290,6 +312,8 @@ function App() {
   const imageEntries = useMemo(() => entries.filter(entry => entry.type === 'image' && entry.url), [entries]);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [playback, setPlayback] = useState<PlaybackState>(initialPlayback);
+  const playbackRef = useRef<PlaybackState>(initialPlayback);
+  playbackRef.current = playback;
   const [qrInput, setQrInput] = useState('');
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -322,6 +346,11 @@ function App() {
   const [workTab, setWorkTab] = useState<'files' | 'images'>('files');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [sleepSheetOpen, setSleepSheetOpen] = useState(false);
+  const sleepSheetOpenRef = useRef(false);
+  sleepSheetOpenRef.current = sleepSheetOpen;
+  const skippedPlaybackTickRef = useRef<{ seq: number; state: PlaybackState } | null>(null);
+  const lanRevisionRef = useRef<string | number | null>(null);
+  lanRevisionRef.current = lanLibrary?.revision ?? null;
   const [sleepCustomMinutes, setSleepCustomMinutes] = useState('');
   const [sleepShutdownIntent, setSleepShutdownIntent] = useState(false);
   const [remotePower, setRemotePower] = useState<RemotePowerStatus | null>(null);
@@ -606,13 +635,13 @@ function App() {
     try {
       const value = targetSource === 'local'
         ? (rescanLocal ? await native.localRescan() : await native.localGetLibrary())
-        : await fetchLibrary('lan');
+        : await fetchLanLibraryIfChanged(lanRevisionRef.current);
       if (reqSeq !== refreshSeqRef.current[targetSource]) return null;
       if (targetSource === 'lan' && pairEpoch !== pairingEpochRef.current) return null;
       if (targetSource === 'local') {
-        setLocalLibrary(value);
+        if (value) setLocalLibrary(value);
       } else {
-        setLanLibrary(value);
+        if (value) setLanLibrary(value);
         setOnline(true);
         if (Capacitor.isNativePlatform()) {
           native.getPairing()
@@ -682,6 +711,7 @@ function App() {
       if (!active) return;
       if (initPlaybackSeq === playbackSeqRef.current) {
         if (next.queue !== undefined) playbackQueueSeqRef.current += 1;
+        skippedPlaybackTickRef.current = null;
         setPlayback(next);
       } else if (next.queue !== undefined && initQueueSeq === playbackQueueSeqRef.current) {
         playbackQueueSeqRef.current += 1;
@@ -693,16 +723,29 @@ function App() {
       if (active && initLyricsSeq === lyricsSeqRef.current) setFloatingLyrics(next);
     }).catch(() => {});
     const playListener = native.addListener('playback', next => {
-      playbackSeqRef.current += 1;
+      const seq = ++playbackSeqRef.current;
       if (next.queue !== undefined) {
         playbackQueueSeqRef.current += 1;
+        skippedPlaybackTickRef.current = null;
+        playbackRef.current = next;
         setPlayback(next);
-      } else {
-        setPlayback(previous => ({
-          ...next,
-          queue: next.count === 0 || next.video ? [] : previous.queue,
-        }));
+        return;
       }
+      // 非播放器页面且未打开睡眠定时弹窗时，音频迷你栏不展示实时秒级进度，跳过纯进度心跳触发的全页重渲染。
+      if (screenRef.current !== 'player' && !sleepSheetOpenRef.current && !next.video
+          && sameBackgroundPlaybackSnapshot(playbackRef.current, next)) {
+        skippedPlaybackTickRef.current = { seq, state: next };
+        return;
+      }
+      skippedPlaybackTickRef.current = null;
+      playbackRef.current = {
+        ...next,
+        queue: next.count === 0 || next.video ? [] : playbackRef.current.queue,
+      };
+      setPlayback(previous => ({
+        ...next,
+        queue: next.count === 0 || next.video ? [] : previous.queue,
+      }));
     });
     const syncListener = native.addListener('batchSyncProgress', setBatchProgress);
     const lyricsListener = native.addListener('floatingLyrics', next => {
@@ -717,6 +760,7 @@ function App() {
           if (!active) return;
           if (pbSeq === playbackSeqRef.current) {
             if (next.queue !== undefined) playbackQueueSeqRef.current += 1;
+            skippedPlaybackTickRef.current = null;
             setPlayback(next);
           } else if (next.queue !== undefined && queueSeq === playbackQueueSeqRef.current) {
             playbackQueueSeqRef.current += 1;
@@ -1032,6 +1076,8 @@ function App() {
     try {
       const connected = await native.pair({ qr: qr.trim(), deviceName: 'Android 音境' });
       if (epoch !== pairingEpochRef.current) return;
+      lanRevisionRef.current = null;
+      setLanLibrary(null);
       setPairing(connected);
       setSleepShutdownIntent(false);
       setRemotePower(null);
@@ -1062,6 +1108,8 @@ function App() {
     setPlaylistSheetTarget(null);
     setPlaylistDrawerOpen(false);
     setLightboxIndex(null);
+    lanRevisionRef.current = null;
+    skippedPlaybackTickRef.current = null;
     setPairing(null);
     setLanLibrary(null);
     setOnline(false);
@@ -1228,6 +1276,18 @@ function App() {
     setScreen('player');
   };
 
+  useEffect(() => {
+    if (screen !== 'player' && !sleepSheetOpen) return;
+    const pending = skippedPlaybackTickRef.current;
+    if (!pending) return;
+    skippedPlaybackTickRef.current = null;
+    if (pending.seq !== playbackSeqRef.current) return;
+    setPlayback(previous => ({
+      ...pending.state,
+      queue: pending.state.count === 0 || pending.state.video ? [] : previous.queue,
+    }));
+  }, [screen, sleepSheetOpen]);
+
   const refreshRemotePower = useCallback(async () => {
     const reqSeq = ++powerReqSeqRef.current;
     const epoch = pairingEpochRef.current;
@@ -1278,6 +1338,7 @@ function App() {
       setRemotePowerBusy(true);
       try {
         await native.setSleepShutdown({ enabled });
+        skippedPlaybackTickRef.current = null;
         setPlayback(previous => ({ ...previous, sleepShutdownPc: enabled }));
         setSleepShutdownIntent(false);
       } catch (failure) {
@@ -1298,6 +1359,7 @@ function App() {
       const status = await native.cancelRemoteShutdown();
       if (epoch !== pairingEpochRef.current) return;
       setRemotePower(status);
+      skippedPlaybackTickRef.current = null;
       setPlayback(previous => ({
         ...previous,
         remoteShutdownPhase: 'cancelled',
@@ -1317,6 +1379,7 @@ function App() {
     );
     try {
       await native.setSleep({ mode, minutes, shutdownPc });
+      skippedPlaybackTickRef.current = null;
       setPlayback(previous => ({
         ...previous,
         sleepMode: mode,
@@ -1399,8 +1462,14 @@ function App() {
   ): Promise<boolean> => {
     try {
       await native.control({ action, value });
-      if (action === 'repeat' && value !== undefined) setPlayback(previous => ({ ...previous, repeatMode: value }));
-      if (action === 'shuffle' && value !== undefined) setPlayback(previous => ({ ...previous, shuffle: value !== 0 }));
+      if (action === 'repeat' && value !== undefined) {
+        skippedPlaybackTickRef.current = null;
+        setPlayback(previous => ({ ...previous, repeatMode: value }));
+      }
+      if (action === 'shuffle' && value !== undefined) {
+        skippedPlaybackTickRef.current = null;
+        setPlayback(previous => ({ ...previous, shuffle: value !== 0 }));
+      }
       return true;
     } catch (failure) { setError(errorMessage(failure)); return false; }
   };

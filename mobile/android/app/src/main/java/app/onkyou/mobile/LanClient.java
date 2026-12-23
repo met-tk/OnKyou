@@ -2,16 +2,23 @@ package app.onkyou.mobile;
 
 import android.net.Uri;
 
+import androidx.annotation.Nullable;
+
 import org.json.JSONObject;
 
+import java.io.EOFException;
 import java.io.IOException;
+import java.net.ConnectException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
+import java.net.NoRouteToHostException;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.cert.Certificate;
@@ -26,6 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLException;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
@@ -63,6 +71,7 @@ final class LanClient {
     private static final Pattern MEDIA_STREAM_PATH = Pattern.compile("/v1/works/[A-Za-z0-9_-]+/(?:tracks|videos)/[A-Za-z0-9_-]+");
     private final JSONObject pairing;
     private final OkHttpClient client;
+    private final OkHttpClient mediaClient;
     private final OkHttpClient noRetryClient;
     private final OkHttpClient powerClient;
     private final String baseUrl;
@@ -117,6 +126,10 @@ final class LanClient {
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build();
+        mediaClient = client.newBuilder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(8, TimeUnit.SECONDS)
+                .build();
         noRetryClient = client.newBuilder().retryOnConnectionFailure(false).build();
         powerClient = noRetryClient.newBuilder()
                 .connectTimeout(8, TimeUnit.SECONDS)
@@ -154,7 +167,7 @@ final class LanClient {
         return baseUrl + path;
     }
 
-    OkHttpClient mediaClient() { return client; }
+    OkHttpClient mediaClient() { return mediaClient; }
     String token() { return pairing.optString("token", ""); }
     String fingerprint() { return pairing.optString("fingerprint", ""); }
     String deviceId() { return pairing.optString("deviceId", ""); }
@@ -187,12 +200,58 @@ final class LanClient {
         }
     }
 
+    static boolean isVirtualInterfaceName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        return lower.startsWith("tun") || lower.startsWith("tap") || lower.startsWith("ppp")
+                || lower.startsWith("wg") || lower.startsWith("utun") || lower.contains("vpn")
+                || lower.contains("docker") || lower.contains("veth") || lower.contains("virbr");
+    }
+
+    static String describeFailure(@Nullable Throwable error) {
+        if (error == null) return "网络连接异常";
+        Throwable cur = error;
+        for (int depth = 0; cur != null && depth < 16; depth++, cur = cur.getCause()) {
+            if (cur instanceof SocketTimeoutException) return "连接电脑超时";
+            if (cur instanceof ConnectException) return "连接被拒绝或电脑未开启后台同步";
+            if (cur instanceof NoRouteToHostException) return "局域网路由不可达";
+            if (cur instanceof UnknownHostException) return "无法解析电脑地址";
+            if (cur instanceof SSLException) return "电脑安全证书校验失败，请重新扫码配对";
+            if (cur instanceof EOFException) return "网络连接被提前中断";
+            if (cur instanceof SocketException) {
+                String raw = cur.getMessage();
+                if (raw != null && raw.toLowerCase(Locale.ROOT).contains("eperm")) return "后台网络被系统限制";
+                return "网络连接中断";
+            }
+        }
+        return "局域网通信失败（" + error.getClass().getSimpleName() + "）";
+    }
+
     Response get(String path) throws IOException {
+        return get(path, null);
+    }
+
+    Response get(String path, @Nullable String ifNoneMatch) throws IOException {
         if (!validPath(path)) throw new IllegalArgumentException("Invalid library path");
-        Request request = new Request.Builder().url(baseUrl + path)
+        Request.Builder builder = new Request.Builder().url(baseUrl + path)
                 .header("Authorization", "Bearer " + token())
-                .get().build();
-        Response response = client.newCall(request).execute();
+                .get();
+        boolean conditional = false;
+        if (ifNoneMatch != null && !ifNoneMatch.isEmpty() && ifNoneMatch.length() <= 128) {
+            boolean safe = true;
+            for (int i = 0; i < ifNoneMatch.length(); i++) {
+                char c = ifNoneMatch.charAt(i);
+                if (c < 0x20 || c >= 0x7f) { safe = false; break; }
+            }
+            if (safe) {
+                builder.header("If-None-Match", ifNoneMatch);
+                conditional = true;
+            }
+        }
+        Response response = client.newCall(builder.build()).execute();
+        if (conditional && response.code() == 304) {
+            return response;
+        }
         if (!response.isSuccessful()) {
             int status = response.code();
             response.close();
@@ -251,7 +310,7 @@ final class LanClient {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces != null && interfaces.hasMoreElements()) {
                 NetworkInterface iface = interfaces.nextElement();
-                if (!iface.isUp() || iface.isLoopback()) continue;
+                if (!iface.isUp() || iface.isLoopback() || iface.isPointToPoint() || isVirtualInterfaceName(iface.getName())) continue;
                 for (InterfaceAddress addr : iface.getInterfaceAddresses()) {
                     InetAddress broadcast = addr.getBroadcast();
                     if (broadcast instanceof Inet4Address) targets.add(broadcast);

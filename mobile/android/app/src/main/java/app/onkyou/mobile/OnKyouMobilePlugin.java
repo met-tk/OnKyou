@@ -340,9 +340,14 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     @PluginMethod public void request(PluginCall call) {
         String path = call.getString("path");
+        String ifNoneMatch = call.getString("ifNoneMatch");
         if (!LanClient.validPath(path)) { call.reject("无效的音声库地址"); return; }
         io.execute(() -> {
-            try (Response response = executeGetWithReconnect(path)) {
+            try (Response response = executeGetWithReconnect(path, ifNoneMatch)) {
+                if (response.code() == 304) {
+                    call.resolve(new JSObject().put("notModified", true));
+                    return;
+                }
                 if (response.body() == null) throw new IOException("电脑没有返回内容");
                 call.resolve(new JSObject().put("data", new JSONObject(response.body().string())));
             } catch (Exception failure) { call.reject(failure.getMessage()); }
@@ -1527,6 +1532,10 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private Response executeGetWithReconnect(String path) throws Exception {
+        return executeGetWithReconnect(path, null);
+    }
+
+    private Response executeGetWithReconnect(String path, String ifNoneMatch) throws Exception {
         final LanClient client;
         final long requestEpoch;
         synchronized (this) {
@@ -1534,7 +1543,7 @@ public final class OnKyouMobilePlugin extends Plugin {
             requestEpoch = pairingEpoch;
         }
         try {
-            return client.get(path);
+            return client.get(path, ifNoneMatch);
         } catch (LanClient.HttpStatusException statusFailure) {
             throw statusFailure;
         } catch (IOException networkFailure) {
@@ -1544,7 +1553,7 @@ public final class OnKyouMobilePlugin extends Plugin {
                     if (pairingEpoch != requestEpoch) throw networkFailure;
                     retryClient = pairedClient();
                 }
-                return retryClient.get(path);
+                return retryClient.get(path, ifNoneMatch);
             }
             throw networkFailure;
         }

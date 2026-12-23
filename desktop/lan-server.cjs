@@ -39,10 +39,33 @@ function normalizeRemoteIp(address = '') {
   return address;
 }
 
+function isVirtualInterfaceName(name = '') {
+  return /vpn|tun|tap|wintun|wireguard|tailscale|zodaccess|karing|clash|mihomo|sing-?box|v2ray|nekobox|shadowsocks|zerotier|hamachi|radmin|hyper-v|virtual|vmware|vbox|docker|wsl|vethernet/i.test(String(name || ''));
+}
+
+function getHostEntries() {
+  const priority = item => (item.virtual ? 10 : 0) + (item.address.startsWith('192.168.') ? 0 : item.address.startsWith('10.') ? 1 : 2);
+  return Object.entries(os.networkInterfaces())
+    .flatMap(([name, addresses]) => (addresses || [])
+      .filter(item => item.family === 'IPv4' && !item.internal && privateIPv4(item.address))
+      .map(item => ({ name, address: item.address, virtual: isVirtualInterfaceName(name) })))
+    .sort((a, b) => priority(a) - priority(b) || a.address.localeCompare(b.address));
+}
+
 function getHosts() {
-  const virtual = name => /vpn|tun|tap|wintun|wireguard|tailscale|zodaccess|hyper-v|virtual|vmware|vbox|docker/i.test(name);
-  const priority = item => (virtual(item.name) ? 10 : 0) + (item.address.startsWith('192.168.') ? 0 : item.address.startsWith('10.') ? 1 : 2);
-  return Object.entries(os.networkInterfaces()).flatMap(([name, addresses]) => (addresses || []).filter(item => item.family === 'IPv4' && !item.internal && privateIPv4(item.address)).map(item => ({ name, address: item.address }))).sort((a, b) => priority(a) - priority(b) || a.address.localeCompare(b.address));
+  return getHostEntries().map(({ name, address }) => ({ name, address }));
+}
+
+function sanitizeLogText(value, maxLen = 180) {
+  const cleaned = String(value ?? '')
+    .replace(/[\x00-\x1f\x7f]/g, ' ')
+    .replace(/Bearer\s+[A-Za-z0-9_.-]+/gi, 'Bearer ***')
+    .replace(/(['"])(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/)[^'"]*\1/g, '<path>')
+    .replace(/(?:[A-Za-z]:[\\/]|\\\\[^\s"'<>|:*?]+[\\/])[^\r\n"'<>|:*?]+/g, '<path>')
+    .replace(/\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/[^\s"'<>]+/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length <= maxLen ? cleaned : `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
 }
 
 function entryId(workId, relative) {
@@ -137,6 +160,7 @@ class LanServer {
     this.library = library;
     this.directory = path.join(dataDir, 'lan');
     this.power = options.powerController || createPowerController();
+    this.onLog = typeof options.onLog === 'function' ? options.onLog : null;
     this.server = null;
     this.discoverySocket = null;
     this.discoveryBoundPort = null;
@@ -192,9 +216,18 @@ class LanServer {
     return getHosts()[0]?.address || null;
   }
 
+  emitLog(event, fields = {}) {
+    if (!this.onLog) return;
+    try {
+      this.onLog({ time: new Date().toISOString(), event, ...fields });
+    } catch { /* ignore logger failures */ }
+  }
+
   bestHostForPeer(peerIp) {
     if (this.listenMode === 'fixed') return this.fixedHost;
-    const hosts = getHosts().map(item => item.address);
+    const entries = getHostEntries();
+    const physical = entries.filter(item => !item.virtual).map(item => item.address);
+    const hosts = physical.length ? physical : entries.map(item => item.address);
     if (peerIp === '127.0.0.1') return hosts[0] || '127.0.0.1';
     const prefix24 = peerIp.split('.').slice(0, 3).join('.') + '.';
     const prefix16 = peerIp.split('.').slice(0, 2).join('.') + '.';
@@ -275,6 +308,8 @@ class LanServer {
     server.keepAliveTimeout = 60_000;
     server.maxConnections = 64;
     server.on('connection', socket => {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 10_000);
       this.sockets.add(socket);
       socket.once('close', () => this.sockets.delete(socket));
       if (!this.server) socket.destroy();
@@ -299,6 +334,13 @@ class LanServer {
       const targetDiscoveryPort = Number.isInteger(discoveryPort) && discoveryPort >= 0 && discoveryPort <= 65535 ? discoveryPort : DISCOVERY_PORT;
       await this.startDiscovery(bindUdpHost, targetDiscoveryPort);
     }
+    this.emitLog('lan.start', {
+      mode: this.listenMode,
+      host: this.host,
+      port: this.port,
+      discoveryPort: this.discoveryBoundPort,
+      deviceCount: this.devices.length,
+    });
     return this.getStatus();
   }
 
@@ -387,6 +429,7 @@ class LanServer {
       server.close(resolve);
       for (const socket of this.sockets) socket.destroy();
     });
+    this.emitLog('lan.stop');
   }
 
   async stop() {
@@ -498,32 +541,64 @@ class LanServer {
       const settings = this.library.getLibrary().settings || {};
       const enabled = Boolean(settings.remoteShutdownEnabled);
       if (parts[2] === 'shutdown') {
-        if (!enabled) { json(res, 403, { error: '电脑端未开启允许手机远程关机。' }); return; }
+        if (!enabled) {
+          this.emitLog('power.shutdown', { remoteIp, device: sanitizeLogText(device?.name || '', 64), status: 403, reason: 'disabled' });
+          json(res, 403, { error: '电脑端未开启允许手机远程关机。' });
+          return;
+        }
         try {
           // 强制使用电脑端配置的安全延迟，不信任客户端参数跳过缓冲倒计时。
           const scheduled = await this.power.scheduleShutdown({
             delaySec: settings.remoteShutdownDelaySec,
             deviceName: device?.name || '',
           });
-          json(res, 200, {
+          const payload = {
             ...this.getPowerStatus(),
             alreadyScheduled: Boolean(scheduled.alreadyScheduled),
+          };
+          this.emitLog('power.shutdown', {
+            remoteIp,
+            device: sanitizeLogText(device?.name || '', 64),
+            status: 200,
+            delaySec: payload.delaySec,
+            remainingSec: payload.remainingSec,
+            alreadyScheduled: payload.alreadyScheduled,
           });
+          json(res, 200, payload);
         } catch (error) {
           const status = Number.isInteger(error?.status) ? error.status : 500;
+          this.emitLog('power.shutdown', {
+            remoteIp,
+            device: sanitizeLogText(device?.name || '', 64),
+            status,
+            error: sanitizeLogText(error?.message || '无法执行电脑关机计划。'),
+          });
           json(res, status, { error: error?.message || '无法执行电脑关机计划。' });
         }
         return;
       }
       if (!enabled && !this.power.getPending()) {
+        this.emitLog('power.cancel', { remoteIp, device: sanitizeLogText(device?.name || '', 64), status: 403, reason: 'disabled' });
         json(res, 403, { error: '电脑端未开启允许手机远程关机。' });
         return;
       }
       try {
         const result = await this.cancelShutdown();
+        this.emitLog('power.cancel', {
+          remoteIp,
+          device: sanitizeLogText(device?.name || '', 64),
+          status: 200,
+          cancelled: Boolean(result.cancelled),
+        });
         json(res, 200, result);
       } catch (error) {
         const status = Number.isInteger(error?.status) ? error.status : 500;
+        this.emitLog('power.cancel', {
+          remoteIp,
+          device: sanitizeLogText(device?.name || '', 64),
+          status,
+          error: sanitizeLogText(error?.message || '无法取消电脑关机计划。'),
+        });
         json(res, status, { error: error?.message || '无法取消电脑关机计划。' });
       }
       return;
@@ -628,11 +703,31 @@ class LanServer {
   }
 
   async handle(req, res) {
+    const startedAt = Date.now();
+    const remoteIp = normalizeRemoteIp(req.socket?.remoteAddress || '');
+    let parsedPathname = '';
+    let isMediaStream = false;
+    if (this.onLog) {
+      res.once('finish', () => {
+        if (isMediaStream) return;
+        const durationMs = Date.now() - startedAt;
+        if (res.statusCode >= 400 || durationMs >= 500) {
+          this.emitLog(res.statusCode >= 400 ? 'http.error' : 'http.slow', {
+            method: req.method,
+            path: sanitizeLogText(parsedPathname || String(req.url || '').split('?')[0], 120),
+            remoteIp,
+            status: res.statusCode,
+            durationMs,
+          });
+        }
+      });
+    }
     if (!this.validRequestHost(req.headers.host, req.socket.remoteAddress) || 'origin' in req.headers) { json(res, 421, { error: '请求来源无效。' }); return; }
     let url;
     try { url = new URL(req.url, `https://${req.headers.host}`); }
     catch { json(res, 400, { error: '地址无效。' }); return; }
     const pathname = url.pathname;
+    parsedPathname = pathname;
     if (pathname === '/v1/pair') {
       if (req.method !== 'POST') { json(res, 405, { error: '请求方法无效。' }); return; }
       if (!this.pairAllowed(req.socket.remoteAddress || 'unknown')) { json(res, 429, { error: '配对尝试过于频繁。' }); return; }
@@ -733,7 +828,9 @@ class LanServer {
     const range = req.headers.range && !req.headers['if-range'] ? req.headers.range : null;
     const ifNoneMatch = req.headers['if-none-match'] || null;
     if (typeof this.library.prepareMediaStream === 'function') {
+      const prepareStart = Date.now();
       const plan = await this.library.prepareMediaStream(media, { method: req.method, range, ifNoneMatch });
+      const prepareMs = Date.now() - prepareStart;
       const responseHeaders = { ...plan.headers, 'Cache-Control': 'private, no-cache' };
       if (!plan.file) {
         if (plan.text !== undefined) responseHeaders['Content-Length'] = String(Buffer.byteLength(plan.text));
@@ -741,9 +838,30 @@ class LanServer {
         res.end(plan.text ?? undefined);
         return;
       }
+      isMediaStream = true;
+      if (prepareMs >= 300) {
+        this.emitLog('media.slow_open', { path: pathname, remoteIp, status: plan.status, prepareMs });
+      }
+      const expectedBytes = Math.max(0, plan.end - plan.start + 1);
       res.writeHead(plan.status, responseHeaders);
       const stream = fsSync.createReadStream(plan.file, { start: plan.start, end: plan.end, highWaterMark: LAN_STREAM_HIGH_WATER_MARK });
-      stream.on('error', () => res.destroy());
+      let streamError = null;
+      if (this.onLog) {
+        res.once('close', () => {
+          if (!res.writableEnded && !streamError) {
+            const durationMs = Date.now() - startedAt;
+            const bytesRead = stream.bytesRead || 0;
+            if (durationMs >= 5000 && bytesRead < expectedBytes) {
+              this.emitLog('media.stream_closed_early', { path: pathname, remoteIp, bytesRead, expectedBytes, durationMs });
+            }
+          }
+        });
+      }
+      stream.on('error', err => {
+        streamError = err;
+        this.emitLog('media.stream_error', { path: pathname, remoteIp, bytesRead: stream.bytesRead || 0, expectedBytes, error: sanitizeLogText(err?.code || 'READ_ERROR', 48) });
+        res.destroy();
+      });
       res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
       stream.pipe(res);
       return;
@@ -781,4 +899,4 @@ async function revokePersistedDevice(dataDir, id) {
   return next.map(({ id: deviceId, name, pairedAt }) => ({ id: deviceId, name, pairedAt }));
 }
 
-module.exports = { LanServer, getHosts, entryId, readPersistedDevices, revokePersistedDevice };
+module.exports = { LanServer, getHosts, isVirtualInterfaceName, sanitizeLogText, entryId, readPersistedDevices, revokePersistedDevice };

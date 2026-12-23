@@ -142,13 +142,20 @@ test('独立同步守护进程：启动、只读热刷新、缩略图缓存命�
   assert.equal(catalogue.works.length, 2);
   assert.equal(catalogue.works.find(item => item.id === work.id).favorite, true);
 
-  // 停止守护进程后，HTTPS 端口立即停止且 daemon.json 被清理。
+  // 停止守护进程后，HTTPS 端口立即停止且 daemon.json 被清理，同时生成脱敏运行日志。
   const stopped = await client.stop();
   assert.equal(stopped.running, false);
   assert.equal(stopped.lanStatus.active, false);
   assert.equal(await client.isRunning(), false);
   await assert.rejects(request(status.lanStatus, '/v1/library', { token }), /ECONNREFUSED|ECONNRESET/);
   await assert.rejects(fs.access(daemonMetaPath(dataDir)), /ENOENT/);
+
+  const daemonLog = await fs.readFile(path.join(dataDir, 'logs', 'lan-daemon.log'), 'utf8');
+  assert.match(daemonLog, /"event":"daemon\.boot"/);
+  assert.match(daemonLog, /"event":"lan\.start"/);
+  assert.match(daemonLog, /"event":"library\.reloaded"/);
+  assert.match(daemonLog, /"event":"daemon\.shutdown"/);
+  assert.ok(!daemonLog.includes(token), '守护进程日志不得泄露设备令牌');
 
   // 并发 ensureRunning 与紧随其后的 stop() 不得出现先退后拉起的 TOCTOU 竞态。
   const raceClient = new SyncDaemonClient({

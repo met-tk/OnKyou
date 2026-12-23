@@ -820,7 +820,7 @@ class LibraryStore {
     return this.scanQueue;
   }
 
-  reloadFromDisk() {
+  reloadFromDisk({ returnLibrary = true } = {}) {
     const reload = async () => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         const startVersion = this.stateVersion;
@@ -832,7 +832,7 @@ class LibraryStore {
         try {
           loaded = await readJsonWithRetry(this.stateFile, 3, 80);
         } catch {
-          return this.getLibrary();
+          return returnLibrary ? this.getLibrary() : null;
         }
         if (this.stateVersion !== startVersion) {
           continue;
@@ -843,7 +843,7 @@ class LibraryStore {
           this.entries = new Map();
           this.hasScanned = false;
           this.libraryVersion += 1;
-          return this.getLibrary();
+          return returnLibrary ? this.getLibrary() : null;
         }
         this._applySavedState(loaded.data);
         const nextRoots = JSON.stringify(this.state.roots.map(root => [root.id, canonical(root.path)]));
@@ -852,9 +852,9 @@ class LibraryStore {
         const needsRescan = !this.hasScanned || nextRoots !== prevRoots || nextScanId !== prevScanId || hasNewMissingWork;
         if (needsRescan) await this._performRescan();
         else this.state.warnings = prevWarnings;
-        return this.getLibrary();
+        return returnLibrary ? this.getLibrary() : null;
       }
-      return this.getLibrary();
+      return returnLibrary ? this.getLibrary() : null;
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(reload);
     return this.scanQueue;

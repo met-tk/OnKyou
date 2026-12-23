@@ -1,3 +1,17 @@
+# 音境 OnKyou 1.0.18
+
+## 加固局域网无损音频抗卡顿、后台远程关机稳定性与诊断日志
+
+- 优化手机端无损音频播放与死链快速自愈：`PlaybackService` 改用明确的 `C.USAGE_MEDIA` 与 `C.AUDIO_CONTENT_TYPE_MUSIC` 音频属性以匹配系统媒体深缓冲通路；将 `DefaultLoadControl` 提升至 `30~90 秒` 缓冲窗口（`48 MB` 目标缓冲、`1.5 秒` 起播、`3 秒` 重缓冲），并配合作业级快速重试策略与 `LanClient` 独立的 `mediaClient`（`5 秒` 连接 / `8 秒` 读取超时），确保网络长连接假死时能在缓冲耗尽前无缝驱逐旧连接并续传原画质/原音质无损流（全程零转码）。
+- 修复手机端定时结束后远程关机偶发断连：`PlaybackService` 在 `completeSleep()` 中于暂停播放器前提前申请 `PARTIAL_WAKE_LOCK` 与 `WifiManager.WifiLock` 双锁，并在原本处于活跃前台播放态时通过 `onUpdateNotificationAsync` 维持前台服务直至请求完成（同时避免后台暂停态触发 Android 12+ 前台服务限制，且双锁通过幂等清理回调零泄漏释放）；新增同地址 600ms 退避幂等重试并在失败提示中透出具体网络原因（超时、拒连、证书或系统后台网络限制）。
+- 修复虚拟网卡污染局域网自动发现：`desktop/lan-server.cjs` 与 Android `LanClient` 在 UDP 发现中过滤 `Karing TUN` / `Clash` / `WireGuard` / `WSL` 等虚拟网卡并优先返回物理内网地址；同时为局域网服务开启 TCP `NoDelay` 与 `10 秒` Keep-Alive。
+- 根除桌面端暂停态写盘风暴并补齐运行日志：修复桌面端 `usePlayer.ts` 在暂停态仍每 5 秒重写 `library.json` 触发后台守护进程反复重载的问题，优化 `reloadFromDisk({ returnLibrary: false })` 跳过冗余深拷贝；新增带符号链接防护与 1 MB 自动轮转的脱敏运行日志 `logs/lan-daemon.log`（仅记录启停、慢请求、流错误码与电源操作，不记录任何令牌或本地路径）。
+- 降低移动端前台轮询与重渲染开销：Android 端 `/v1/library` 支持 `If-None-Match`（ETag `304` 跳过传输与重建）；非播放器页面且未打开睡眠定时面板时跳过纯秒级进度心跳触发的全页重渲染，并在切换回播放器或打开面板时即时补齐最新进度。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.18-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.17
 
 ## 修复手机端音轨加载缓慢与局域网播放卡顿

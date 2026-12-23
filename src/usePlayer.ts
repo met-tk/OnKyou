@@ -22,9 +22,20 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
   const latest = useRef({ api, work, queue, index, settings, sleepMode });
   latest.current = { api, work, queue, index, settings, sleepMode };
   const pendingSeek = useRef(0), playToken = useRef(0);
-  const savePosition = () => {
+  const lastSavedPlayback = useRef('');
+  const playbackSnapshotKey = (workId: string, trackPath: string, currentTime: number) => (
+    `${workId}\0${trackPath}\0${Math.round(Math.max(0, currentTime) * 2) / 2}`
+  );
+  const savePosition = (force = false) => {
     const s = latest.current;
-    if (s.work && s.queue[s.index]) void s.api?.saveSettings({ playback: { workId: s.work.id, trackPath: s.queue[s.index].path, currentTime: audio.current!.currentTime || 0 } }).catch(() => {});
+    if (!s.work || !s.queue[s.index]) return;
+    const currentTime = audio.current!.currentTime || 0;
+    const key = playbackSnapshotKey(s.work.id, s.queue[s.index].path, currentTime);
+    if (!force && key === lastSavedPlayback.current) return;
+    lastSavedPlayback.current = key;
+    void s.api?.saveSettings({ playback: { workId: s.work.id, trackPath: s.queue[s.index].path, currentTime } }).catch(() => {
+      if (lastSavedPlayback.current === key) lastSavedPlayback.current = '';
+    });
   };
   const load = (entry: FileEntry, seek = 0, play = true) => {
     if (!entry.url) return;
@@ -82,9 +93,12 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
       error: () => { if (element.getAttribute('src')) onError('音频读取失败：文件可能已移动，或其编码不受播放器支持。'); },
     };
     Object.entries(events).forEach(([name, handler]) => element.addEventListener(name, handler));
-    const interval = window.setInterval(savePosition, 5000);
-    window.addEventListener('beforeunload', savePosition);
-    return () => { savePosition(); element.pause(); Object.entries(events).forEach(([name, handler]) => element.removeEventListener(name, handler)); element.remove(); window.clearInterval(interval); window.removeEventListener('beforeunload', savePosition); };
+    const interval = window.setInterval(() => {
+      if (!element.paused && !element.ended) savePosition(false);
+    }, 5000);
+    const onBeforeUnload = () => savePosition(false);
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => { savePosition(false); element.pause(); Object.entries(events).forEach(([name, handler]) => element.removeEventListener(name, handler)); element.remove(); window.clearInterval(interval); window.removeEventListener('beforeunload', onBeforeUnload); };
   }, []);
   useEffect(() => {
     let valid = true; ++playToken.current;
@@ -98,6 +112,7 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
         const tracks = (await api.getEntries(saved.workId)).filter(entry => entry.type === 'audio');
         const at = tracks.findIndex(track => track.path === saved.trackPath);
         if (!valid || at < 0) return;
+        lastSavedPlayback.current = playbackSnapshotKey(savedWork.id, tracks[at].path, saved.currentTime || 0);
         setWork(savedWork); setQueue(tracks); setIndex(at); load(tracks[at], saved.currentTime, false);
       }
     }).catch(error => { if (valid) onError(String(error.message || error)); });

@@ -6,7 +6,7 @@ const fsp = require('node:fs/promises');
 const net = require('node:net');
 const path = require('node:path');
 const { LibraryStore, atomicReplaceFile } = require('./library.cjs');
-const { LanServer } = require('./lan-server.cjs');
+const { LanServer, sanitizeLogText } = require('./lan-server.cjs');
 const { plainPath, APP_ID } = require('./storage.cjs');
 const { pipePathForDataDir, daemonMetaPath } = require('./sync-client.cjs');
 
@@ -52,6 +52,72 @@ function verifyToken(provided, expectedHex) {
   return crypto.timingSafeEqual(Buffer.from(provided, 'hex'), Buffer.from(expectedHex, 'hex'));
 }
 
+async function assertNotSymlink(targetPath, expectedType = 'file') {
+  const stat = await fsp.lstat(targetPath).catch(err => (err && err.code === 'ENOENT' ? null : Promise.reject(err)));
+  if (!stat) return null;
+  if (stat.isSymbolicLink()) throw new Error('拒绝写入符号链接日志路径。');
+  if (expectedType === 'dir' && !stat.isDirectory()) throw new Error('日志目录路径无效。');
+  if (expectedType === 'file' && !stat.isFile()) throw new Error('日志文件路径无效。');
+  return stat;
+}
+
+function createDaemonLogger(dataDir) {
+  const logDir = path.join(dataDir, 'logs');
+  const logFile = path.join(logDir, 'lan-daemon.log');
+  const rotated = `${logFile}.1`;
+  const maxBytes = 1024 * 1024;
+  const maxPending = 256;
+  const appendFlags = fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW || 0);
+  let writeQueue = Promise.resolve();
+  let pending = 0;
+
+  const log = entry => {
+    if (pending >= maxPending) return writeQueue;
+    pending += 1;
+    const line = `${JSON.stringify({ time: new Date().toISOString(), pid: process.pid, ...entry })}\n`;
+    writeQueue = writeQueue.catch(() => {}).then(async () => {
+      try {
+        plainPath(dataDir);
+        await assertNotSymlink(dataDir, 'dir');
+        await fsp.mkdir(logDir, { recursive: true, mode: 0o700 });
+        await assertNotSymlink(logDir, 'dir');
+        const currentStat = await assertNotSymlink(logFile, 'file');
+        if (currentStat && currentStat.size >= maxBytes) {
+          await assertNotSymlink(rotated, 'file');
+          await fsp.rm(rotated, { force: true }).catch(() => {});
+          const renamed = await fsp.rename(logFile, rotated).then(() => true, () => false);
+          if (!renamed) {
+            await fsp.truncate(logFile, 0).catch(() => {});
+            return;
+          }
+        }
+        const fh = await fsp.open(logFile, appendFlags, 0o600);
+        try {
+          const openedStat = await fh.stat();
+          if (!openedStat.isFile()) return;
+          await fh.writeFile(line, 'utf8');
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      } finally {
+        pending = Math.max(0, pending - 1);
+      }
+    }).catch(() => {});
+    return writeQueue;
+  };
+
+  log.flush = (timeoutMs = 800) => new Promise(resolve => {
+    const timer = setTimeout(resolve, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    writeQueue.finally(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+  return log;
+}
+
 async function main() {
   const { dataDir, port, discoveryPort } = parseArgs(process.argv.slice(2));
   plainPath(dataDir);
@@ -65,6 +131,8 @@ async function main() {
   const metaFile = daemonMetaPath(dataDir);
   const token = crypto.randomBytes(32).toString('hex');
   const startedAt = new Date().toISOString();
+  const logEvent = createDaemonLogger(dataDir);
+  logEvent({ event: 'daemon.boot' });
 
   let lastFileSignature = '';
   const readFileSignatureSync = () => {
@@ -79,7 +147,7 @@ async function main() {
     readOnly: true,
     onStateWritten: () => { lastFileSignature = readFileSignatureSync(); },
   });
-  const lanServer = new LanServer(library, dataDir);
+  const lanServer = new LanServer(library, dataDir, { onLog: logEvent });
   let preferredHost = 'auto';
   let lastError = '';
   let retryTimer = null;
@@ -117,6 +185,7 @@ async function main() {
       return status;
     } catch (error) {
       lastError = error instanceof Error ? error.message : String(error);
+      logEvent({ event: 'lan.start_error', host, error: sanitizeLogText(lastError) });
       throw error;
     }
   };
@@ -148,7 +217,8 @@ async function main() {
     const signature = await readFileSignature();
     if (signature && signature !== lastFileSignature) {
       lastFileSignature = signature;
-      await library.reloadFromDisk().catch(() => {});
+      await library.reloadFromDisk({ returnLibrary: false }).catch(() => {});
+      logEvent({ event: 'library.reloaded', trigger: 'watch' });
     }
   };
 
@@ -206,13 +276,14 @@ async function main() {
     if (method === 'revokeDevice') return lanServer.revokeDevice(params?.id);
     if (method === 'reload') {
       const before = await readFileSignature();
-      await library.reloadFromDisk();
+      await library.reloadFromDisk({ returnLibrary: false });
       const after = await readFileSignature();
       if (after && after !== before) {
-        await library.reloadFromDisk();
+        await library.reloadFromDisk({ returnLibrary: false });
       }
       lastFileSignature = await readFileSignature();
       preferredHost = syncDesiredHost();
+      logEvent({ event: 'library.reloaded', trigger: 'ipc' });
       return { reloaded: true };
     }
     throw new Error('不支持的控制命令。');
@@ -234,6 +305,8 @@ async function main() {
       });
     }
     await lanServer.stop().catch(() => {});
+    logEvent({ event: 'daemon.shutdown', exitCode });
+    await logEvent.flush(800);
     try {
       plainPath(metaFile);
       const current = JSON.parse(await fsp.readFile(metaFile, 'utf8'));

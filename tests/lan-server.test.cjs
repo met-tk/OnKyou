@@ -10,7 +10,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { LibraryStore } = require('../desktop/library.cjs');
-const { LanServer, getHosts } = require('../desktop/lan-server.cjs');
+const { LanServer, getHosts, isVirtualInterfaceName, sanitizeLogText } = require('../desktop/lan-server.cjs');
 
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==', 'base64');
 
@@ -237,4 +237,42 @@ test('切换监听模式保留证书指纹与已配对设备；auto 模式拦截
   assert.equal(reply.type, 'onkyou-here');
   assert.equal(reply.port, next.port);
   assert.equal(reply.fingerprint, next.fingerprint);
+});
+
+test('虚拟网卡识别、脱敏诊断日志与无返回克隆的只读重载', async t => {
+  assert.equal(isVirtualInterfaceName('Karing TUN Network Adapter'), true);
+  assert.equal(isVirtualInterfaceName('Clash Meta'), true);
+  assert.equal(isVirtualInterfaceName('WireGuard Tunnel'), true);
+  assert.equal(isVirtualInterfaceName('vEthernet (WSL)'), true);
+  assert.equal(isVirtualInterfaceName('以太网'), false);
+  assert.equal(isVirtualInterfaceName('WLAN'), false);
+  assert.ok(!sanitizeLogText("ENOENT: open 'D:\\My Voice Library\\RJ123456\\track 01.wav'").includes('Voice Library'));
+  assert.ok(!sanitizeLogText('EACCES \\\\server\\share\\secret folder\\a.wav').includes('secret folder'));
+  assert.ok(!sanitizeLogText('Bearer abcdef1234567890').includes('abcdef1234567890'));
+
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-lan-log-test-'));
+  const dataDir = path.join(directory, 'data');
+  const library = new LibraryStore(dataDir);
+  await library.init();
+  assert.equal(await library.reloadFromDisk({ returnLibrary: false }), null);
+
+  const logs = [];
+  const server = new LanServer(library, dataDir, { onLog: entry => logs.push(entry) });
+  t.after(async () => {
+    await server.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  const status = await server.start({ host: '127.0.0.1', port: 0, discovery: false });
+  const pairing = server.createPairing();
+  const paired = await request(status, '/v1/pair', { method: 'POST', body: { code: pairing.code, deviceName: 'LogPhone' } });
+  const { token } = JSON.parse(paired.body);
+  assert.equal((await request(status, '/v1/works/000000000000000000000000/entries', { token })).status, 404);
+  await server.stop();
+
+  const serialized = JSON.stringify(logs);
+  assert.ok(logs.some(item => item.event === 'lan.start'));
+  assert.ok(logs.some(item => item.event === 'http.error' && item.status === 404));
+  assert.ok(logs.some(item => item.event === 'lan.stop'));
+  assert.ok(!serialized.includes(token), '诊断日志不得包含原始 Bearer 令牌');
+  assert.ok(!serialized.includes(pairing.code), '诊断日志不得包含配对码');
 });

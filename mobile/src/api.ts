@@ -223,7 +223,7 @@ interface NativeApi {
   pair(options: { qr: string; deviceName: string }): Promise<Pairing>;
   getPairing(): Promise<{ pairing: Pairing | null }>;
   disconnect(): Promise<void>;
-  request(options: { path: string }): Promise<{ data: unknown }>;
+  request(options: { path: string; ifNoneMatch?: string }): Promise<{ data?: unknown; notModified?: boolean }>;
   image(options: { path: string; revision: string }): Promise<{ fileUri: string }>;
   play(options: { tracks: QueueTrack[]; index: number; revision: string; positionMs?: number; source?: LibrarySource }): Promise<void>;
   openVideo(options: { path: string; title: string; source?: LibrarySource; workId?: string; entryId?: string }): Promise<void>;
@@ -302,6 +302,14 @@ export async function getImage(path: string | null, revision: string | number): 
 
 export async function fetchLibrary(source: LibrarySource): Promise<LibraryResponse> {
   return source === 'local' ? native.localGetLibrary() : getJson<LibraryResponse>('/v1/library');
+}
+
+export async function fetchLanLibraryIfChanged(currentRevision?: string | number | null): Promise<LibraryResponse | null> {
+  const rev = currentRevision !== null && currentRevision !== undefined ? String(currentRevision).trim() : '';
+  const ifNoneMatch = rev && rev.length <= 120 && !/["\r\n]/.test(rev) ? `"${rev}"` : undefined;
+  const response = await native.request({ path: '/v1/library', ifNoneMatch });
+  if (response.notModified) return null;
+  return response.data as LibraryResponse;
 }
 
 export async function fetchWorkEntries(source: LibrarySource, workId: string): Promise<{ entries: MobileEntry[] }> {
