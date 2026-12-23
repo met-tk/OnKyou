@@ -1,3 +1,16 @@
+# 音境 OnKyou 1.0.17
+
+## 修复手机端音轨加载缓慢与局域网播放卡顿
+
+- 修复 Android 端配对信息重复硬件解密导致的全局锁争抢：`PairingStore` 新增按密文指纹校验的进程内内存缓存，消除每次封面加载、目录请求、音轨开流和寻址时串行阻塞在 `AndroidKeyStore` TEE IPC 上的严重开销（并在保存、地址更新、清空及密文变更时同步失效缓存）。
+- 修复封面加载挤占导致音轨目录与起播饥饿：`OnKyouMobilePlugin` 将高优先交互请求（作品目录 `/entries`、起播 `play`、字幕、远程电源控制）与封面/图集下载拆分到独立线程池；`play()` 起播不再同步等待未缓存封面下载而是即时开播并后台预热；封面缓存目录清理（`trimCovers`）改为节流触发；`LanClient` 提升单主机并发配额至 16、固定局域网 `HTTP/1.1` 并对齐 45 秒连接池保活。
+- 优化手机端音频缓冲、断线自愈与界面流畅度：`PlaybackService` 为无损音频配置专用 `DefaultLoadControl`（1 秒快速起播、20~60 秒缓冲窗口与 32 MB 缓冲目标）与 fail-closed `ReconnectingLanDataSource`（支持动态跟随电脑最新局域网地址并在真实网络断连时自动 UDP 重发现，同时严格区分切歌/Seek/销毁取消与跨配对隔离）；`emitPlayback` 改为仅在队列变化时下发完整队列、250ms 播放进度心跳仅同步轻量字段，前端拆分 `playbackQueueSeqRef` 防止冷启动/切回前台丢队列，并为 `Cover` 增加 `React.memo` 降低重渲染开销。
+- 优化电脑端局域网音频直出与热路径性能：`desktop/library.cjs` 与 `desktop/lan-server.cjs` 为局域网媒体新增 `prepareMediaStream` + 256 KB 缓冲 `fs.createReadStream` 文件直出（绕过 Web Stream 双重转换，传输吞吐提升约 4 倍）；增加 3 秒网卡地址缓存（含时钟回拨保护）、按条目引用自动失效的 `WeakMap` `entryId` 索引缓存以及按 `libraryVersion` 缓存的 `/v1/library` 载荷，消除播放期间的同步事件循环卡顿。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.17-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.16
 
 ## 手机端睡眠定时结束后局域网远程延迟关机电脑

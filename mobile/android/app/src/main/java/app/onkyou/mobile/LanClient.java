@@ -17,6 +17,7 @@ import java.security.MessageDigest;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Collections;
 import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -28,8 +29,11 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
+import okhttp3.ConnectionPool;
+import okhttp3.Dispatcher;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
 import okhttp3.RequestBody;
 import okhttp3.Response;
@@ -56,6 +60,7 @@ final class LanClient {
     private static final Pattern IPV4 = Pattern.compile("(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}");
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|power/(?:status|shutdown|cancel)|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
+    private static final Pattern MEDIA_STREAM_PATH = Pattern.compile("/v1/works/[A-Za-z0-9_-]+/(?:tracks|videos)/[A-Za-z0-9_-]+");
     private final JSONObject pairing;
     private final OkHttpClient client;
     private final OkHttpClient noRetryClient;
@@ -87,7 +92,13 @@ final class LanClient {
         };
         SSLContext tls = SSLContext.getInstance("TLS");
         tls.init(null, new TrustManager[]{trust}, null);
+        Dispatcher dispatcher = new Dispatcher();
+        dispatcher.setMaxRequests(64);
+        dispatcher.setMaxRequestsPerHost(16);
         client = new OkHttpClient.Builder()
+                .dispatcher(dispatcher)
+                .connectionPool(new ConnectionPool(8, 45, TimeUnit.SECONDS))
+                .protocols(Collections.singletonList(Protocol.HTTP_1_1))
                 .sslSocketFactory(tls.getSocketFactory(), trust)
                 .hostnameVerifier((hostname, session) -> {
                     if (hostname == null || !isPrivateOrLoopbackHost(hostname)) return false;
@@ -136,6 +147,8 @@ final class LanClient {
 
     static boolean validPath(String path) { return path != null && API_PATH.matcher(path).matches(); }
 
+    static boolean validMediaStreamPath(String path) { return path != null && MEDIA_STREAM_PATH.matcher(path).matches(); }
+
     String url(String path) {
         if (!validPath(path)) throw new IllegalArgumentException("Invalid library path");
         return baseUrl + path;
@@ -143,6 +156,15 @@ final class LanClient {
 
     OkHttpClient mediaClient() { return client; }
     String token() { return pairing.optString("token", ""); }
+    String fingerprint() { return pairing.optString("fingerprint", ""); }
+    String deviceId() { return pairing.optString("deviceId", ""); }
+
+    boolean sameIdentity(LanClient other) {
+        return other != null
+                && fingerprint().equals(other.fingerprint())
+                && deviceId().equals(other.deviceId())
+                && token().equals(other.token());
+    }
 
     void evictConnections() {
         try { client.connectionPool().evictAll(); } catch (Exception ignored) {}

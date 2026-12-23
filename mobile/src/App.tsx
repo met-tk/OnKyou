@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownUp, ArrowLeft, ArrowRight, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
   Clock3, Disc3, ExternalLink, FileText, FolderOpen, FolderPlus, Heart,
@@ -169,7 +169,7 @@ function useCover(path: string | null, revision: string | number) {
   return { element, source };
 }
 
-function Cover({ path, title, className = '', revision = 0, fallback = 'disc' }: { path: string | null; title: string; className?: string; revision?: string | number; fallback?: 'disc' | 'image' }) {
+const Cover = memo(function Cover({ path, title, className = '', revision = 0, fallback = 'disc' }: { path: string | null; title: string; className?: string; revision?: string | number; fallback?: 'disc' | 'image' }) {
   const { element, source } = useCover(path, revision);
   return (
     <div className={`cover ${className}`} ref={element}>
@@ -178,7 +178,7 @@ function Cover({ path, title, className = '', revision = 0, fallback = 'disc' }:
         : <div className="cover-fallback">{fallback === 'image' ? <ImageIcon size={28} strokeWidth={1.25} /> : <Disc3 size={38} strokeWidth={1.25} />}</div>}
     </div>
   );
-}
+});
 
 function LongPressButton({
   onLongPress,
@@ -349,6 +349,7 @@ function App() {
   const favInFlightRef = useRef<Set<string>>(new Set());
   const quickPlayBusyRef = useRef(false);
   const playbackSeqRef = useRef(0);
+  const playbackQueueSeqRef = useRef(0);
   const lyricsSeqRef = useRef(0);
   const [clearingCache, setClearingCache] = useState(false);
 
@@ -676,8 +677,16 @@ function App() {
     }).catch(failure => { if (active) setError(errorMessage(failure)); });
 
     const initPlaybackSeq = playbackSeqRef.current;
+    const initQueueSeq = playbackQueueSeqRef.current;
     native.getPlayback().then(next => {
-      if (active && initPlaybackSeq === playbackSeqRef.current) setPlayback(next);
+      if (!active) return;
+      if (initPlaybackSeq === playbackSeqRef.current) {
+        if (next.queue !== undefined) playbackQueueSeqRef.current += 1;
+        setPlayback(next);
+      } else if (next.queue !== undefined && initQueueSeq === playbackQueueSeqRef.current) {
+        playbackQueueSeqRef.current += 1;
+        setPlayback(previous => (previous.count === 0 || previous.video ? previous : { ...previous, queue: next.queue }));
+      }
     }).catch(() => {});
     const initLyricsSeq = lyricsSeqRef.current;
     native.getFloatingLyricsState().then(next => {
@@ -685,7 +694,15 @@ function App() {
     }).catch(() => {});
     const playListener = native.addListener('playback', next => {
       playbackSeqRef.current += 1;
-      setPlayback(next);
+      if (next.queue !== undefined) {
+        playbackQueueSeqRef.current += 1;
+        setPlayback(next);
+      } else {
+        setPlayback(previous => ({
+          ...next,
+          queue: next.count === 0 || next.video ? [] : previous.queue,
+        }));
+      }
     });
     const syncListener = native.addListener('batchSyncProgress', setBatchProgress);
     const lyricsListener = native.addListener('floatingLyrics', next => {
@@ -695,8 +712,16 @@ function App() {
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         const pbSeq = playbackSeqRef.current;
+        const queueSeq = playbackQueueSeqRef.current;
         native.getPlayback().then(next => {
-          if (active && pbSeq === playbackSeqRef.current) setPlayback(next);
+          if (!active) return;
+          if (pbSeq === playbackSeqRef.current) {
+            if (next.queue !== undefined) playbackQueueSeqRef.current += 1;
+            setPlayback(next);
+          } else if (next.queue !== undefined && queueSeq === playbackQueueSeqRef.current) {
+            playbackQueueSeqRef.current += 1;
+            setPlayback(previous => (previous.count === 0 || previous.video ? previous : { ...previous, queue: next.queue }));
+          }
         }).catch(() => {});
         const lySeq = lyricsSeqRef.current;
         native.getFloatingLyricsState().then(next => {

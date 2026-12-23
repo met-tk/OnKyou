@@ -366,6 +366,7 @@ class LibraryStore {
     this.entries = new Map();
     this.hasScanned = false;
     this.stateVersion = 0;
+    this.libraryVersion = 0;
     this.lastSyncedPlaylistsJson = '[]';
     this.writeQueue = Promise.resolve();
     this.scanQueue = Promise.resolve();
@@ -401,6 +402,7 @@ class LibraryStore {
       warnings: [],
     };
     this.lastSyncedPlaylistsJson = JSON.stringify(this.state.playlists);
+    this.libraryVersion += 1;
   }
 
   async init() {
@@ -450,6 +452,7 @@ class LibraryStore {
         }
         this.lastSyncedPlaylistsJson = JSON.stringify(this.state.playlists);
         this.stateVersion += 1;
+        this.libraryVersion += 1;
         this.onStateWritten?.();
       });
       if (mergedExternalPlaylists) this.onExternalPlaylists?.();
@@ -688,6 +691,7 @@ class LibraryStore {
         }
         this.lastSyncedPlaylistsJson = JSON.stringify(playlists);
         this.stateVersion += 1;
+        this.libraryVersion += 1;
         if (changed) this.onStateWritten?.();
         return this.getLibrary();
       });
@@ -799,6 +803,7 @@ class LibraryStore {
     this.state.warnings = [...new Set(warnings)];
     this.entries = allEntries;
     this.hasScanned = true;
+    this.libraryVersion += 1;
     if (this.state.settings.playback && !works.some(work => work.id === this.state.settings.playback.workId)) this.state.settings.playback = null;
   }
 
@@ -837,6 +842,7 @@ class LibraryStore {
           this.lastSyncedPlaylistsJson = '[]';
           this.entries = new Map();
           this.hasScanned = false;
+          this.libraryVersion += 1;
           return this.getLibrary();
         }
         this._applySavedState(loaded.data);
@@ -1063,11 +1069,11 @@ class LibraryStore {
     finally { if (this.thumbnailJobs.get(jobKey) === job) this.thumbnailJobs.delete(jobKey); }
   }
 
-  async mediaResponse(request) {
-    if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 });
+  async prepareMediaStream(rawUrl, { method = 'GET', range = null, ifNoneMatch = null } = {}) {
+    if (!['GET', 'HEAD'].includes(method)) return { status: 405, headers: {} };
     try {
-      const requestUrl = new URL(request.url);
-      let file = await this.resolveMedia(request.url);
+      const requestUrl = new URL(rawUrl);
+      let file = await this.resolveMedia(rawUrl);
       let stat = await fsp.stat(file);
       if (!stat.isFile()) throw new Error('媒体文件已失效。');
       let etag;
@@ -1091,23 +1097,37 @@ class LibraryStore {
       const headers = { 'Content-Type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff' };
       if (etag) {
         headers.ETag = etag;
-        if (request.headers.get('if-none-match') === etag) return new Response(null, { status: 304, headers });
+        if (ifNoneMatch === etag) return { status: 304, headers };
       }
       let start = 0, end = stat.size - 1, status = 200;
-      const range = request.headers.get('range');
       if (range) {
         const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (!match || (!match[1] && !match[2])) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } });
+        if (!match || (!match[1] && !match[2])) return { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } };
         if (!match[1]) { const suffix = Number(match[2]); start = Math.max(0, stat.size - suffix); }
         else { start = Number(match[1]); if (match[2]) end = Math.min(Number(match[2]), end); }
-        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= stat.size) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } });
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start > end || start >= stat.size) return { status: 416, headers: { 'Content-Range': `bytes */${stat.size}` } };
         status = 206;
         headers['Content-Range'] = `bytes ${start}-${end}/${stat.size}`;
       }
       headers['Content-Length'] = String(Math.max(0, end - start + 1));
-      const body = request.method === 'HEAD' || stat.size === 0 ? null : Readable.toWeb(fs.createReadStream(file, { start, end }));
-      return new Response(body, { status, headers });
-    } catch { return new Response('文件已移动、不可读取或不在音声库中。', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } }); }
+      if (method === 'HEAD' || stat.size === 0) return { status, headers };
+      return { status, headers, file, start, end };
+    } catch {
+      return { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' }, text: '文件已移动、不可读取或不在音声库中。' };
+    }
+  }
+
+  async mediaResponse(request) {
+    const plan = await this.prepareMediaStream(request.url, {
+      method: request.method,
+      range: request.headers.get('range'),
+      ifNoneMatch: request.headers.get('if-none-match'),
+    });
+    if (plan.file) {
+      const body = Readable.toWeb(fs.createReadStream(plan.file, { start: plan.start, end: plan.end, highWaterMark: 256 * 1024 }));
+      return new Response(body, { status: plan.status, headers: plan.headers });
+    }
+    return new Response(plan.text ?? null, { status: plan.status, headers: plan.headers });
   }
 
   async _loadMetadataCache() {

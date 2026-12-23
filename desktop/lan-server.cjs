@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const dgram = require('node:dgram');
+const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
 const https = require('node:https');
 const net = require('node:net');
@@ -12,6 +13,9 @@ const forge = require('node-forge');
 const { mediaUrl, atomicReplaceFile } = require('./library.cjs');
 const { isSubtitleExtension } = require('./subtitles.cjs');
 const { createPowerController } = require('./power.cjs');
+
+const HOSTS_CACHE_TTL_MS = 3_000;
+const LAN_STREAM_HIGH_WATER_MARK = 256 * 1024;
 
 const WORK_ID = /^[0-9a-f]{24}$/;
 const WORK_ID_ANY = /^[0-9a-f]{24}$/i;
@@ -149,6 +153,35 @@ class LanServer {
     this.writeQueue = Promise.resolve();
     this.starting = null;
     this.sockets = new Set();
+    this.hostsCache = { at: 0, ips: new Set() };
+    this.entryIndexCache = new WeakMap();
+    this.libraryPayloadCache = null;
+  }
+
+  getCachedHostIps(forceRefresh = false) {
+    const now = Date.now();
+    if (forceRefresh || now < this.hostsCache.at || now - this.hostsCache.at >= HOSTS_CACHE_TTL_MS) {
+      this.hostsCache = { at: now, ips: new Set(getHosts().map(item => item.address)) };
+    }
+    return this.hostsCache.ips;
+  }
+
+  getWorkEntryIndex(workId) {
+    const rawEntries = this.library.entries?.get(workId);
+    if (!rawEntries) return null;
+    let indexed = this.entryIndexCache.get(rawEntries);
+    if (!indexed) {
+      const byId = new Map();
+      const publicEntries = rawEntries.map(entry => {
+        const id = entryId(workId, entry.path);
+        byId.set(id, entry);
+        const url = entry.type === 'audio' ? `/v1/works/${workId}/tracks/${id}` : entry.type === 'video' ? `/v1/works/${workId}/videos/${id}` : entry.type === 'image' ? `/v1/works/${workId}/images/${id}` : entry.type === 'text' && isSubtitleExtension(entry.extension) ? `/v1/works/${workId}/subtitles/${id}` : null;
+        return { id, path: entry.path, name: entry.name, parent: entry.parent, type: entry.type, size: entry.size, extension: entry.extension, url };
+      });
+      indexed = { byId, publicEntries };
+      this.entryIndexCache.set(rawEntries, indexed);
+    }
+    return indexed;
   }
 
   getHosts() { return getHosts(); }
@@ -514,10 +547,22 @@ class LanServer {
     const match = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(hostHeader);
     if (!match || Number(match[2]) !== this.port) return false;
     const hostIp = match[1];
-    return hostIp === '127.0.0.1' || getHosts().some(item => item.address === hostIp);
+    if (hostIp === '127.0.0.1') return true;
+    if (this.getCachedHostIps(false).has(hostIp)) return true;
+    return this.getCachedHostIps(true).has(hostIp);
   }
 
   buildLibraryPayload() {
+    const version = this.library.libraryVersion;
+    const entriesRef = this.library.entries;
+    if (
+      this.libraryPayloadCache
+      && Number.isInteger(version)
+      && this.libraryPayloadCache.version === version
+      && this.libraryPayloadCache.entriesRef === entriesRef
+    ) {
+      return this.libraryPayloadCache.payload;
+    }
     const state = this.library.getLibrary();
     const works = state.works.map(work => ({ ...Object.fromEntries(PUBLIC_WORK_FIELDS.filter(key => key in work).map(key => [key, work[key]])), coverUrl: work.coverUrl ? `/v1/works/${work.id}/cover` : null }));
     const playlists = state.playlists.map(({ id, name, workIds, createdAt, updatedAt }) => ({ id, name, workIds, createdAt, updatedAt }));
@@ -527,7 +572,11 @@ class LanServer {
       for (const entry of entries) revisionHash.update(`${entry.path}\0${entry.type}\0${entry.size}\n`);
     }
     const revision = revisionHash.digest('hex').slice(0, 24);
-    return { revision, works, playlists };
+    const payload = { revision, works, playlists };
+    if (Number.isInteger(version)) {
+      this.libraryPayloadCache = { version, entriesRef, payload };
+    }
+    return payload;
   }
 
   async handlePlaylistRoute(req, res, parts) {
@@ -631,22 +680,20 @@ class LanServer {
     const workId = parts[2];
     if (parts.length === 4 && parts[3] === 'entries') {
       if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
-      let entries;
-      try { entries = await this.library.getEntries(workId); }
-      catch { json(res, 404, { error: '作品目录不可用。' }); return; }
-      json(res, 200, { entries: entries.map(entry => {
-        const id = entryId(workId, entry.path);
-        const url = entry.type === 'audio' ? `/v1/works/${workId}/tracks/${id}` : entry.type === 'video' ? `/v1/works/${workId}/videos/${id}` : entry.type === 'image' ? `/v1/works/${workId}/images/${id}` : entry.type === 'text' && isSubtitleExtension(entry.extension) ? `/v1/works/${workId}/subtitles/${id}` : null;
-        return { id, path: entry.path, name: entry.name, parent: entry.parent, type: entry.type, size: entry.size, extension: entry.extension, url };
-      }) });
+      try {
+        await this.library.pathToShow(workId);
+      } catch { json(res, 404, { error: '作品目录不可用。' }); return; }
+      const indexed = this.getWorkEntryIndex(workId);
+      if (!indexed) { json(res, 404, { error: '作品目录不可用。' }); return; }
+      json(res, 200, { entries: indexed.publicEntries });
       return;
     }
     if (parts.length === 6 && parts[3] === 'tracks' && WORK_ID.test(parts[4]) && parts[5] === 'subtitles') {
       if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
       try {
-        const entries = await this.library.getEntries(workId);
-        const track = entries.find(item => item.type === 'audio' && entryId(workId, item.path) === parts[4]);
-        if (!track) { json(res, 404, { error: '音轨不存在。' }); return; }
+        const indexed = this.getWorkEntryIndex(workId);
+        const track = indexed?.byId.get(parts[4]);
+        if (!track || track.type !== 'audio') { json(res, 404, { error: '音轨不存在。' }); return; }
         const matched = await this.library.getTrackSubtitles(workId, track.path);
         const subtitles = matched.map(item => {
           const id = entryId(workId, item.path);
@@ -658,12 +705,9 @@ class LanServer {
     }
     if (parts.length === 5 && parts[3] === 'subtitles' && WORK_ID.test(parts[4])) {
       if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
-      let entry;
-      try {
-        const entries = await this.library.getEntries(workId);
-        entry = entries.find(item => item.type === 'text' && isSubtitleExtension(item.extension) && entryId(workId, item.path) === parts[4]);
-      } catch { json(res, 404, { error: '作品目录不可用。' }); return; }
-      if (!entry) { json(res, 404, { error: '字幕不存在。' }); return; }
+      const indexed = this.getWorkEntryIndex(workId);
+      const entry = indexed?.byId.get(parts[4]);
+      if (!entry || entry.type !== 'text' || !isSubtitleExtension(entry.extension)) { json(res, 404, { error: '字幕不存在。' }); return; }
       try {
         const parsed = await this.library.getSubtitle(workId, entry.path);
         json(res, 200, { id: parts[4], ...parsed });
@@ -679,22 +723,34 @@ class LanServer {
       catch { /* missing work */ }
     } else if (parts.length === 5 && ['tracks', 'videos', 'images'].includes(parts[3]) && WORK_ID.test(parts[4])) {
       const expected = parts[3] === 'tracks' ? 'audio' : parts[3] === 'videos' ? 'video' : 'image';
-      try {
-        const entries = await this.library.getEntries(workId);
-        const entry = entries.find(item => item.type === expected && entryId(workId, item.path) === parts[4]);
-        if (entry) media = mediaUrl(workId, entry.path);
-      } catch { /* missing work or entry */ }
+      const entry = this.getWorkEntryIndex(workId)?.byId.get(parts[4]);
+      if (entry && entry.type === expected) media = mediaUrl(workId, entry.path);
     } else if (parts.length === 6 && parts[3] === 'images' && WORK_ID.test(parts[4]) && parts[5] === 'thumb') {
-      try {
-        const entries = await this.library.getEntries(workId);
-        const entry = entries.find(item => item.type === 'image' && entryId(workId, item.path) === parts[4]);
-        if (entry) media = `${mediaUrl(workId, entry.path)}?thumb=gallery`;
-      } catch { /* missing work or entry */ }
+      const entry = this.getWorkEntryIndex(workId)?.byId.get(parts[4]);
+      if (entry && entry.type === 'image') media = `${mediaUrl(workId, entry.path)}?thumb=gallery`;
     }
     if (!media) { json(res, 404, { error: '媒体不存在。' }); return; }
+    const range = req.headers.range && !req.headers['if-range'] ? req.headers.range : null;
+    const ifNoneMatch = req.headers['if-none-match'] || null;
+    if (typeof this.library.prepareMediaStream === 'function') {
+      const plan = await this.library.prepareMediaStream(media, { method: req.method, range, ifNoneMatch });
+      const responseHeaders = { ...plan.headers, 'Cache-Control': 'private, no-cache' };
+      if (!plan.file) {
+        if (plan.text !== undefined) responseHeaders['Content-Length'] = String(Buffer.byteLength(plan.text));
+        res.writeHead(plan.status, responseHeaders);
+        res.end(plan.text ?? undefined);
+        return;
+      }
+      res.writeHead(plan.status, responseHeaders);
+      const stream = fsSync.createReadStream(plan.file, { start: plan.start, end: plan.end, highWaterMark: LAN_STREAM_HIGH_WATER_MARK });
+      stream.on('error', () => res.destroy());
+      res.on('close', () => { if (!stream.destroyed) stream.destroy(); });
+      stream.pipe(res);
+      return;
+    }
     const headers = new Headers();
-    if (req.headers.range && !req.headers['if-range']) headers.set('range', req.headers.range);
-    if (req.headers['if-none-match']) headers.set('if-none-match', req.headers['if-none-match']);
+    if (range) headers.set('range', range);
+    if (ifNoneMatch) headers.set('if-none-match', ifNoneMatch);
     const response = await this.library.mediaResponse(new Request(media, { method: req.method, headers }));
     const responseHeaders = Object.fromEntries(response.headers);
     responseHeaders['Cache-Control'] = 'private, no-cache';

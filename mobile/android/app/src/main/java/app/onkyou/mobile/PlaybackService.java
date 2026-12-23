@@ -19,11 +19,13 @@ import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionParameters;
 import androidx.media3.common.util.UnstableApi;
-import androidx.media3.datasource.BaseDataSource;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.HttpDataSource;
+import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
+import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.MediaSession;
@@ -32,6 +34,8 @@ import androidx.media3.session.MediaSessionService;
 import org.json.JSONObject;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -484,6 +488,13 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     void disconnectLan() {
+        synchronized (lanLock) {
+            if (cachedLanClient != null) {
+                cachedLanClient.evictConnections();
+                cachedLanClient = null;
+                cachedLanKey = null;
+            }
+        }
         if (player == null) return;
         boolean lanQueue = "lan".equals(getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("playSource", "local"));
         VideoSource video = VideoSource.fromMediaId(videoId());
@@ -501,8 +512,11 @@ public final class PlaybackService extends MediaSessionService {
 
     private String previousMediaId;
     private final Object lanLock = new Object();
+    private final Object lanRediscoverLock = new Object();
+    private volatile boolean serviceDestroyed = false;
     private LanClient cachedLanClient;
     private String cachedLanKey;
+    private long lastLanRediscoverMs = -5_000L;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable saveProgress = new Runnable() {
         @Override public void run() {
@@ -515,20 +529,18 @@ public final class PlaybackService extends MediaSessionService {
         super.onCreate();
         appContext = getApplicationContext();
         try {
-            // Route content:// and file:// to Android DefaultDataSource, and https:// dynamically via PairingStore.
-            DataSource.Factory lanHttpFactory = () -> {
-                try {
-                    LanClient client = getLanClient();
-                    return new OkHttpDataSource.Factory(client.mediaClient())
-                            .setDefaultRequestProperties(Collections.singletonMap("Authorization", "Bearer " + client.token()))
-                            .createDataSource();
-                } catch (Exception failure) {
-                    return new FailingDataSource(failure);
-                }
-            };
+            // Route content:// and file:// to Android DefaultDataSource, and https:// dynamically via PairingStore with auto-rediscovery.
+            DataSource.Factory lanHttpFactory = ReconnectingLanDataSource::new;
             DefaultDataSource.Factory sourceFactory = new DefaultDataSource.Factory(this, lanHttpFactory);
 
+            DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
+                    .setBufferDurationsMs(20_000, 60_000, 1_000, 2_000)
+                    .setTargetBufferBytes(32 * 1024 * 1024)
+                    .setPrioritizeTimeOverSizeThresholds(false)
+                    .build();
+
             player = new ExoPlayer.Builder(this)
+                    .setLoadControl(loadControl)
                     .setHandleAudioBecomingNoisy(true)
                     .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(sourceFactory))
                     .build();
@@ -575,12 +587,23 @@ public final class PlaybackService extends MediaSessionService {
         }
     }
 
+    private static boolean isCancelledFailure(Throwable error) {
+        if (Thread.currentThread().isInterrupted()) return true;
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof InterruptedException) return true;
+            if (cur instanceof InterruptedIOException && !(cur instanceof SocketTimeoutException)) return true;
+        }
+        return false;
+    }
+
     private LanClient getLanClient() throws Exception {
+        if (serviceDestroyed) throw new IOException("播放服务已停止");
         JSONObject pairing = new PairingStore(this).load();
         if (pairing == null) throw new IOException("手机未与电脑配对");
         String key = pairing.getString("host") + ":" + pairing.getInt("port") + ":"
                 + pairing.getString("fingerprint") + ":" + pairing.getString("token");
         synchronized (lanLock) {
+            if (serviceDestroyed) throw new IOException("播放服务已停止");
             if (cachedLanClient == null || !key.equals(cachedLanKey)) {
                 LanClient prev = cachedLanClient;
                 cachedLanClient = new LanClient(pairing);
@@ -588,6 +611,170 @@ public final class PlaybackService extends MediaSessionService {
                 if (prev != null) prev.evictConnections();
             }
             return cachedLanClient;
+        }
+    }
+
+    @Nullable
+    private LanClient discoverLanCandidate(LanClient failedClient, JSONObject outCandidateMeta) {
+        synchronized (lanRediscoverLock) {
+            synchronized (lanLock) {
+                if (serviceDestroyed) return null;
+                if (cachedLanClient != null && cachedLanClient != failedClient) {
+                    return failedClient.sameIdentity(cachedLanClient) ? cachedLanClient : null;
+                }
+            }
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastLanRediscoverMs < 5_000L) return null;
+            lastLanRediscoverMs = now;
+            try {
+                PairingStore store = new PairingStore(this);
+                JSONObject pairing = store.load();
+                if (pairing == null || serviceDestroyed) return null;
+                String fingerprint = pairing.optString("fingerprint", "");
+                String deviceId = pairing.optString("deviceId", "");
+                String token = pairing.optString("token", "");
+                if (!fingerprint.equals(failedClient.fingerprint())
+                        || !deviceId.equals(failedClient.deviceId())
+                        || !token.equals(failedClient.token())) {
+                    return null;
+                }
+                LanClient.DiscoveryResult found = LanClient.discover(fingerprint);
+                if (found == null || serviceDestroyed) return null;
+                JSONObject updated = new JSONObject(pairing.toString());
+                updated.put("host", found.host).put("port", found.port);
+                outCandidateMeta.put("fingerprint", fingerprint)
+                        .put("deviceId", deviceId)
+                        .put("token", token)
+                        .put("host", found.host)
+                        .put("port", found.port)
+                        .put("isProbe", true);
+                return new LanClient(updated);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
+    private boolean adoptRediscoveredLanClient(LanClient failedClient, LanClient probe, JSONObject meta) {
+        String fingerprint = meta.optString("fingerprint", "");
+        String deviceId = meta.optString("deviceId", "");
+        String token = meta.optString("token", "");
+        String host = meta.optString("host", "");
+        int port = meta.optInt("port", 0);
+        if (fingerprint.isEmpty() || host.isEmpty() || port < 1 || port > 65535) return false;
+        String nextKey = host + ":" + port + ":" + fingerprint + ":" + token;
+        synchronized (lanLock) {
+            if (serviceDestroyed) return false;
+            if (cachedLanClient != failedClient) {
+                return false;
+            }
+            try {
+                if (!new PairingStore(this).updateHostPortIfMatches(fingerprint, deviceId, token, host, port)) {
+                    return false;
+                }
+            } catch (Exception ignored) {
+                return false;
+            }
+            LanClient prev = cachedLanClient;
+            cachedLanClient = probe;
+            cachedLanKey = nextKey;
+            if (prev != null && prev != probe) prev.evictConnections();
+            return true;
+        }
+    }
+
+    private final class ReconnectingLanDataSource implements DataSource {
+        private final List<TransferListener> transferListeners = new ArrayList<>();
+        private DataSource delegate;
+
+        @Override public void addTransferListener(TransferListener transferListener) {
+            if (transferListener == null) return;
+            transferListeners.add(transferListener);
+            if (delegate != null) delegate.addTransferListener(transferListener);
+        }
+
+        @Override public long open(DataSpec dataSpec) throws IOException {
+            close();
+            LanClient client;
+            try {
+                client = getLanClient();
+            } catch (Exception failure) {
+                throw failure instanceof IOException ? (IOException) failure : new IOException(failure.getMessage(), failure);
+            }
+            DataSpec targetSpec = rewriteLanUri(dataSpec, client);
+            try {
+                return openWithClient(client, targetSpec);
+            } catch (HttpDataSource.InvalidResponseCodeException statusFailure) {
+                throw statusFailure;
+            } catch (IOException networkFailure) {
+                close();
+                if (serviceDestroyed || isCancelledFailure(networkFailure)) throw networkFailure;
+                JSONObject meta = new JSONObject();
+                LanClient candidate = discoverLanCandidate(client, meta);
+                if (candidate == null) throw networkFailure;
+                boolean isProbe = meta.optBoolean("isProbe", false);
+                boolean adopted = false;
+                try {
+                    long len = openWithClient(candidate, rewriteLanUri(dataSpec, candidate));
+                    if (isProbe) {
+                        if (!adoptRediscoveredLanClient(client, candidate, meta)) {
+                            close();
+                            throw new IOException("配对状态已变更");
+                        }
+                        adopted = true;
+                    }
+                    return len;
+                } catch (IOException retryFailure) {
+                    close();
+                    throw retryFailure;
+                } finally {
+                    if (isProbe && !adopted) candidate.close();
+                }
+            }
+        }
+
+        private DataSpec rewriteLanUri(DataSpec dataSpec, LanClient client) throws IOException {
+            Uri uri = dataSpec.uri;
+            if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())) {
+                throw new IOException("无效的局域网媒体协议");
+            }
+            String path = uri.getEncodedPath();
+            if (!LanClient.validMediaStreamPath(path)) {
+                throw new IOException("无效的局域网媒体路径");
+            }
+            Uri rewritten = Uri.parse(client.url(path));
+            if (rewritten.equals(uri)) return dataSpec;
+            return dataSpec.buildUpon().setUri(rewritten).build();
+        }
+
+        private long openWithClient(LanClient client, DataSpec spec) throws IOException {
+            DataSource next = new OkHttpDataSource.Factory(client.mediaClient())
+                    .setDefaultRequestProperties(Collections.singletonMap("Authorization", "Bearer " + client.token()))
+                    .createDataSource();
+            for (TransferListener listener : transferListeners) next.addTransferListener(listener);
+            delegate = next;
+            return next.open(spec);
+        }
+
+        @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+            if (delegate == null) return C.RESULT_END_OF_INPUT;
+            return delegate.read(buffer, offset, length);
+        }
+
+        @Override @Nullable public Uri getUri() {
+            return delegate == null ? null : delegate.getUri();
+        }
+
+        @Override public java.util.Map<String, List<String>> getResponseHeaders() {
+            return delegate == null ? Collections.emptyMap() : delegate.getResponseHeaders();
+        }
+
+        @Override public void close() throws IOException {
+            if (delegate != null) {
+                DataSource current = delegate;
+                delegate = null;
+                current.close();
+            }
         }
     }
 
@@ -622,6 +809,9 @@ public final class PlaybackService extends MediaSessionService {
 
     @Override public void onDestroy() {
         if (activeInstance == this) activeInstance = null;
+        synchronized (lanLock) {
+            serviceDestroyed = true;
+        }
         handler.removeCallbacks(saveProgress);
         clearSleep();
         persistPosition();
@@ -650,28 +840,5 @@ public final class PlaybackService extends MediaSessionService {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
                 .putLong("position:" + item.mediaId, pos)
                 .apply();
-    }
-
-    private static final class FailingDataSource extends BaseDataSource {
-        private final Exception failure;
-
-        FailingDataSource(Exception failure) {
-            super(true);
-            this.failure = failure;
-        }
-
-        @Override public long open(DataSpec dataSpec) throws IOException {
-            throw failure instanceof IOException ? (IOException) failure : new IOException(failure.getMessage(), failure);
-        }
-
-        @Override public int read(byte[] buffer, int offset, int length) {
-            return C.RESULT_END_OF_INPUT;
-        }
-
-        @Override @Nullable public Uri getUri() {
-            return null;
-        }
-
-        @Override public void close() {}
     }
 }

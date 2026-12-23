@@ -24,6 +24,8 @@ final class PairingStore {
     private static final String ALIAS = "onkyou_mobile_pairing_v1";
     private static final String PREFERENCES = "onkyou_mobile_secure";
     private static final Object STORE_LOCK = new Object();
+    private static String cachedBlob;
+    private static String cachedPlaintext;
     private final SharedPreferences preferences;
 
     PairingStore(Context context) {
@@ -33,7 +35,22 @@ final class PairingStore {
     JSONObject load() {
         synchronized (STORE_LOCK) {
             String blob = preferences.getString("pairing", null);
-            if (blob == null) return null;
+            if (blob == null) {
+                cachedBlob = null;
+                cachedPlaintext = null;
+                return null;
+            }
+            if (blob.equals(cachedBlob) && cachedPlaintext != null) {
+                try {
+                    return new JSONObject(cachedPlaintext);
+                } catch (JSONException ignored) {
+                    cachedBlob = null;
+                    cachedPlaintext = null;
+                }
+            } else {
+                cachedBlob = null;
+                cachedPlaintext = null;
+            }
             try {
                 byte[] encrypted = Base64.decode(blob, Base64.NO_WRAP);
                 if (encrypted.length <= 12) throw new IllegalArgumentException("Invalid pairing");
@@ -44,7 +61,11 @@ final class PairingStore {
                 Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
                 cipher.init(Cipher.DECRYPT_MODE, secret, new GCMParameterSpec(128, iv));
                 byte[] plaintext = cipher.doFinal(encrypted, iv.length, encrypted.length - iv.length);
-                return new JSONObject(new String(plaintext, StandardCharsets.UTF_8));
+                String text = new String(plaintext, StandardCharsets.UTF_8);
+                JSONObject parsed = new JSONObject(text);
+                cachedBlob = blob;
+                cachedPlaintext = text;
+                return parsed;
             } catch (BadPaddingException | IllegalBlockSizeException | InvalidKeyException | IllegalArgumentException | JSONException corrupted) {
                 clear();
                 return null;
@@ -56,17 +77,21 @@ final class PairingStore {
 
     void save(JSONObject pairing) throws Exception {
         synchronized (STORE_LOCK) {
+            String text = pairing.toString();
             Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
             cipher.init(Cipher.ENCRYPT_MODE, key(true));
             byte[] iv = cipher.getIV();
             if (iv == null || iv.length != 12) throw new IllegalStateException("Unsupported pairing IV");
-            byte[] ciphertext = cipher.doFinal(pairing.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] ciphertext = cipher.doFinal(text.getBytes(StandardCharsets.UTF_8));
             byte[] encrypted = new byte[iv.length + ciphertext.length];
             System.arraycopy(iv, 0, encrypted, 0, iv.length);
             System.arraycopy(ciphertext, 0, encrypted, iv.length, ciphertext.length);
-            if (!preferences.edit().putString("pairing", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit()) {
+            String encoded = Base64.encodeToString(encrypted, Base64.NO_WRAP);
+            if (!preferences.edit().putString("pairing", encoded).commit()) {
                 throw new IllegalStateException("Unable to save pairing");
             }
+            cachedBlob = encoded;
+            cachedPlaintext = text;
         }
     }
 
@@ -87,6 +112,8 @@ final class PairingStore {
 
     void clear() {
         synchronized (STORE_LOCK) {
+            cachedBlob = null;
+            cachedPlaintext = null;
             preferences.edit().remove("pairing").commit();
         }
     }

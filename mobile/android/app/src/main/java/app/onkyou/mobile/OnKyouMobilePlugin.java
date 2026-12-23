@@ -71,11 +71,14 @@ public final class OnKyouMobilePlugin extends Plugin {
     private static final long MAX_IMAGE_CACHE_BYTES = 128_000_000L;
     private static final long REDISCOVER_COOLDOWN_MS = 5_000L;
     private static final int REQ_POST_NOTIFICATIONS = 4103;
-    private final ExecutorService io = Executors.newFixedThreadPool(4);
+    private final ExecutorService io = Executors.newFixedThreadPool(6);
+    private final ExecutorService imageIo = Executors.newFixedThreadPool(4);
     private final ExecutorService syncIo = Executors.newSingleThreadExecutor();
     private final ExecutorService updateCheckIo = Executors.newSingleThreadExecutor();
     private final ExecutorService updateDownloadIo = Executors.newCachedThreadPool();
     private final Object coverCacheLock = new Object();
+    private long lastCoverTrimMs = 0L;
+    private int coversWrittenSinceTrim = 0;
     private final Object rediscoverLock = new Object();
     private final Object updateStateLock = new Object();
     private volatile AtomicBoolean activeUpdateCancelled = new AtomicBoolean(false);
@@ -103,7 +106,14 @@ public final class OnKyouMobilePlugin extends Plugin {
     private LocalLibraryStore localStore;
     private String lastEmittedPowerPhase = "idle";
     private final Player.Listener playerListener = new Player.Listener() {
-        @Override public void onEvents(Player player, Player.Events events) { emitPlayback(); }
+        @Override public void onEvents(Player player, Player.Events events) {
+            boolean queueChanged = events.containsAny(
+                    Player.EVENT_TIMELINE_CHANGED,
+                    Player.EVENT_MEDIA_ITEM_TRANSITION,
+                    Player.EVENT_MEDIA_METADATA_CHANGED
+            );
+            emitPlayback(false, queueChanged);
+        }
     };
     private final Runnable playbackTick = new Runnable() {
         @Override public void run() {
@@ -113,7 +123,7 @@ public final class OnKyouMobilePlugin extends Plugin {
             if (active || !"off".equals(PlaybackService.getSleepMode())
                     || "sending".equals(powerPhase) || "scheduled".equals(powerPhase)
                     || powerTransition) {
-                emitPlayback(powerTransition);
+                emitPlayback(powerTransition, false);
             }
             handler.postDelayed(this, active ? 250 : 1000);
         }
@@ -158,6 +168,7 @@ public final class OnKyouMobilePlugin extends Plugin {
         }
         if (staleClient != null) staleClient.close();
         io.shutdown();
+        imageIo.shutdown();
         syncIo.shutdown();
         updateCheckIo.shutdownNow();
         updateDownloadIo.shutdownNow();
@@ -347,7 +358,7 @@ public final class OnKyouMobilePlugin extends Plugin {
         }
         if (!LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+(?:/thumb)?)$")) { call.reject("无效的图片地址"); return; }
         if (revision.length() > 128) { call.reject("无效的音声库版本"); return; }
-        io.execute(() -> {
+        imageIo.execute(() -> {
             try {
                 call.resolve(new JSObject().put("fileUri", Uri.fromFile(cacheImage(path, revision)).toString()));
             } catch (Exception failure) { call.reject(failure.getMessage()); }
@@ -381,8 +392,21 @@ public final class OnKyouMobilePlugin extends Plugin {
                             artwork = Uri.fromFile(localStore.getImageFile(requestedCoverPath, true));
                             validCoverPath = requestedCoverPath;
                         } else if (!isLocal && LanClient.validPath(requestedCoverPath) && requestedCoverPath.endsWith("/cover")) {
-                            artwork = Uri.fromFile(cacheImage(requestedCoverPath, call.getString("revision", "0")));
+                            String rev = call.getString("revision", "0");
                             validCoverPath = requestedCoverPath;
+                            File cachedCover = findCachedImage(requestedCoverPath, rev);
+                            if (cachedCover != null) {
+                                artwork = Uri.fromFile(cachedCover);
+                            } else {
+                                // 起播时不阻塞等待远程封面下载，后台预热缓存即可。
+                                final String warmPath = requestedCoverPath;
+                                final String warmRev = rev;
+                                try {
+                                    imageIo.execute(() -> {
+                                        try { cacheImage(warmPath, warmRev); } catch (Exception ignored) { }
+                                    });
+                                } catch (RuntimeException ignored) { }
+                            }
                         }
                     } catch (Exception ignored) { /* Playback must work without artwork. */ }
                 }
@@ -444,7 +468,7 @@ public final class OnKyouMobilePlugin extends Plugin {
                     media.prepare();
                     media.play();
                     call.resolve();
-                    emitPlayback();
+                    emitPlayback(false, true);
                 });
             } catch (Exception failure) { call.reject(failure.getMessage()); }
         });
@@ -557,12 +581,12 @@ public final class OnKyouMobilePlugin extends Plugin {
                 case "retry": media.prepare(); media.play(); break;
                 default: call.reject("未知的播放操作"); return;
             }
-            call.resolve(); emitPlayback();
+            call.resolve(); emitPlayback(false, "closeVideo".equals(action));
         });
     }
 
     @PluginMethod public void getPlayback(PluginCall call) {
-        withController(call, media -> call.resolve(playbackState(media)));
+        withController(call, media -> call.resolve(playbackState(media, true)));
     }
 
     @PluginMethod public void setSleep(PluginCall call) {
@@ -1475,7 +1499,7 @@ public final class OnKyouMobilePlugin extends Plugin {
         boolean thumb = call.getData().has("thumb")
                 ? Boolean.TRUE.equals(call.getBoolean("thumb", defaultThumb))
                 : defaultThumb;
-        io.execute(() -> {
+        imageIo.execute(() -> {
             try {
                 File f = localStore.getImageFile(path, thumb);
                 call.resolve(new JSObject().put("fileUri", Uri.fromFile(f).toString()));
@@ -1638,15 +1662,19 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private void emitPlayback() {
-        emitPlayback(false);
+        emitPlayback(false, false);
     }
 
     private void emitPlayback(boolean force) {
-        if (Looper.myLooper() != Looper.getMainLooper()) { handler.post(() -> emitPlayback(force)); return; }
+        emitPlayback(force, force);
+    }
+
+    private void emitPlayback(boolean force, boolean includeQueue) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { handler.post(() -> emitPlayback(force, includeQueue)); return; }
         String powerPhase = PlaybackService.getRemoteShutdownPhase();
         boolean emitted = false;
         if (controller != null) {
-            notifyListeners("playback", playbackState(controller));
+            notifyListeners("playback", playbackState(controller, includeQueue));
             emitted = true;
         } else if (force || !"off".equals(PlaybackService.getSleepMode()) || !"idle".equals(powerPhase)) {
             notifyListeners("playback", emptyPlayback());
@@ -1656,6 +1684,10 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private JSObject playbackState(MediaController media) {
+        return playbackState(media, false);
+    }
+
+    private JSObject playbackState(MediaController media, boolean includeQueue) {
         SharedPreferences prefs = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
         String source = prefs.getString("playSource", "local");
         MediaItem item = media.getCurrentMediaItem();
@@ -1664,18 +1696,6 @@ public final class OnKyouMobilePlugin extends Plugin {
         String[] ids = video != null ? new String[]{video.workId, video.entryId}
                 : item == null ? new String[0] : item.mediaId.split(":", 2);
 
-        JSArray queue = new JSArray();
-        int count = video == null ? Math.min(media.getMediaItemCount(), 1000) : 0;
-        for (int i = 0; i < count; i++) {
-            MediaItem mi = media.getMediaItemAt(i);
-            String[] qIds = mi.mediaId.split(":", 2);
-            queue.put(new JSObject()
-                    .put("workId", qIds.length == 2 ? qIds[0] : "")
-                    .put("entryId", qIds.length == 2 ? qIds[1] : "")
-                    .put("title", mi.mediaMetadata.title == null ? "" : mi.mediaMetadata.title.toString())
-                    .put("artist", mi.mediaMetadata.artist == null ? "" : mi.mediaMetadata.artist.toString()));
-        }
-
         String errorMsg = null;
         if (media.getPlayerError() != null) {
             errorMsg = video != null ? "视频播放中断，请打开画面重试。" : "local".equals(source)
@@ -1683,7 +1703,7 @@ public final class OnKyouMobilePlugin extends Plugin {
                     : "播放中断。请确认电脑仍在运行、手机连接同一 Wi-Fi，然后重试。";
         }
 
-        return new JSObject()
+        JSObject out = new JSObject()
                 .put("workId", ids.length == 2 ? ids[0] : JSONObject.NULL)
                 .put("entryId", ids.length == 2 ? ids[1] : JSONObject.NULL)
                 .put("source", source)
@@ -1701,13 +1721,28 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("shuffle", media.getShuffleModeEnabled())
                 .put("speed", media.getPlaybackParameters().speed)
                 .put("count", media.getMediaItemCount())
-                .put("queue", queue)
                 .put("sleepMode", PlaybackService.getSleepMode())
                 .put("sleepRemainingMs", PlaybackService.getSleepRemainingMs())
                 .put("sleepShutdownPc", PlaybackService.isSleepShutdownPc())
                 .put("remoteShutdownPhase", PlaybackService.getRemoteShutdownPhase())
                 .put("remoteShutdownRemainingSec", PlaybackService.getRemoteShutdownRemainingSec())
                 .put("remoteShutdownMessage", PlaybackService.getRemoteShutdownMessage());
+
+        if (includeQueue) {
+            JSArray queue = new JSArray();
+            int count = video == null ? Math.min(media.getMediaItemCount(), 1000) : 0;
+            for (int i = 0; i < count; i++) {
+                MediaItem mi = media.getMediaItemAt(i);
+                String[] qIds = mi.mediaId.split(":", 2);
+                queue.put(new JSObject()
+                        .put("workId", qIds.length == 2 ? qIds[0] : "")
+                        .put("entryId", qIds.length == 2 ? qIds[1] : "")
+                        .put("title", mi.mediaMetadata.title == null ? "" : mi.mediaMetadata.title.toString())
+                        .put("artist", mi.mediaMetadata.artist == null ? "" : mi.mediaMetadata.artist.toString()));
+            }
+            out.put("queue", queue);
+        }
+        return out;
     }
 
     private JSObject emptyPlayback() {
@@ -1738,13 +1773,33 @@ public final class OnKyouMobilePlugin extends Plugin {
 
     private interface ControllerAction { void accept(MediaController controller); }
 
+    private File findCachedImage(String path, String revision) throws Exception {
+        JSONObject pairing = new PairingStore(getContext()).load();
+        if (pairing == null) return null;
+        if (revision.length() > 128 || !LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+(?:/thumb)?)$")) return null;
+        String name = coverCacheHash(pairing.getString("fingerprint"), revision, path);
+        File directory = new File(getContext().getCacheDir(), "onkyou-covers");
+        if (!directory.isDirectory()) return null;
+        synchronized (coverCacheLock) {
+            File[] cached = directory.listFiles((dir, fileName) -> fileName.startsWith(name + ".") && fileName.matches("[0-9a-f]{64}\\.(?:jpg|png|webp|gif|bmp|avif)"));
+            File image = cached != null && cached.length > 0 && cached[0].length() > 0 ? cached[0] : null;
+            if (image != null) image.setLastModified(System.currentTimeMillis());
+            return image;
+        }
+    }
+
+    private static String coverCacheHash(String fingerprint, String revision, String path) throws Exception {
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest((fingerprint + ":" + revision + ":" + path).getBytes(StandardCharsets.UTF_8));
+        StringBuilder name = new StringBuilder();
+        for (byte value : digest) name.append(String.format("%02x", value & 0xff));
+        return name.toString();
+    }
+
     private File cacheImage(String path, String revision) throws Exception {
         JSONObject pairing = new PairingStore(getContext()).load();
         if (pairing == null) throw new IllegalStateException("请先与电脑配对");
         if (revision.length() > 128 || !LanClient.validPath(path) || !path.matches(".*/(?:cover|images/[A-Za-z0-9_-]+(?:/thumb)?)$")) throw new IllegalArgumentException("无效的图片地址");
-        byte[] digest = MessageDigest.getInstance("SHA-256").digest((pairing.getString("fingerprint") + ":" + revision + ":" + path).getBytes(StandardCharsets.UTF_8));
-        StringBuilder name = new StringBuilder();
-        for (byte value : digest) name.append(String.format("%02x", value & 0xff));
+        String name = coverCacheHash(pairing.getString("fingerprint"), revision, path);
         File directory = new File(getContext().getCacheDir(), "onkyou-covers");
         if (!directory.exists() && !directory.mkdirs() && !directory.isDirectory()) throw new IOException("无法缓存封面");
         File image;
@@ -1764,7 +1819,7 @@ public final class OnKyouMobilePlugin extends Plugin {
             if (!type.matches("image/(?:jpeg|png|webp|gif|bmp|avif)")) throw new IOException("不支持的图片类型");
             String extension = type.equals("image/jpeg") ? "jpg" : type.substring("image/".length());
             image = new File(directory, name + "." + extension);
-            File temporary = File.createTempFile(name.toString(), ".tmp", directory);
+            File temporary = File.createTempFile(name, ".tmp", directory);
             try (InputStream input = response.body().byteStream(); FileOutputStream output = new FileOutputStream(temporary)) {
                 byte[] chunk = new byte[32 * 1024];
                 long readSize = 0;
@@ -1783,7 +1838,13 @@ public final class OnKyouMobilePlugin extends Plugin {
         }
         synchronized (coverCacheLock) {
             image.setLastModified(System.currentTimeMillis());
-            trimCovers(directory);
+            coversWrittenSinceTrim += 1;
+            long now = SystemClock.elapsedRealtime();
+            if (coversWrittenSinceTrim >= 8 || now - lastCoverTrimMs >= 30_000L) {
+                coversWrittenSinceTrim = 0;
+                lastCoverTrimMs = now;
+                trimCovers(directory);
+            }
         }
         return image;
     }
