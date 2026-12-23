@@ -138,6 +138,17 @@ const savedIgnoredWorks = value => {
   if (!Array.isArray(value)) return [];
   const seen = new Set();
   const result = [];
+  const cleanStrList = (arr, maxLen = 120, maxItems = 40) => Array.isArray(arr)
+    ? [...new Set(arr.filter(v => typeof v === 'string').map(v => v.trim().slice(0, maxLen)).filter(Boolean))].slice(0, maxItems)
+    : [];
+  const cleanCoverFile = v => (typeof v === 'string' && v.trim() && path.basename(v.trim()) === v.trim() && IMAGE.has(path.extname(v.trim()).toLowerCase())) ? v.trim() : null;
+  const cleanLocalCover = v => {
+    if (typeof v !== 'string' || !v.trim() || v.length > 1024) return null;
+    try {
+      const rel = relativePath(v.trim());
+      return IMAGE.has(path.extname(rel).toLowerCase()) ? rel : null;
+    } catch { return null; }
+  };
   for (const item of value) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rawId = typeof item.id === 'string' ? item.id.trim().toLowerCase() : '';
@@ -147,20 +158,60 @@ const savedIgnoredWorks = value => {
     const rjId = typeof item.rjId === 'string' && WORKNO_RE.test(item.rjId.trim().toUpperCase())
       ? item.rjId.trim().toUpperCase()
       : null;
+    const _localCover = cleanLocalCover(item._localCover);
+    const _coverOverride = cleanCoverFile(item._coverOverride);
+    const _remoteCover = cleanCoverFile(item._remoteCover);
+    const _coverVersion = Number.isFinite(item._coverVersion) ? item._coverVersion : 0;
     result.push({
       id: rawId,
       rootId: typeof item.rootId === 'string' ? item.rootId.trim().slice(0, 64) : '',
       path: rawPath,
       title: typeof item.title === 'string' && item.title.trim() ? item.title.trim().slice(0, 1000) : path.basename(rawPath),
       rjId,
+      circle: typeof item.circle === 'string' ? item.circle.trim().slice(0, 300) : '',
+      cvs: cleanStrList(item.cvs, 120, 40),
+      tags: cleanStrList(item.tags, 80, 60),
+      formats: cleanStrList(item.formats, 20, 16),
+      audioCount: Number.isInteger(item.audioCount) && item.audioCount >= 0 ? item.audioCount : 0,
+      videoCount: Number.isInteger(item.videoCount) && item.videoCount >= 0 ? item.videoCount : 0,
+      releaseDate: typeof item.releaseDate === 'string' ? item.releaseDate.trim().slice(0, 32) : '',
+      ageCategory: ['GEN', 'R15', 'R18'].includes(item.ageCategory) ? item.ageCategory : '',
+      seriesName: typeof item.seriesName === 'string' ? item.seriesName.trim().slice(0, 300) : '',
+      metadataStatus: ['local', 'synced', 'error'].includes(item.metadataStatus) ? item.metadataStatus : 'local',
       removedAt: typeof item.removedAt === 'string' && Number.isFinite(Date.parse(item.removedAt))
         ? new Date(item.removedAt).toISOString()
         : new Date(0).toISOString(),
+      ...(_localCover ? { _localCover } : {}),
+      ...(_coverOverride ? { _coverOverride } : {}),
+      ...(_remoteCover ? { _remoteCover } : {}),
+      ...(_coverVersion ? { _coverVersion } : {}),
     });
     if (result.length >= MAX_IGNORED_WORKS) break;
   }
   return result;
 };
+const buildIgnoredWorkSnapshot = (work, removedAt) => ({
+  id: work.id.toLowerCase(),
+  rootId: work.rootId || '',
+  path: work.path,
+  title: work.title || path.basename(work.path),
+  rjId: typeof work.rjId === 'string' && WORKNO_RE.test(work.rjId.trim().toUpperCase()) ? work.rjId.trim().toUpperCase() : null,
+  circle: typeof work.circle === 'string' ? work.circle : '',
+  cvs: Array.isArray(work.cvs) ? work.cvs : [],
+  tags: Array.isArray(work.tags) ? work.tags : [],
+  formats: Array.isArray(work.formats) ? work.formats : [],
+  audioCount: Number.isInteger(work.audioCount) ? work.audioCount : 0,
+  videoCount: Number.isInteger(work.videoCount) ? work.videoCount : 0,
+  releaseDate: typeof work.releaseDate === 'string' ? work.releaseDate : '',
+  ageCategory: ['GEN', 'R15', 'R18'].includes(work.ageCategory) ? work.ageCategory : '',
+  seriesName: typeof work.seriesName === 'string' ? work.seriesName : '',
+  metadataStatus: ['local', 'synced', 'error'].includes(work.metadataStatus) ? work.metadataStatus : 'local',
+  removedAt,
+  ...(work._localCover ? { _localCover: work._localCover } : {}),
+  ...(work._coverOverride ? { _coverOverride: work._coverOverride } : {}),
+  ...(work._remoteCover ? { _remoteCover: work._remoteCover } : {}),
+  ...(work._coverVersion ? { _coverVersion: work._coverVersion } : {}),
+});
 const normalizeWorkIdList = value => {
   const list = Array.isArray(value) ? value : [value];
   if (!list.length || list.length > MAX_IGNORED_WORKS) throw new Error('作品索引无效。');
@@ -532,7 +583,17 @@ class LibraryStore {
     return copy;
   }
 
-  getLibrary() { return structuredClone({ roots: this.state.roots, works: this.state.works.map(work => this.publicWork(work)), playlists: this.state.playlists, ignoredWorks: this.state.ignoredWorks || [], settings: this.state.settings, warnings: this.state.warnings }); }
+  publicIgnoredWork(item) {
+    const copy = Object.fromEntries(Object.entries(item).filter(([key]) => !key.startsWith('_')));
+    copy.coverUrl = item._coverOverride || item._remoteCover
+      ? `onkyou-media://cover/${item.id}?v=${item._coverVersion || 0}&thumb=1`
+      : item._localCover
+        ? `${mediaUrl(item.id, item._localCover)}?thumb=1`
+        : null;
+    return copy;
+  }
+
+  getLibrary() { return structuredClone({ roots: this.state.roots, works: this.state.works.map(work => this.publicWork(work)), playlists: this.state.playlists, ignoredWorks: (this.state.ignoredWorks || []).map(item => this.publicIgnoredWork(item)), settings: this.state.settings, warnings: this.state.warnings }); }
   work(id) { const work = this.state.works.find(item => item.id === id); if (!work) throw new Error('作品不在音声库中，请重新扫描。'); return work; }
 
   playlist(id) {
@@ -799,14 +860,7 @@ class LibraryStore {
       for (const work of this.state.works) {
         if (idSet.has(work.id.toLowerCase())) {
           removedIds.add(work.id);
-          existingIgnored.set(work.id.toLowerCase(), {
-            id: work.id.toLowerCase(),
-            rootId: work.rootId || '',
-            path: work.path,
-            title: work.title || path.basename(work.path),
-            rjId: typeof work.rjId === 'string' && WORKNO_RE.test(work.rjId.trim().toUpperCase()) ? work.rjId.trim().toUpperCase() : null,
-            removedAt: now,
-          });
+          existingIgnored.set(work.id.toLowerCase(), buildIgnoredWorkSnapshot(work, now));
           this.entries.delete(work.id);
         } else {
           remainingWorks.push(work);
@@ -986,7 +1040,27 @@ class LibraryStore {
       for (const [relative, media] of groups) {
         const workPath = path.join(root.path, ...relative.split('/').filter(Boolean));
         const id = idFor(workPath);
-        if (ignoredIds.has(id.toLowerCase()) || ignoredPaths.has(canonical(workPath))) continue;
+        if (ignoredIds.has(id.toLowerCase()) || ignoredPaths.has(canonical(workPath))) {
+          // 静默刷新已隐藏作品的封面与详情快照（兼顾升级前隐藏的老条目），仍不加入主音声库。
+          const ignoredRecord = ignoredItems.find(item => item.id.toLowerCase() === id.toLowerCase() || canonical(item.path) === canonical(workPath));
+          if (ignoredRecord) {
+            const nestedGroups = [...groups.keys()].filter(other => other !== relative && (!relative || other.startsWith(`${relative}/`)));
+            const files = entries.filter(entry => (!relative || entry.path.startsWith(`${relative}/`)) && !nestedGroups.some(other => entry.path === other || entry.path.startsWith(`${other}/`))).map(entry => {
+              const entryPath = relative ? entry.path.slice(relative.length + 1) : entry.path;
+              return { ...entry, path: entryPath };
+            });
+            const local = parseFolderName(path.basename(workPath));
+            const rjId = ignoredRecord.rjId || local.rjId;
+            if (!ignoredRecord.circle && local.circle) ignoredRecord.circle = local.circle;
+            if ((!Array.isArray(ignoredRecord.cvs) || !ignoredRecord.cvs.length) && local.cvs.length) ignoredRecord.cvs = local.cvs;
+            ignoredRecord.audioCount = media.filter(entry => entry.type === 'audio').length;
+            ignoredRecord.videoCount = media.filter(entry => entry.type === 'video').length;
+            ignoredRecord.formats = [...new Set(media.map(entry => entry.extension.slice(1).toUpperCase()))].sort();
+            const detectedCover = chooseCover(files, rjId);
+            if (detectedCover) ignoredRecord._localCover = detectedCover;
+          }
+          continue;
+        }
         if (works.some(work => work.id === id)) continue;
         const old = previous.get(id);
         const local = parseFolderName(path.basename(workPath));
@@ -1264,9 +1338,27 @@ class LibraryStore {
       return decoded;
     });
     const id = segments.shift();
-    if (url.hostname === 'work') return this.registeredPath(id, segments.join('/'), ['audio', 'video', 'image']);
+    if (url.hostname === 'work') {
+      const relative = segments.join('/');
+      const activeWork = this.state.works.find(item => item.id === id);
+      if (activeWork) return this.registeredPath(id, relative, ['audio', 'video', 'image']);
+      // 已隐藏作品仅允许只读访问其封面图片，不开放音频/视频或其他文件。
+      const ignored = (this.state.ignoredWorks || []).find(item => item.id.toLowerCase() === String(id || '').toLowerCase());
+      if (ignored && ignored._localCover && relative === ignored._localCover && IMAGE.has(path.extname(relative).toLowerCase())) {
+        const resolved = path.resolve(ignored.path);
+        const owningRoot = this.state.roots.find(root => (ignored.rootId && root.id === ignored.rootId) || within(root.path, resolved));
+        if (!owningRoot || !within(owningRoot.path, resolved)) throw new Error('封面不在已登记目录中。');
+        const realRoot = await fsp.realpath(owningRoot.path);
+        const realWork = await fsp.realpath(resolved);
+        if (!within(realRoot, realWork)) throw new Error('封面目录越界。');
+        return safePath(resolved, relative);
+      }
+      throw new Error('作品不在音声库中，请重新扫描。');
+    }
     if (url.hostname === 'cover' && segments.length === 0) {
-      const work = this.work(id);
+      const work = this.state.works.find(item => item.id === id)
+        || (this.state.ignoredWorks || []).find(item => item.id.toLowerCase() === String(id || '').toLowerCase());
+      if (!work) throw new Error('封面不存在。');
       const file = work._coverOverride || work._remoteCover;
       if (!file || path.basename(file) !== file || !IMAGE.has(path.extname(file))) throw new Error('封面不存在。');
       return safePath(path.join(this.dataDir, 'covers'), file);
@@ -1312,8 +1404,9 @@ class LibraryStore {
       const thumbMode = requestUrl.searchParams.get('thumb');
       if ((thumbMode === '1' || thumbMode === 'gallery') && IMAGE.has(path.extname(file).toLowerCase())) {
         const id = requestUrl.pathname.split('/')[1];
-        const work = this.work(id);
-        const selectedCover = requestUrl.hostname === 'cover' || (requestUrl.hostname === 'work' && work._localCover && requestUrl.pathname === new URL(mediaUrl(id, work._localCover)).pathname);
+        const work = this.state.works.find(item => item.id === id)
+          || (this.state.ignoredWorks || []).find(item => item.id.toLowerCase() === String(id || '').toLowerCase());
+        const selectedCover = work && (requestUrl.hostname === 'cover' || (requestUrl.hostname === 'work' && work._localCover && requestUrl.pathname === new URL(mediaUrl(id, work._localCover)).pathname));
         if (thumbMode === 'gallery' || selectedCover) {
           const thumbnail = await this.coverThumbnail(id, file, stat).catch(() => null);
           if (thumbnail) {

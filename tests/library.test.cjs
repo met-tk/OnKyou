@@ -586,8 +586,13 @@ test('移出单个或批量作品仅移除索引、绝不删除源文件，且�
   assert.deepEqual(afterRemove.works.map(w => w.rjId), ['RJ100002']);
   assert.equal(afterRemove.ignoredWorks.length, 1);
   assert.equal(afterRemove.ignoredWorks[0].rjId, 'RJ100001');
+  assert.equal(afterRemove.ignoredWorks[0].audioCount, 1);
+  assert.deepEqual(afterRemove.ignoredWorks[0].formats, ['MP3']);
   assert.equal(afterRemove.settings.playback, null);
   assert.deepEqual(afterRemove.playlists[0].workIds, [keep.id]);
+
+  // 确认已隐藏作品只开放封面媒体读取，拒绝音频文件访问
+  await assert.rejects(store.resolveMedia(mediaUrl(target.id, '01.mp3')), /不在音声库/);
 
   // 确认磁盘源文件完全保留未被删除
   const diskContent = await fs.readFile(path.join(root, 'RJ100001/01.mp3'), 'utf8');

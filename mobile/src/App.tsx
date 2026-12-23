@@ -3194,7 +3194,7 @@ function App() {
 
       {hiddenModalOpen && librarySource === 'local' && (
         <div className="modal-backdrop" onClick={() => { if (!busy) setHiddenModalOpen(false); }}>
-          <section className="mobile-dialog" role="dialog" aria-modal="true" aria-label="已隐藏的作品" onClick={e => e.stopPropagation()}>
+          <section className="mobile-dialog hidden-gallery-mobile" role="dialog" aria-modal="true" aria-label="已隐藏的作品" onClick={e => e.stopPropagation()}>
             <header className="mobile-dialog-head">
               <div>
                 <h2>已隐藏的作品 ({localLibrary?.ignoredWorks?.length ?? 0})</h2>
@@ -3215,18 +3215,36 @@ function App() {
               {(localLibrary?.ignoredWorks?.length ?? 0) === 0 ? (
                 <p className="mobile-dialog-empty">当前没有被隐藏的作品。</p>
               ) : (
-                <div className="roots-list">
-                  {localLibrary!.ignoredWorks!.map(item => (
-                    <div key={item.id} className="root-card">
-                      <div className="root-info">
-                        <strong>{item.title}</strong>
-                        <small>{item.rjId || '本地作品'}</small>
-                      </div>
-                      <button type="button" className="icon-chip-btn" aria-label={`恢复显示 ${item.title}`} title="恢复显示" disabled={busy} onClick={() => void handleRestoreIgnoredWorks([item.id])}>
-                        <RotateCcw size={16} />
-                      </button>
-                    </div>
-                  ))}
+                <div className="hidden-mobile-list">
+                  {localLibrary!.ignoredWorks!.map(item => {
+                    const counts = [
+                      (item.audioCount ?? 0) > 0 ? `${item.audioCount} 轨` : '',
+                      (item.videoCount ?? 0) > 0 ? `${item.videoCount} 视频` : '',
+                    ].filter(Boolean).join(' · ');
+                    const meta = [
+                      item.rjId || '本地作品',
+                      ...(item.formats?.slice(0, 2) ?? []),
+                      counts,
+                    ].filter(Boolean).join(' · ');
+                    return (
+                      <article key={item.id} className="hidden-mobile-card">
+                        <div className="hidden-mobile-cover">
+                          <Cover path={item.coverUrl ?? null} title={item.title} revision={localLibrary?.revision ?? 0} />
+                        </div>
+                        <div className="hidden-mobile-info">
+                          <span className="hidden-mobile-meta">{meta}</span>
+                          <strong>{item.title}</strong>
+                          <small>{item.circle || item.releaseDate || '未知社团'}</small>
+                          {(item.cvs?.length ?? 0) > 0 && (
+                            <small className="hidden-mobile-cvs">{item.cvs!.join(' / ')}</small>
+                          )}
+                        </div>
+                        <button type="button" className="icon-chip-btn" aria-label={`恢复显示 ${item.title}`} title="恢复显示" disabled={busy} onClick={() => void handleRestoreIgnoredWorks([item.id])}>
+                          <RotateCcw size={16} />
+                        </button>
+                      </article>
+                    );
+                  })}
                 </div>
               )}
             </div>

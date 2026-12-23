@@ -259,8 +259,12 @@ final class LocalLibraryStore {
             JSONArray nextIgnored = new JSONArray();
             for (int i = 0; i < ignored.length(); i++) {
                 JSONObject item = ignored.optJSONObject(i);
-                if (item != null && !rootId.equals(item.optString("rootId"))) {
+                if (item == null) continue;
+                if (!rootId.equals(item.optString("rootId"))) {
                     nextIgnored.put(item);
+                } else {
+                    String cachedCover = DlsiteMetadataClient.optCleanString(item, "coverCacheFile");
+                    if (!cachedCover.isEmpty()) deleteSafeCoverFile(cachedCover);
                 }
             }
             state.put("roots", nextRoots);
@@ -337,14 +341,7 @@ final class LocalLibraryStore {
             for (JSONObject removed : removedWorks) {
                 String wid = removed.optString("id");
                 if (!existingIgnoredIds.add(wid)) continue;
-                String rj = removed.isNull("rjId") ? "" : removed.optString("rjId", "").trim();
-                ignored.put(new JSONObject()
-                        .put("id", wid)
-                        .put("rootId", removed.optString("rootId", ""))
-                        .put("folderPath", removed.optString("folderPath", ""))
-                        .put("title", removed.optString("title", "未命名作品"))
-                        .put("rjId", rj.isEmpty() ? JSONObject.NULL : rj)
-                        .put("removedAt", nowIso));
+                ignored.put(buildIgnoredWorkSnapshotLocked(removed, nowIso));
             }
             JSONArray roots = state.optJSONArray("roots");
             if (roots != null) {
@@ -650,12 +647,16 @@ final class LocalLibraryStore {
             List<JSONObject> nextWorksList = new ArrayList<>();
             Set<String> seenIds = new HashSet<>();
             Set<String> ignoredIds = new HashSet<>();
+            Map<String, JSONObject> ignoredById = new HashMap<>();
             JSONArray ignoredArr = ensureIgnoredWorksLocked();
             for (int i = 0; i < ignoredArr.length(); i++) {
                 JSONObject item = ignoredArr.optJSONObject(i);
                 if (item != null) {
                     String iid = item.optString("id", "");
-                    if (!iid.isEmpty()) ignoredIds.add(iid);
+                    if (!iid.isEmpty()) {
+                        ignoredIds.add(iid);
+                        ignoredById.put(iid, item);
+                    }
                 }
             }
             JSONArray roots = state.optJSONArray("roots");
@@ -687,7 +688,15 @@ final class LocalLibraryStore {
                         if (fresh != null) {
                             for (JSONObject scannedWork : fresh) {
                                 String id = scannedWork.optString("id");
-                                if (ignoredIds.contains(id) || !seenIds.add(id)) continue;
+                                if (ignoredIds.contains(id)) {
+                                    // 静默补齐已隐藏作品（含旧版本老记录）的封面与详情快照，不放回主库。
+                                    JSONObject existingIgnored = ignoredById.get(id);
+                                    if (existingIgnored != null) {
+                                        refreshIgnoredSnapshotLocked(existingIgnored, scannedWork);
+                                    }
+                                    continue;
+                                }
+                                if (!seenIds.add(id)) continue;
                                 JSONObject old = existingById.get(id);
                                 JSONObject merged = mergeScannedWork(scannedWork, old);
                                 nextWorksList.add(merged);
@@ -857,6 +866,7 @@ final class LocalLibraryStore {
                     workId = workId.substring(0, workId.length() - "/thumb".length());
                 }
                 JSONObject work = findWorkLocked(workId);
+                if (work == null) work = findIgnoredWorkLocked(workId);
                 if (work == null) throw new IllegalArgumentException("未找到作品");
                 String cacheName = work.optString("coverCacheFile", "");
                 if (!cacheName.isEmpty()) {
@@ -869,9 +879,17 @@ final class LocalLibraryStore {
                     String coverEntryId = work.optString("coverEntryId", "");
                     if (coverEntryId.isEmpty()) throw new IOException("该作品没有封面");
                     JSONObject entry = findEntryInWorkLocked(work, coverEntryId);
-                    if (entry == null) throw new IOException("封面文件已不存在");
-                    sourceDocUri = Uri.parse(entry.getString("_uri"));
-                    cacheKeySource = "entry:" + workId + ":" + coverEntryId + ":" + entry.optLong("mtime", 0L) + ":" + entry.optLong("size", 0L);
+                    if (entry != null) {
+                        sourceDocUri = Uri.parse(entry.getString("_uri"));
+                        cacheKeySource = "entry:" + workId + ":" + coverEntryId + ":" + entry.optLong("mtime", 0L) + ":" + entry.optLong("size", 0L);
+                    } else {
+                        String rawCoverUri = work.optString("_coverUri", "");
+                        if (rawCoverUri.isEmpty()) throw new IOException("封面文件已不存在");
+                        Uri parsedCover = Uri.parse(rawCoverUri);
+                        if (!"content".equals(parsedCover.getScheme())) throw new IOException("封面地址无效");
+                        sourceDocUri = parsedCover;
+                        cacheKeySource = "ignored:" + workId + ":" + coverEntryId + ":" + work.optLong("_coverMtime", 0L) + ":" + work.optLong("_coverSize", 0L);
+                    }
                 } else {
                     cacheKeySource = "file:" + workId + ":" + localCoverFile.getName() + ":" + localCoverFile.lastModified() + ":" + localCoverFile.length();
                 }
@@ -2014,6 +2032,11 @@ final class LocalLibraryStore {
         }
         JSONArray playlists = ensurePlaylistsLocked();
         JSONArray ignoredWorks = ensureIgnoredWorksLocked();
+        JSONArray publicIgnored = new JSONArray();
+        for (int i = 0; i < ignoredWorks.length(); i++) {
+            JSONObject item = ignoredWorks.optJSONObject(i);
+            if (item != null) publicIgnored.put(sanitizeIgnoredWorkLocked(item));
+        }
         JSONArray roots = state.optJSONArray("roots");
         JSONArray publicRoots = new JSONArray();
         if (roots != null) {
@@ -2032,7 +2055,105 @@ final class LocalLibraryStore {
                 .put("works", publicWorks)
                 .put("playlists", new JSONArray(playlists.toString()))
                 .put("roots", publicRoots)
-                .put("ignoredWorks", new JSONArray(ignoredWorks.toString()));
+                .put("ignoredWorks", publicIgnored);
+    }
+
+    private JSONObject findIgnoredWorkLocked(String workId) {
+        JSONArray ignored = state.optJSONArray("ignoredWorks");
+        if (ignored == null || workId == null) return null;
+        for (int i = 0; i < ignored.length(); i++) {
+            JSONObject w = ignored.optJSONObject(i);
+            if (w != null && workId.equals(w.optString("id"))) return w;
+        }
+        return null;
+    }
+
+    private JSONObject buildIgnoredWorkSnapshotLocked(JSONObject work, String removedAt) throws Exception {
+        String wid = work.optString("id", "");
+        String rj = work.isNull("rjId") ? "" : work.optString("rjId", "").trim();
+        String coverEntryId = work.optString("coverEntryId", "");
+        String coverUri = "";
+        long coverMtime = 0L;
+        long coverSize = 0L;
+        if (!coverEntryId.isEmpty()) {
+            JSONObject entry = findEntryInWorkLocked(work, coverEntryId);
+            if (entry != null) {
+                coverUri = entry.optString("_uri", "");
+                coverMtime = entry.optLong("mtime", 0L);
+                coverSize = entry.optLong("size", 0L);
+            }
+        }
+        return new JSONObject()
+                .put("id", wid)
+                .put("rootId", work.optString("rootId", ""))
+                .put("folderPath", work.optString("folderPath", ""))
+                .put("title", work.optString("title", "未命名作品"))
+                .put("rjId", rj.isEmpty() ? JSONObject.NULL : rj)
+                .put("circle", work.optString("circle", ""))
+                .put("cvs", work.optJSONArray("cvs") != null ? work.optJSONArray("cvs") : new JSONArray())
+                .put("tags", work.optJSONArray("tags") != null ? work.optJSONArray("tags") : new JSONArray())
+                .put("formats", work.optJSONArray("formats") != null ? work.optJSONArray("formats") : new JSONArray())
+                .put("audioCount", work.optInt("audioCount", 0))
+                .put("videoCount", work.optInt("videoCount", 0))
+                .put("releaseDate", work.optString("releaseDate", ""))
+                .put("coverCacheFile", work.optString("coverCacheFile", ""))
+                .put("coverEntryId", coverEntryId)
+                .put("_coverUri", coverUri)
+                .put("_coverMtime", coverMtime)
+                .put("_coverSize", coverSize)
+                .put("removedAt", removedAt);
+    }
+
+    private void refreshIgnoredSnapshotLocked(JSONObject target, JSONObject scanned) throws Exception {
+        if (target.optString("folderPath", "").isEmpty()) {
+            target.put("folderPath", scanned.optString("folderPath", ""));
+        }
+        if (target.optString("circle", "").isEmpty() && !scanned.optString("circle", "").isEmpty()) {
+            target.put("circle", scanned.optString("circle", ""));
+        }
+        JSONArray existingCvs = target.optJSONArray("cvs");
+        JSONArray scannedCvs = scanned.optJSONArray("cvs");
+        if ((existingCvs == null || existingCvs.length() == 0) && scannedCvs != null && scannedCvs.length() > 0) {
+            target.put("cvs", scannedCvs);
+        }
+        target.put("audioCount", scanned.optInt("audioCount", 0));
+        target.put("videoCount", scanned.optInt("videoCount", 0));
+        target.put("formats", scanned.optJSONArray("formats") != null ? scanned.optJSONArray("formats") : new JSONArray());
+        String coverEntryId = scanned.optString("coverEntryId", "");
+        if (!coverEntryId.isEmpty()) {
+            JSONObject entry = findEntryInWorkLocked(scanned, coverEntryId);
+            if (entry != null) {
+                target.put("coverEntryId", coverEntryId);
+                target.put("_coverUri", entry.optString("_uri", ""));
+                target.put("_coverMtime", entry.optLong("mtime", 0L));
+                target.put("_coverSize", entry.optLong("size", 0L));
+            }
+        }
+    }
+
+    private JSONObject sanitizeIgnoredWorkLocked(JSONObject item) throws Exception {
+        String id = item.optString("id", "");
+        boolean hasCached = false;
+        String cache = item.optString("coverCacheFile", "");
+        if (!cache.isEmpty() && coverDir != null && new File(coverDir, new File(cache).getName()).exists()) {
+            hasCached = true;
+        }
+        boolean hasLocalCover = !item.optString("_coverUri", "").isEmpty() && !item.optString("coverEntryId", "").isEmpty();
+        boolean hasCover = hasCached || hasLocalCover;
+        return new JSONObject()
+                .put("id", id)
+                .put("rootId", item.optString("rootId", ""))
+                .put("title", item.optString("title", "未命名作品"))
+                .put("rjId", item.isNull("rjId") || item.optString("rjId", "").isEmpty() ? JSONObject.NULL : item.optString("rjId"))
+                .put("circle", item.optString("circle", ""))
+                .put("cvs", item.optJSONArray("cvs") != null ? item.optJSONArray("cvs") : new JSONArray())
+                .put("tags", item.optJSONArray("tags") != null ? item.optJSONArray("tags") : new JSONArray())
+                .put("formats", item.optJSONArray("formats") != null ? item.optJSONArray("formats") : new JSONArray())
+                .put("audioCount", item.optInt("audioCount", 0))
+                .put("videoCount", item.optInt("videoCount", 0))
+                .put("releaseDate", item.optString("releaseDate", ""))
+                .put("coverUrl", hasCover ? ("local://cover/" + id) : JSONObject.NULL)
+                .put("removedAt", item.optString("removedAt", ""));
     }
 
     private JSONObject sanitizeWork(JSONObject w) throws Exception {
@@ -2170,10 +2291,20 @@ final class LocalLibraryStore {
     }
 
     private void pruneOrphanWorksAndCoversLocked(Set<String> validWorkIds, List<JSONObject> removedWorks) {
+        Set<String> retainedCovers = new HashSet<>();
+        JSONArray ignoredArr = state.optJSONArray("ignoredWorks");
+        if (ignoredArr != null) {
+            for (int i = 0; i < ignoredArr.length(); i++) {
+                JSONObject item = ignoredArr.optJSONObject(i);
+                if (item == null) continue;
+                String retained = DlsiteMetadataClient.optCleanString(item, "coverCacheFile");
+                if (!retained.isEmpty()) retainedCovers.add(retained);
+            }
+        }
         if (removedWorks != null) {
             for (JSONObject removed : removedWorks) {
                 String coverFile = DlsiteMetadataClient.optCleanString(removed, "coverCacheFile");
-                if (!coverFile.isEmpty()) deleteSafeCoverFile(coverFile);
+                if (!coverFile.isEmpty() && !retainedCovers.contains(coverFile)) deleteSafeCoverFile(coverFile);
             }
         }
         JSONArray playlists = state.optJSONArray("playlists");

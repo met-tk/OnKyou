@@ -1,6 +1,31 @@
 import { useEffect, useRef, useState } from 'react';
-import { EyeOff, FolderOpen, RotateCcw, Trash2, X } from 'lucide-react';
+import { Disc3, EyeOff, FolderOpen, LayoutGrid, List, RotateCcw, Trash2, X } from 'lucide-react';
 import type { DeleteWorksMode, IgnoredWork, Work } from './types';
+
+function HiddenWorkCover({ item }: { item: IgnoredWork }) {
+  const [broken, setBroken] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <div className="cover">
+      <div className="cover-fallback" aria-hidden="true">
+        <Disc3 size={38} strokeWidth={1} />
+        <span>{item.rjId || '音境'}</span>
+      </div>
+      {item.coverUrl && !broken && (
+        <img
+          key={item.coverUrl}
+          className={loaded ? 'is-loaded' : ''}
+          src={item.coverUrl}
+          alt={`${item.title} 封面`}
+          onLoad={() => setLoaded(true)}
+          onError={() => setBroken(true)}
+          loading="lazy"
+          decoding="async"
+        />
+      )}
+    </div>
+  );
+}
 
 interface HiddenWorksModalProps {
   items: IgnoredWork[];
@@ -11,6 +36,7 @@ interface HiddenWorksModalProps {
 }
 
 export function HiddenWorksModal({ items, busy, onRestore, onOpenFolder, onClose }: HiddenWorksModalProps) {
+  const [layout, setLayout] = useState<'grid' | 'list'>('grid');
   const closeRef = useRef<HTMLButtonElement>(null);
   const busyRef = useRef(busy);
   const onCloseRef = useRef(onClose);
@@ -33,7 +59,7 @@ export function HiddenWorksModal({ items, busy, onRestore, onOpenFolder, onClose
   return (
     <div className="playlist-dialog-backdrop" onClick={() => { if (!busy) onClose(); }}>
       <section
-        className="playlist-dialog library-action-dialog"
+        className="playlist-dialog library-action-dialog hidden-gallery-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="已隐藏的作品"
@@ -45,6 +71,28 @@ export function HiddenWorksModal({ items, busy, onRestore, onOpenFolder, onClose
             <p className="dialog-subcopy">隐藏仅从音声库列表移除，磁盘源文件始终保留。</p>
           </div>
           <div className="dialog-header-actions">
+            {items.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  className={`icon-button${layout === 'grid' ? ' active' : ''}`}
+                  aria-label="封面视图"
+                  title="封面视图"
+                  onClick={() => setLayout('grid')}
+                >
+                  <LayoutGrid size={16} />
+                </button>
+                <button
+                  type="button"
+                  className={`icon-button${layout === 'list' ? ' active' : ''}`}
+                  aria-label="列表视图"
+                  title="列表视图"
+                  onClick={() => setLayout('list')}
+                >
+                  <List size={17} />
+                </button>
+              </>
+            )}
             {items.length > 1 && (
               <button
                 type="button"
@@ -69,39 +117,67 @@ export function HiddenWorksModal({ items, busy, onRestore, onOpenFolder, onClose
               <p>当前没有被隐藏的作品。</p>
             </div>
           ) : (
-            <div className="ignored-works-list">
-              {items.map(item => (
-                <div className="ignored-work-row" key={item.id}>
-                  <div>
-                    <strong>{item.title}</strong>
-                    <small>{[item.rjId, item.path].filter(Boolean).join(' · ')}</small>
-                  </div>
-                  <div className="ignored-work-actions">
-                    {onOpenFolder && (
-                      <button
-                        type="button"
-                        className="icon-button"
-                        aria-label={`打开 ${item.title} 所在文件夹`}
-                        title="在资源管理器中打开"
-                        disabled={busy}
-                        onClick={() => onOpenFolder(item.id)}
-                      >
-                        <FolderOpen size={16} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="icon-button"
-                      aria-label={`恢复显示 ${item.title}`}
-                      title="取消隐藏并恢复"
-                      disabled={busy}
-                      onClick={() => onRestore([item.id])}
-                    >
-                      <RotateCcw size={16} />
-                    </button>
-                  </div>
-                </div>
-              ))}
+            <div className={`work-collection hidden-work-collection ${layout === 'list' ? 'work-list' : 'work-grid'}`}>
+              {items.map(item => {
+                const counts = [
+                  (item.audioCount ?? 0) > 0 ? `${item.audioCount} 轨` : '',
+                  (item.videoCount ?? 0) > 0 ? `${item.videoCount} 视频` : '',
+                ].filter(Boolean).join(' · ');
+                const formats = item.formats || [];
+                const cvs = item.cvs || [];
+                return (
+                  <article className="work-card hidden-work-card" key={item.id} title={item.path || item.title}>
+                    <div className="card-art">
+                      <div className="cover-button hidden-cover-frame">
+                        <HiddenWorkCover item={item} />
+                      </div>
+                      {formats.length > 0 && (
+                        <span className="format-badge">{formats.slice(0, 2).join(' / ')}</span>
+                      )}
+                    </div>
+                    <div className="card-copy">
+                      <div className="card-meta">
+                        <span className="card-meta-id">{item.rjId || '本地作品'}</span>
+                        <div className="card-actions">
+                          {onOpenFolder && (
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label={`打开 ${item.title} 所在文件夹`}
+                              title="在资源管理器中打开"
+                              disabled={busy}
+                              onClick={() => onOpenFolder(item.id)}
+                            >
+                              <FolderOpen size={15} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-button"
+                            aria-label={`恢复显示 ${item.title}`}
+                            title="取消隐藏并恢复"
+                            disabled={busy}
+                            onClick={() => onRestore([item.id])}
+                          >
+                            <RotateCcw size={15} />
+                          </button>
+                        </div>
+                      </div>
+                      <div className="card-title hidden-card-title" title={item.title}>{item.title}</div>
+                      <div className="card-footer">
+                        <span>{item.circle || (item.releaseDate || '未知社团')}</span>
+                        <span>{counts || (item.releaseDate ? item.releaseDate : '')}</span>
+                      </div>
+                      {cvs.length > 0 && (
+                        <div className="card-cvs" title={cvs.join(' / ')}>{cvs.join(' / ')}</div>
+                      )}
+                      {layout === 'list' && item.path && (
+                        <div className="hidden-work-path" title={item.path}>{item.path}</div>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           )}
         </div>

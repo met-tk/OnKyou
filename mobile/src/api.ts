@@ -59,6 +59,14 @@ export interface MobileIgnoredWork {
   rootId?: string;
   title: string;
   rjId: string | null;
+  circle?: string;
+  cvs?: string[];
+  tags?: string[];
+  formats?: string[];
+  audioCount?: number;
+  videoCount?: number;
+  releaseDate?: string;
+  coverUrl?: string | null;
   removedAt: string;
 }
 

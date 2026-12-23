@@ -165,7 +165,25 @@ export interface SubtitleContent {
   timed: boolean;
   cues: SubtitleCue[];
 }
-export interface IgnoredWork { id: string; path?: string; rootId?: string; title: string; rjId: string | null; removedAt: string }
+export interface IgnoredWork {
+  id: string;
+  path?: string;
+  rootId?: string;
+  title: string;
+  rjId: string | null;
+  circle?: string;
+  cvs?: string[];
+  tags?: string[];
+  formats?: string[];
+  audioCount?: number;
+  videoCount?: number;
+  releaseDate?: string;
+  ageCategory?: 'GEN' | 'R15' | 'R18' | '';
+  seriesName?: string;
+  metadataStatus?: 'local' | 'synced' | 'error';
+  coverUrl?: string | null;
+  removedAt: string;
+}
 export type DeleteWorksMode = 'trash' | 'permanent';
 export interface DeleteWorksResult { mode: DeleteWorksMode; deletedIds: string[]; failures: string[]; library: Library }
 export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; ignoredWorks?: IgnoredWork[]; settings: Settings; warnings: string[] }

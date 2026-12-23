@@ -688,9 +688,13 @@ async function checkSeekLayout(selector) {
     await page.getByRole('button', { name: '多选', exact: true }).click();
     await page.locator('.bulk-bar').getByRole('button', { name: /浏览已隐藏的作品/ }).click();
     const hiddenDialog = page.getByRole('dialog', { name: '已隐藏的作品' });
-    await hiddenDialog.locator('.ignored-work-row').waitFor({ state: 'visible' });
-    await hiddenDialog.locator('.ignored-work-row').getByRole('button', { name: /恢复显示/ }).click();
-    await poll(() => hiddenDialog.locator('.ignored-work-row').count(), count => count === 0, 'hidden work restored from dialog');
+    await hiddenDialog.locator('.hidden-work-card').waitFor({ state: 'visible' });
+    assert.ok(await hiddenDialog.locator('.hidden-work-card .cover').count() === 1);
+    assert.match(await hiddenDialog.locator('.hidden-work-card .card-footer').innerText(), /轨/);
+    await hiddenDialog.getByRole('button', { name: '列表视图', exact: true }).click();
+    await hiddenDialog.locator('.hidden-work-collection.work-list').waitFor({ state: 'visible' });
+    await hiddenDialog.locator('.hidden-work-card').getByRole('button', { name: /恢复显示/ }).click();
+    await poll(() => hiddenDialog.locator('.hidden-work-card').count(), count => count === 0, 'hidden work restored from dialog');
     await hiddenDialog.getByRole('button', { name: '关闭', exact: true }).click();
     await poll(() => page.locator('.work-card').count(), count => count === 2, 'both works back in library');
 
