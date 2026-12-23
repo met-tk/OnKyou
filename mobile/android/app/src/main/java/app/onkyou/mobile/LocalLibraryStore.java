@@ -175,9 +175,14 @@ final class LocalLibraryStore {
         if (treeUri == null) throw new IllegalArgumentException("未选择文件夹");
         try {
             context.getContentResolver().takePersistableUriPermission(
-                    treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-        } catch (SecurityException ignored) {
-            // Some providers return transient read permission or already persisted grant.
+                    treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (SecurityException writeUnavailable) {
+            try {
+                context.getContentResolver().takePersistableUriPermission(
+                        treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException ignored) {
+                // Some providers return transient read permission or already persisted grant.
+            }
         }
         String rootName = queryTreeName(treeUri);
         String treeString = treeUri.toString();
@@ -212,6 +217,12 @@ final class LocalLibraryStore {
     }
 
     JSONObject removeRoot(String rootId) throws Exception {
+        synchronized (scanLock) {
+            return removeRootLocked(rootId);
+        }
+    }
+
+    private JSONObject removeRootLocked(String rootId) throws Exception {
         if (rootId == null || rootId.isEmpty()) throw new IllegalArgumentException("无效的目录标识");
         synchronized (stateLock) {
             JSONArray roots = state.optJSONArray("roots");
@@ -227,12 +238,6 @@ final class LocalLibraryStore {
                         nextRoots.put(r);
                     }
                 }
-            }
-            if (removedTreeUri != null) {
-                try {
-                    context.getContentResolver().releasePersistableUriPermission(
-                            Uri.parse(removedTreeUri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                } catch (Exception ignored) {}
             }
             JSONArray works = state.optJSONArray("works");
             JSONArray nextWorks = new JSONArray();
@@ -264,11 +269,30 @@ final class LocalLibraryStore {
             pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
             bumpRevisionLocked();
             saveStateLocked();
+            // 仅在状态成功落盘后释放持久授权，避免写盘失败导致目录记录仍在但失去权限。
+            if (removedTreeUri != null) {
+                try {
+                    context.getContentResolver().releasePersistableUriPermission(
+                            Uri.parse(removedTreeUri),
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                } catch (Exception ignoredRelease) {
+                    try {
+                        context.getContentResolver().releasePersistableUriPermission(
+                                Uri.parse(removedTreeUri), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    } catch (Exception ignoredRead) {}
+                }
+            }
             return buildPublicLibraryLocked();
         }
     }
 
     JSONObject removeWorks(List<String> rawWorkIds) throws Exception {
+        synchronized (scanLock) {
+            return removeWorksLocked(rawWorkIds);
+        }
+    }
+
+    private JSONObject removeWorksLocked(List<String> rawWorkIds) throws Exception {
         if (rawWorkIds == null || rawWorkIds.isEmpty()) {
             throw new IllegalArgumentException("请选择要移出的作品");
         }
@@ -317,6 +341,7 @@ final class LocalLibraryStore {
                 ignored.put(new JSONObject()
                         .put("id", wid)
                         .put("rootId", removed.optString("rootId", ""))
+                        .put("folderPath", removed.optString("folderPath", ""))
                         .put("title", removed.optString("title", "未命名作品"))
                         .put("rjId", rj.isEmpty() ? JSONObject.NULL : rj)
                         .put("removedAt", nowIso));
@@ -340,6 +365,12 @@ final class LocalLibraryStore {
     }
 
     JSONObject restoreIgnoredWorks(List<String> rawWorkIds) throws Exception {
+        synchronized (scanLock) {
+            return restoreIgnoredWorksLocked(rawWorkIds);
+        }
+    }
+
+    private JSONObject restoreIgnoredWorksLocked(List<String> rawWorkIds) throws Exception {
         if (rawWorkIds == null || rawWorkIds.isEmpty()) {
             throw new IllegalArgumentException("请选择要恢复的作品");
         }
@@ -365,6 +396,210 @@ final class LocalLibraryStore {
             saveStateLocked();
         }
         return rescanAll();
+    }
+
+    private boolean hasWritePermission(Uri treeUri) {
+        if (context == null || treeUri == null) return false;
+        String target = treeUri.toString();
+        try {
+            List<android.content.UriPermission> perms = context.getContentResolver().getPersistedUriPermissions();
+            for (android.content.UriPermission perm : perms) {
+                if (target.equals(perm.getUri().toString()) && perm.isWritePermission()) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    JSONObject deleteWorks(List<String> rawWorkIds) throws Exception {
+        // 与 rescanAll 保持一致的锁顺序（scanLock -> stateLock），避免并发重扫复活已删作品或与 removeRoot 竞争。
+        synchronized (scanLock) {
+            return deleteWorksLocked(rawWorkIds);
+        }
+    }
+
+    private JSONObject deleteWorksLocked(List<String> rawWorkIds) throws Exception {
+        if (rawWorkIds == null || rawWorkIds.isEmpty()) {
+            throw new IllegalArgumentException("请选择要删除的作品");
+        }
+        Set<String> targetSet = new LinkedHashSet<>();
+        for (String id : rawWorkIds) {
+            if (id != null && !id.trim().isEmpty()) targetSet.add(id.trim());
+        }
+        if (targetSet.isEmpty()) {
+            throw new IllegalArgumentException("请选择要删除的作品");
+        }
+
+        List<JSONObject> validatedTargets = new ArrayList<>();
+        Map<String, String> docUriByWorkId = new HashMap<>();
+        ContentResolver resolver = context.getContentResolver();
+
+        synchronized (stateLock) {
+            JSONArray works = state.optJSONArray("works");
+            JSONArray roots = state.optJSONArray("roots");
+            JSONArray ignored = ensureIgnoredWorksLocked();
+            Map<String, JSONObject> rootMap = new HashMap<>();
+            if (roots != null) {
+                for (int i = 0; i < roots.length(); i++) {
+                    JSONObject r = roots.optJSONObject(i);
+                    if (r != null) rootMap.put(r.optString("id"), r);
+                }
+            }
+            Map<String, JSONObject> workMap = new HashMap<>();
+            if (works != null) {
+                for (int i = 0; i < works.length(); i++) {
+                    JSONObject w = works.optJSONObject(i);
+                    if (w != null) workMap.put(w.optString("id"), w);
+                }
+            }
+
+            for (String wid : targetSet) {
+                JSONObject w = workMap.get(wid);
+                if (w == null) throw new IllegalArgumentException("选中的作品不在音声库中，请刷新后重试");
+                String folderPath = w.optString("folderPath", "");
+                String title = w.optString("title", "未命名作品");
+                if (folderPath.isEmpty()) {
+                    throw new IllegalArgumentException("「" + title + "」直接位于音声库根目录，为保护目录结构已禁止删除");
+                }
+                String rootId = w.optString("rootId", "");
+                for (JSONObject other : workMap.values()) {
+                    if (wid.equals(other.optString("id"))) continue;
+                    String otherPath = other.optString("folderPath", "");
+                    if (rootId.equals(other.optString("rootId", "")) && otherPath.startsWith(folderPath + "/")) {
+                        throw new IllegalArgumentException("「" + title + "」目录包含其他作品，已取消删除");
+                    }
+                }
+                for (int i = 0; i < ignored.length(); i++) {
+                    JSONObject item = ignored.optJSONObject(i);
+                    if (item == null || wid.equals(item.optString("id"))) continue;
+                    if (!rootId.equals(item.optString("rootId", ""))) continue;
+                    String ignoredFolder = item.optString("folderPath", "");
+                    if (ignoredFolder.isEmpty() || ignoredFolder.startsWith(folderPath + "/")) {
+                        throw new IllegalArgumentException("「" + title + "」目录可能包含已隐藏作品，请先恢复或确认后重试");
+                    }
+                }
+                JSONObject rootObj = rootMap.get(rootId);
+                if (rootObj == null) {
+                    throw new IllegalArgumentException("「" + title + "」所属目录未登记，已取消删除");
+                }
+                Uri treeUri = Uri.parse(rootObj.optString("treeUri", ""));
+                if (!"content".equals(treeUri.getScheme()) || !hasWritePermission(treeUri)) {
+                    throw new IllegalArgumentException("「" + rootObj.optString("name", "本地目录") + "」当前仅具有只读权限，请在「管理本地目录」中重新添加并授权读写权限后再删除源文件");
+                }
+                String rawWorkDocUri = w.optString("_workDocUri", "");
+                if (rawWorkDocUri.isEmpty()) {
+                    throw new IllegalArgumentException("「" + title + "」缺少目录索引，请先在「管理本地目录」中重新扫描");
+                }
+                Uri parsedDocUri = Uri.parse(rawWorkDocUri);
+                String treeAuthority = treeUri.getAuthority();
+                if (!"content".equals(parsedDocUri.getScheme())
+                        || treeAuthority == null || !treeAuthority.equals(parsedDocUri.getAuthority())
+                        || !DocumentsContract.isTreeUri(parsedDocUri)) {
+                    throw new IllegalArgumentException("「" + title + "」目录授权不匹配，已取消删除");
+                }
+                String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+                String parsedTreeDocId = DocumentsContract.getTreeDocumentId(parsedDocUri);
+                String workDocId = DocumentsContract.getDocumentId(parsedDocUri);
+                if (rootDocId == null || !rootDocId.equals(parsedTreeDocId)
+                        || workDocId == null || workDocId.isEmpty() || workDocId.equals(rootDocId)) {
+                    throw new IllegalArgumentException("「" + title + "」目录树归属校验失败，已禁止删除");
+                }
+                // 跨根防重叠校验：避免删除的目录包含其他已登记的根目录。
+                for (JSONObject otherRoot : rootMap.values()) {
+                    if (rootId.equals(otherRoot.optString("id"))) continue;
+                    Uri otherTree = Uri.parse(otherRoot.optString("treeUri", ""));
+                    if (treeAuthority.equals(otherTree.getAuthority())) {
+                        String otherRootDocId = DocumentsContract.getTreeDocumentId(otherTree);
+                        if (otherRootDocId != null && (otherRootDocId.equals(workDocId) || otherRootDocId.startsWith(workDocId + "/"))) {
+                            throw new IllegalArgumentException("「" + title + "」目录包含其他已登记根目录，已禁止删除");
+                        }
+                    }
+                }
+                Uri safeDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, workDocId);
+                try (Cursor cursor = resolver.query(
+                        safeDocUri,
+                        new String[] { DocumentsContract.Document.COLUMN_MIME_TYPE },
+                        null, null, null)) {
+                    if (cursor == null || !cursor.moveToFirst()
+                            || !DocumentsContract.Document.MIME_TYPE_DIR.equals(cursor.getString(0))) {
+                        throw new IllegalArgumentException("「" + title + "」目标不是有效的文件夹，已取消删除");
+                    }
+                }
+                validatedTargets.add(new JSONObject(w.toString()));
+                docUriByWorkId.put(wid, safeDocUri.toString());
+            }
+        }
+
+        List<String> deletedIds = new ArrayList<>();
+        JSONArray failures = new JSONArray();
+        for (JSONObject target : validatedTargets) {
+            String wid = target.optString("id");
+            String title = target.optString("title", "未命名作品");
+            try {
+                Uri safeDocUri = Uri.parse(docUriByWorkId.get(wid));
+                boolean ok = DocumentsContract.deleteDocument(resolver, safeDocUri);
+                if (!ok) throw new IOException("系统拒绝删除或文件已占用");
+                deletedIds.add(wid);
+            } catch (Exception err) {
+                String msg = err.getMessage();
+                failures.put(title + "：" + (msg == null || msg.isEmpty() ? "删除失败" : msg));
+            }
+        }
+
+        synchronized (stateLock) {
+            if (!deletedIds.isEmpty()) {
+                Set<String> deletedSet = new HashSet<>(deletedIds);
+                JSONArray works = state.optJSONArray("works");
+                JSONArray nextWorks = new JSONArray();
+                Set<String> validWorkIds = new HashSet<>();
+                List<JSONObject> removedWorks = new ArrayList<>();
+                Map<String, Integer> countByRoot = new HashMap<>();
+                if (works != null) {
+                    for (int i = 0; i < works.length(); i++) {
+                        JSONObject w = works.optJSONObject(i);
+                        if (w == null) continue;
+                        String wid = w.optString("id");
+                        if (deletedSet.contains(wid)) {
+                            removedWorks.add(w);
+                        } else {
+                            nextWorks.put(w);
+                            validWorkIds.add(wid);
+                            String rid = w.optString("rootId", "");
+                            countByRoot.put(rid, countByRoot.getOrDefault(rid, 0) + 1);
+                        }
+                    }
+                }
+                JSONArray ignored = ensureIgnoredWorksLocked();
+                JSONArray nextIgnored = new JSONArray();
+                for (int i = 0; i < ignored.length(); i++) {
+                    JSONObject item = ignored.optJSONObject(i);
+                    if (item != null && !deletedSet.contains(item.optString("id"))) {
+                        nextIgnored.put(item);
+                    }
+                }
+                JSONArray roots = state.optJSONArray("roots");
+                if (roots != null) {
+                    for (int i = 0; i < roots.length(); i++) {
+                        JSONObject r = roots.optJSONObject(i);
+                        if (r != null && r.optString("error", "").isEmpty()) {
+                            r.put("workCount", countByRoot.getOrDefault(r.optString("id", ""), 0));
+                        }
+                    }
+                }
+                state.put("works", nextWorks);
+                state.put("ignoredWorks", nextIgnored);
+                pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
+                bumpRevisionLocked();
+                saveStateLocked();
+            }
+            JSONArray deletedArr = new JSONArray();
+            for (String wid : deletedIds) deletedArr.put(wid);
+            return new JSONObject()
+                    .put("deletedIds", deletedArr)
+                    .put("failures", failures)
+                    .put("library", buildPublicLibraryLocked());
+        }
     }
 
     JSONObject rescanAll() throws Exception {
@@ -1256,11 +1491,13 @@ final class LocalLibraryStore {
         // Traverse tree iteratively storing files grouped by relative directory path.
         Map<String, List<ScannedFile>> filesByDir = new LinkedHashMap<>();
         Map<String, Long> dirMtimes = new HashMap<>();
+        Map<String, String> dirDocIds = new HashMap<>();
         List<String[]> queue = new ArrayList<>();
         Set<String> visitedDocIds = new HashSet<>();
         visitedDocIds.add(rootDocId);
         queue.add(new String[] { rootDocId, "" });
         dirMtimes.put("", System.currentTimeMillis());
+        dirDocIds.put("", rootDocId);
 
         String[] projection = {
                 DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -1301,6 +1538,7 @@ final class LocalLibraryStore {
                         if (depthOf(relPath) <= 24 && visitedDocIds.add(docId)) {
                             queue.add(new String[] { docId, relPath });
                             dirMtimes.put(relPath, mtime);
+                            dirDocIds.put(relPath, docId);
                         }
                     } else {
                         String ext = extensionOf(name);
@@ -1496,11 +1734,17 @@ final class LocalLibraryStore {
             String coverEntryId = chooseCoverEntryId(imageEntries);
             String modIso = latestMtime > 0 ? isoFromMs(latestMtime) : nowIso;
 
+            String workDocId = dirDocIds.get(workDir);
+            String workDocUri = (!workDir.isEmpty() && workDocId != null && !workDocId.isEmpty() && !workDocId.equals(rootDocId))
+                    ? DocumentsContract.buildDocumentUriUsingTree(treeUri, workDocId).toString()
+                    : "";
+
             JSONObject workObj = new JSONObject()
                     .put("id", workId)
                     .put("rootId", rootId)
                     .put("folderPath", workDir)
                     .put("folderName", folderDisplayName)
+                    .put("_workDocUri", workDocUri)
                     .put("title", parsedName.title)
                     .put("manualTitle", "")
                     .put("rjId", parsedName.rjId == null ? JSONObject.NULL : parsedName.rjId)
@@ -1771,13 +2015,23 @@ final class LocalLibraryStore {
         JSONArray playlists = ensurePlaylistsLocked();
         JSONArray ignoredWorks = ensureIgnoredWorksLocked();
         JSONArray roots = state.optJSONArray("roots");
-        if (roots == null) roots = new JSONArray();
+        JSONArray publicRoots = new JSONArray();
+        if (roots != null) {
+            for (int i = 0; i < roots.length(); i++) {
+                JSONObject r = roots.optJSONObject(i);
+                if (r == null) continue;
+                JSONObject copy = new JSONObject(r.toString());
+                String treeStr = copy.optString("treeUri", "");
+                copy.put("canWrite", !treeStr.isEmpty() && hasWritePermission(Uri.parse(treeStr)));
+                publicRoots.put(copy);
+            }
+        }
 
         return new JSONObject()
                 .put("revision", state.optLong("revision", 1L))
                 .put("works", publicWorks)
                 .put("playlists", new JSONArray(playlists.toString()))
-                .put("roots", new JSONArray(roots.toString()))
+                .put("roots", publicRoots)
                 .put("ignoredWorks", new JSONArray(ignoredWorks.toString()));
     }
 

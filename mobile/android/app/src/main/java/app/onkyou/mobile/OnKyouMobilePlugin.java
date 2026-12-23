@@ -1215,7 +1215,9 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void localPickRoot(PluginCall call) {
         try {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
             startActivityForResult(call, intent, "onPickRootResult");
         } catch (Exception err) {
             call.reject("无法打开文件夹选择器：" + err.getMessage());
@@ -1261,6 +1263,15 @@ public final class OnKyouMobilePlugin extends Plugin {
         io.execute(() -> {
             try {
                 call.resolve(toJsObject(localStore.restoreIgnoredWorks(workIds)));
+            } catch (Exception err) { call.reject(err.getMessage()); }
+        });
+    }
+
+    @PluginMethod public void localDeleteWorks(PluginCall call) {
+        List<String> workIds = stringListArg(call, "workIds");
+        io.execute(() -> {
+            try {
+                call.resolve(toJsObject(localStore.deleteWorks(workIds)));
             } catch (Exception err) { call.reject(err.getMessage()); }
         });
     }

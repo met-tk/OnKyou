@@ -852,6 +852,101 @@ class LibraryStore {
     return this.scanQueue;
   }
 
+  deleteWorks(workIdOrIds, options = {}) {
+    // 删除作品及其磁盘源文件：仅接受显式 trash（回收站）或 permanent（永久删除）。
+    const ids = normalizeWorkIdList(workIdOrIds);
+    const mode = options && typeof options === 'object' ? options.mode : null;
+    if (mode !== 'trash' && mode !== 'permanent') throw new Error('删除模式无效。');
+    const validateTarget = async work => {
+      const resolved = path.resolve(work.path);
+      if (path.parse(resolved).root === resolved) {
+        throw new Error(`「${work.title}」指向磁盘根目录，已禁止删除。`);
+      }
+      if (this.dataDir && within(resolved, this.dataDir)) {
+        throw new Error(`「${work.title}」目录包含应用数据目录，已禁止删除。`);
+      }
+      if (this.state.roots.some(item => canonical(item.path) === canonical(resolved))) {
+        throw new Error(`「${work.title}」直接位于音声库根目录，为保护目录结构已禁止删除。`);
+      }
+      if (this.state.roots.some(item => within(resolved, item.path))
+        || this.state.works.some(item => item.id !== work.id && within(resolved, item.path))
+        || (this.state.ignoredWorks || []).some(item => item.id.toLowerCase() !== work.id.toLowerCase() && within(resolved, item.path))) {
+        throw new Error(`「${work.title}」目录包含其他根目录、作品或已隐藏作品，已取消删除。`);
+      }
+      const sourceRoot = this.state.roots.find(item => item.id === work.rootId);
+      if (!sourceRoot || !within(sourceRoot.path, resolved) || canonical(sourceRoot.path) === canonical(resolved)) {
+        throw new Error(`「${work.title}」不在已登记的音声库子目录中，已取消删除。`);
+      }
+      await ensureDirectoryPlain(resolved);
+      const stat = await fsp.lstat(resolved);
+      if (!stat.isDirectory()) throw new Error(`「${work.title}」不是普通文件夹，已取消删除。`);
+      const realRoot = await fsp.realpath(sourceRoot.path);
+      const realTarget = await fsp.realpath(resolved);
+      if (!within(realRoot, realTarget) || canonical(realRoot) === canonical(realTarget)) {
+        throw new Error(`「${work.title}」实际路径超出已登记目录范围，已取消删除。`);
+      }
+      return resolved;
+    };
+    const runDelete = async () => {
+      if (this.readOnly) throw new Error('只读音声库不允许写入。');
+      if (mode === 'trash' && !this.trashItem) throw new Error('当前环境不支持移入系统回收站。');
+      const targets = [];
+      for (const id of ids) {
+        const work = this.state.works.find(item => item.id.toLowerCase() === id);
+        if (!work) throw new Error('选中的作品不在音声库中，请刷新后重试。');
+        await validateTarget(work);
+        targets.push(work);
+      }
+
+      const deletedIds = new Set();
+      const failures = [];
+      const now = new Date().toISOString();
+      for (const work of targets) {
+        try {
+          // trash 与 permanent 两个分支在执行前一刻均统一复检边界与真实路径，防范 TOCTOU 替换。
+          const resolved = await validateTarget(work);
+          if (mode === 'trash') {
+            await this.trashItem(resolved);
+          } else {
+            await fsp.rm(resolved, { recursive: true, force: false });
+          }
+          deletedIds.add(work.id);
+          this.entries.delete(work.id);
+        } catch (error) {
+          failures.push(`${work.title}：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      if (deletedIds.size) {
+        const deletedLower = new Set([...deletedIds].map(item => item.toLowerCase()));
+        this.state.works = this.state.works.filter(item => !deletedIds.has(item.id));
+        if (Array.isArray(this.state.ignoredWorks) && this.state.ignoredWorks.length) {
+          this.state.ignoredWorks = this.state.ignoredWorks.filter(item => !deletedLower.has(item.id.toLowerCase()));
+        }
+        if (this.state.settings.playback && deletedIds.has(this.state.settings.playback.workId)) {
+          this.state.settings.playback = null;
+        }
+        for (const playlist of this.state.playlists) {
+          const nextIds = playlist.workIds.filter(workId => !deletedIds.has(workId));
+          if (nextIds.length !== playlist.workIds.length) {
+            playlist.workIds = nextIds;
+            playlist.updatedAt = now;
+          }
+        }
+        this.state.scanId = crypto.randomUUID();
+        await this.persist();
+      }
+      return {
+        mode,
+        deletedIds: [...deletedIds],
+        failures,
+        library: this.getLibrary(),
+      };
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(runDelete);
+    return this.scanQueue;
+  }
+
   async _performRescan() {
     const previous = new Map(this.state.works.map(work => [work.id, work]));
     const ignoredItems = this.state.ignoredWorks || [];
@@ -1124,6 +1219,21 @@ class LibraryStore {
   }
 
   async pathToShow(id, relative = '') { return relative ? this.registeredPath(id, relative) : safePath(this.work(id).path); }
+
+  async ignoredPathToShow(id) {
+    if (typeof id !== 'string' || !WORK_ID_HEX_RE.test(id.trim())) throw new Error('作品索引无效。');
+    const norm = id.trim().toLowerCase();
+    const record = (this.state.ignoredWorks || []).find(item => item.id.toLowerCase() === norm);
+    if (!record) throw new Error('未找到对应的已隐藏作品。');
+    if (typeof record.path !== 'string' || !path.isAbsolute(record.path)) throw new Error('已隐藏作品路径无效。');
+    const resolved = path.resolve(record.path);
+    const owningRoot = this.state.roots.find(root => (record.rootId && root.id === record.rootId) || within(root.path, resolved));
+    if (!owningRoot || !within(owningRoot.path, resolved)) throw new Error('已隐藏作品不在已登记的音声库目录中。');
+    const realRoot = await fsp.realpath(owningRoot.path);
+    const realTarget = await fsp.realpath(resolved);
+    if (!within(realRoot, realTarget)) throw new Error('已隐藏作品实际路径超出已登记目录范围。');
+    return safePath(resolved);
+  }
 
   async setCover(id, source) {
     if (this.readOnly) throw new Error('只读音声库不允许写入。');

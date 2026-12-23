@@ -166,6 +166,8 @@ export interface SubtitleContent {
   cues: SubtitleCue[];
 }
 export interface IgnoredWork { id: string; path?: string; rootId?: string; title: string; rjId: string | null; removedAt: string }
+export type DeleteWorksMode = 'trash' | 'permanent';
+export interface DeleteWorksResult { mode: DeleteWorksMode; deletedIds: string[]; failures: string[]; library: Library }
 export interface Library { roots: LibraryRoot[]; works: Work[]; playlists: Playlist[]; ignoredWorks?: IgnoredWork[]; settings: Settings; warnings: string[] }
 export interface LanHost { name: string; address: string }
 export interface RemotePowerStatus {
@@ -303,6 +305,7 @@ export interface LibraryAPI {
   removeRoot(id: string): Promise<Library>;
   removeWorks?(workId: string | string[]): Promise<Library>;
   restoreIgnoredWorks?(workId: string | string[]): Promise<Library>;
+  deleteWorks?(workId: string | string[], options: { mode: DeleteWorksMode }): Promise<DeleteWorksResult>;
   createPlaylist(name: string): Promise<Library>;
   renamePlaylist(id: string, name: string): Promise<Library>;
   deletePlaylist(id: string): Promise<Library>;
@@ -329,6 +332,7 @@ export interface LibraryAPI {
   pickCover(id: string): Promise<Work | null>;
   saveSettings(patch: Partial<Settings>): Promise<Settings>;
   showInFolder(workId: string, relativePath?: string): Promise<void>;
+  showIgnoredInFolder?(workId: string): Promise<void>;
   openDLsite(rjId: string): Promise<void>;
   openCreatorProfile(): Promise<void>;
   onNavigate(callback: (direction: 'back' | 'forward') => void): () => void;

@@ -37,6 +37,7 @@ export interface LocalRoot {
   name: string;
   lastScannedAt?: string | null;
   workCount: number;
+  canWrite?: boolean;
   error?: string;
 }
 
@@ -46,6 +47,12 @@ export interface LocalSettings {
 }
 
 export interface MobilePlaylist { id: string; name: string; workIds: string[] }
+
+export interface DeleteWorksResponse {
+  deletedIds: string[];
+  failures: string[];
+  library: LibraryResponse;
+}
 
 export interface MobileIgnoredWork {
   id: string;
@@ -255,6 +262,7 @@ interface NativeApi {
   localRemoveRoot(options: { rootId: string }): Promise<LibraryResponse>;
   localRemoveWorks(options: { workIds: string[] }): Promise<LibraryResponse>;
   localRestoreIgnoredWorks(options: { workIds: string[] }): Promise<LibraryResponse>;
+  localDeleteWorks(options: { workIds: string[] }): Promise<DeleteWorksResponse>;
   localRescan(): Promise<LibraryResponse>;
   localGetEntries(options: { workId: string }): Promise<{ entries: MobileEntry[] }>;
   localGetText(options: { workId: string; entryId: string }): Promise<{ text: string }>;

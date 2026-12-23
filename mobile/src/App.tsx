@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownUp, ArrowLeft, ArrowRight, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
-  Clock3, Disc3, ExternalLink, FileText, FolderOpen, FolderPlus, Heart,
+  Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, FolderOpen, FolderPlus, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
   ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
   RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
@@ -399,7 +399,11 @@ function App() {
   const [renamingPlaylistValue, setRenamingPlaylistValue] = useState('');
   const [confirmDeleteDrawerPlaylistId, setConfirmDeleteDrawerPlaylistId] = useState<string | null>(null);
   const [confirmRemoveRootId, setConfirmRemoveRootId] = useState<string | null>(null);
-  const [confirmRemoveSelectedWorks, setConfirmRemoveSelectedWorks] = useState(false);
+  const [hiddenModalOpen, setHiddenModalOpen] = useState(false);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
+  const [deleteConfirmReady, setDeleteConfirmReady] = useState(false);
+  const deleteSubmitRef = useRef(false);
 
   // Work detail inline metadata editor
   const [workEditorOpen, setWorkEditorOpen] = useState(false);
@@ -1751,11 +1755,45 @@ function App() {
       }
       setSelectMode(false);
       setSelectedWorkIds(new Set());
-      setConfirmRemoveSelectedWorks(false);
-      showToast(`已移出 ${ids.length} 部作品索引（源文件已保留）`);
+      showToast(`已隐藏 ${ids.length} 部作品（源文件已保留，可在已隐藏列表中恢复）`);
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBulkDeleteWorks = async () => {
+    if (librarySource !== 'local' || selectedWorkIds.size === 0 || busy || deleteSubmitRef.current) return;
+    deleteSubmitRef.current = true;
+    const ids = [...selectedWorkIds];
+    setBusy(true);
+    try {
+      if (playback.source === 'local' && playback.workId && ids.includes(playback.workId) && playback.playing) {
+        await control('pause');
+      }
+      const result = await native.localDeleteWorks({ workIds: ids });
+      setLocalLibrary(result.library);
+      if (work && result.deletedIds.includes(work.id)) {
+        setWork(null);
+        setEntries([]);
+        setScreen('library');
+      }
+      setDeleteDialogOpen(false);
+      setConfirmPermanentDelete(false);
+      if (result.failures.length > 0) {
+        setError(`已删除 ${result.deletedIds.length} 部，${result.failures.length} 部失败：${result.failures[0]}`);
+      } else {
+        setSelectMode(false);
+        setSelectedWorkIds(new Set());
+        showToast(`已永久删除 ${result.deletedIds.length} 部作品及源文件`);
+      }
+    } catch (failure) {
+      setDeleteDialogOpen(false);
+      setConfirmPermanentDelete(false);
+      setError(errorMessage(failure));
+    } finally {
+      deleteSubmitRef.current = false;
       setBusy(false);
     }
   };
@@ -1766,7 +1804,7 @@ function App() {
     try {
       const nextLib = await native.localRestoreIgnoredWorks({ workIds: ids });
       setLocalLibrary(nextLib);
-      showToast(ids.length > 1 ? `已恢复 ${ids.length} 部作品索引` : '已恢复作品索引');
+      showToast(ids.length > 1 ? `已恢复 ${ids.length} 部已隐藏作品` : '已恢复显示作品');
     } catch (failure) {
       setError(errorMessage(failure));
     } finally {
@@ -2103,8 +2141,20 @@ function App() {
         ? `电脑将在 ${remoteShutdownRemainingSec} 秒后关机，点击管理`
         : '睡眠定时';
   useEffect(() => {
-    if (!selectMode || selectedWorkIds.size === 0) setConfirmRemoveSelectedWorks(false);
+    if (!selectMode || selectedWorkIds.size === 0) {
+      setDeleteDialogOpen(false);
+      setConfirmPermanentDelete(false);
+    }
   }, [selectMode, selectedWorkIds.size]);
+
+  useEffect(() => {
+    if (!deleteDialogOpen || !confirmPermanentDelete) {
+      setDeleteConfirmReady(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setDeleteConfirmReady(true), 350);
+    return () => window.clearTimeout(timer);
+  }, [deleteDialogOpen, confirmPermanentDelete]);
 
   const sortLabel = sortMode === 'added'
     ? '添加时间'
@@ -2510,7 +2560,7 @@ function App() {
                   <div key={root.id} className="root-card">
                     <div className="root-info">
                       <strong>{root.name}</strong>
-                      <small>{root.workCount} 部作品{root.error ? ` · ${root.error}` : ''}</small>
+                      <small>{root.workCount} 部作品{root.canWrite === false ? ' · 只读' : ''}{root.error ? ` · ${root.error}` : ''}</small>
                     </div>
                     {confirmRemoveRootId === root.id ? (
                       <div className="root-confirm-actions">
@@ -2531,14 +2581,14 @@ function App() {
               </div>
             )}
             {(localLibrary?.ignoredWorks?.length ?? 0) > 0 && (
-              <section className="ignored-works-section" aria-label="已移出索引的作品">
+              <section className="ignored-works-section" aria-label="已隐藏的作品">
                 <div className="ignored-works-head">
-                  <strong>已移出索引 ({localLibrary!.ignoredWorks!.length})</strong>
+                  <strong>已隐藏的作品 ({localLibrary!.ignoredWorks!.length})</strong>
                   {localLibrary!.ignoredWorks!.length > 1 && (
                     <button
                       type="button"
                       className="icon-chip-btn"
-                      aria-label="全部恢复作品索引"
+                      aria-label="全部恢复显示"
                       title="全部恢复"
                       disabled={busy}
                       onClick={() => void handleRestoreIgnoredWorks(localLibrary!.ignoredWorks!.map(item => item.id))}
@@ -2557,8 +2607,8 @@ function App() {
                       <button
                         type="button"
                         className="icon-chip-btn"
-                        aria-label={`恢复 ${item.title}`}
-                        title="恢复索引"
+                        aria-label={`恢复显示 ${item.title}`}
+                        title="恢复显示"
                         disabled={busy}
                         onClick={() => void handleRestoreIgnoredWorks([item.id])}
                       >
@@ -3087,21 +3137,21 @@ function App() {
           <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || busy || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds])}>
             <Sparkles size={19} />
           </button>
-          {librarySource === 'local' && (confirmRemoveSelectedWorks ? (
+          {librarySource === 'local' && (
             <>
-              <button type="button" className="multiselect-danger" aria-label="确认移出音声库（不删除源文件）" title="确认移出索引（保留源文件）" disabled={selectedWorkIds.size === 0 || busy} onClick={() => void handleBulkRemoveWorks()}>
-                <Check size={19} />
+              <button type="button" aria-label="隐藏所选作品（不删除源文件）" title="隐藏所选（不删除源文件）" disabled={selectedWorkIds.size === 0 || busy} onClick={() => void handleBulkRemoveWorks()}>
+                <EyeOff size={19} />
               </button>
-              <button type="button" aria-label="取消移出" title="取消移出" disabled={busy} onClick={() => setConfirmRemoveSelectedWorks(false)}>
-                <X size={19} />
+              <button type="button" className="multiselect-hidden-btn" aria-label={(localLibrary?.ignoredWorks?.length ?? 0) > 0 ? `浏览已隐藏的作品（${localLibrary!.ignoredWorks!.length}）` : '浏览已隐藏的作品'} title="浏览已隐藏" disabled={busy} onClick={() => setHiddenModalOpen(true)}>
+                <Eye size={19} />
+                {(localLibrary?.ignoredWorks?.length ?? 0) > 0 && <span className="multiselect-badge">{localLibrary!.ignoredWorks!.length}</span>}
+              </button>
+              <button type="button" className="multiselect-danger" aria-label="删除所选作品及源文件" title="删除源文件" disabled={selectedWorkIds.size === 0 || busy} onClick={() => { setConfirmPermanentDelete(false); setDeleteDialogOpen(true); }}>
+                <Trash2 size={19} />
               </button>
             </>
-          ) : (
-            <button type="button" className="multiselect-danger" aria-label="移出音声库（不删除源文件）" title="移出索引（不删除源文件）" disabled={selectedWorkIds.size === 0 || busy} onClick={() => setConfirmRemoveSelectedWorks(true)}>
-              <Trash2 size={19} />
-            </button>
-          ))}
-          <button type="button" aria-label="退出多选" title="取消" disabled={busy} onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); setConfirmRemoveSelectedWorks(false); }}>
+          )}
+          <button type="button" aria-label="退出多选" title="取消" disabled={busy} onClick={() => { setSelectMode(false); setSelectedWorkIds(new Set()); setDeleteDialogOpen(false); setConfirmPermanentDelete(false); }}>
             <X size={19} />
           </button>
         </div>
@@ -3141,6 +3191,92 @@ function App() {
           </button>
         </div>
       ))}
+
+      {hiddenModalOpen && librarySource === 'local' && (
+        <div className="modal-backdrop" onClick={() => { if (!busy) setHiddenModalOpen(false); }}>
+          <section className="mobile-dialog" role="dialog" aria-modal="true" aria-label="已隐藏的作品" onClick={e => e.stopPropagation()}>
+            <header className="mobile-dialog-head">
+              <div>
+                <h2>已隐藏的作品 ({localLibrary?.ignoredWorks?.length ?? 0})</h2>
+                <small>仅从列表隐藏，源文件始终保留</small>
+              </div>
+              <div className="root-confirm-actions">
+                {(localLibrary?.ignoredWorks?.length ?? 0) > 1 && (
+                  <button type="button" className="icon-chip-btn" aria-label="全部恢复显示" title="全部恢复" disabled={busy} onClick={() => void handleRestoreIgnoredWorks(localLibrary!.ignoredWorks!.map(item => item.id))}>
+                    <RotateCcw size={16} />
+                  </button>
+                )}
+                <button type="button" className="icon-chip-btn" aria-label="关闭" disabled={busy} onClick={() => setHiddenModalOpen(false)}>
+                  <X size={16} />
+                </button>
+              </div>
+            </header>
+            <div className="mobile-dialog-body">
+              {(localLibrary?.ignoredWorks?.length ?? 0) === 0 ? (
+                <p className="mobile-dialog-empty">当前没有被隐藏的作品。</p>
+              ) : (
+                <div className="roots-list">
+                  {localLibrary!.ignoredWorks!.map(item => (
+                    <div key={item.id} className="root-card">
+                      <div className="root-info">
+                        <strong>{item.title}</strong>
+                        <small>{item.rjId || '本地作品'}</small>
+                      </div>
+                      <button type="button" className="icon-chip-btn" aria-label={`恢复显示 ${item.title}`} title="恢复显示" disabled={busy} onClick={() => void handleRestoreIgnoredWorks([item.id])}>
+                        <RotateCcw size={16} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
+
+      {deleteDialogOpen && librarySource === 'local' && (
+        <div className="modal-backdrop" onClick={() => { if (!busy) { setDeleteDialogOpen(false); setConfirmPermanentDelete(false); } }}>
+          <section className="mobile-dialog" role="dialog" aria-modal="true" aria-label={confirmPermanentDelete ? '确认永久删除源文件' : '删除音声作品与源文件'} onClick={e => e.stopPropagation()}>
+            <header className="mobile-dialog-head">
+              <div>
+                <h2>{confirmPermanentDelete ? '确认永久删除' : `删除 ${selectedWorkIds.size} 部作品`}</h2>
+                <small>{confirmPermanentDelete ? 'Android 存储无回收站，删除后无法恢复' : '仅想收起条目可使用「隐藏」功能；直接删除会影响源文件'}</small>
+              </div>
+              <button type="button" className="icon-chip-btn" aria-label="关闭" disabled={busy} onClick={() => { setDeleteDialogOpen(false); setConfirmPermanentDelete(false); }}>
+                <X size={16} />
+              </button>
+            </header>
+            <div className="mobile-dialog-body">
+              <div className="roots-list">
+                {filteredWorks.filter(w => selectedWorkIds.has(w.id)).slice(0, 6).map(item => (
+                  <div key={item.id} className="root-card">
+                    <div className="root-info">
+                      <strong>{item.title}</strong>
+                      <small>{item.rjId || '本地作品'}</small>
+                    </div>
+                  </div>
+                ))}
+                {selectedWorkIds.size > 6 && (
+                  <p className="mobile-dialog-empty">其余 {selectedWorkIds.size - 6} 部作品…</p>
+                )}
+              </div>
+            </div>
+            <footer className="mobile-dialog-actions">
+              {confirmPermanentDelete ? (
+                <>
+                  <button type="button" className="dialog-btn danger-solid" disabled={busy || !deleteConfirmReady || selectedWorkIds.size === 0} onClick={() => void handleBulkDeleteWorks()}>确认永久删除</button>
+                  <button type="button" className="dialog-btn" disabled={busy} onClick={() => setConfirmPermanentDelete(false)}>返回</button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="dialog-btn" disabled={busy} onClick={() => { setDeleteDialogOpen(false); setConfirmPermanentDelete(false); }}>取消</button>
+                  <button type="button" className="dialog-btn danger-solid" disabled={busy || selectedWorkIds.size === 0} onClick={() => setConfirmPermanentDelete(true)}>永久删除源文件</button>
+                </>
+              )}
+            </footer>
+          </section>
+        </div>
+      )}
 
       {(screen === 'library' || screen === 'sources' || (screen === 'settings' && canReturnLibrary)) && !selectMode && (
         <nav className="bottom-nav" aria-label="主导航">

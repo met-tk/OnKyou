@@ -683,15 +683,27 @@ async function checkSeekLayout(selector) {
 
     await page.getByRole('button', { name: '多选', exact: true }).click();
     await page.locator('.card-select-hit').last().click();
-    await page.locator('.bulk-bar').getByRole('button', { name: '移出音声库（不删除源文件）', exact: true }).click();
-    await page.locator('.bulk-bar').getByRole('button', { name: '确认移出音声库（不删除源文件）', exact: true }).click();
-    await poll(() => page.locator('.work-card').count(), count => count === 1, 'work removed from index');
-    await page.locator('aside.sidebar').getByRole('button', { name: /本地文件夹/ }).click();
-    await page.locator('.ignored-work-row').waitFor({ state: 'visible' });
-    await page.locator('.ignored-work-row').getByRole('button', { name: /恢复/ }).click();
-    await poll(() => page.locator('.ignored-work-row').count(), count => count === 0, 'ignored work restored');
-    await page.locator('aside.sidebar').getByRole('button', { name: /全部作品/ }).click();
+    await page.locator('.bulk-bar').getByRole('button', { name: '隐藏所选作品（不删除源文件）', exact: true }).click();
+    await poll(() => page.locator('.work-card').count(), count => count === 1, 'work hidden from library');
+    await page.getByRole('button', { name: '多选', exact: true }).click();
+    await page.locator('.bulk-bar').getByRole('button', { name: /浏览已隐藏的作品/ }).click();
+    const hiddenDialog = page.getByRole('dialog', { name: '已隐藏的作品' });
+    await hiddenDialog.locator('.ignored-work-row').waitFor({ state: 'visible' });
+    await hiddenDialog.locator('.ignored-work-row').getByRole('button', { name: /恢复显示/ }).click();
+    await poll(() => hiddenDialog.locator('.ignored-work-row').count(), count => count === 0, 'hidden work restored from dialog');
+    await hiddenDialog.getByRole('button', { name: '关闭', exact: true }).click();
     await poll(() => page.locator('.work-card').count(), count => count === 2, 'both works back in library');
+
+    await page.locator('.card-select-hit').last().click();
+    await page.locator('.bulk-bar').getByRole('button', { name: '删除所选作品及源文件', exact: true }).click();
+    const deleteDialog = page.getByRole('dialog', { name: '删除音声作品与源文件' });
+    await deleteDialog.getByRole('button', { name: '移入系统回收站', exact: true }).waitFor({ state: 'visible' });
+    await deleteDialog.getByRole('button', { name: '永久删除源文件', exact: true }).click();
+    const permanentDialog = page.getByRole('dialog', { name: '确认永久删除源文件' });
+    await permanentDialog.getByRole('button', { name: '确认永久删除', exact: true }).waitFor({ state: 'visible' });
+    await permanentDialog.getByRole('button', { name: '返回', exact: true }).click();
+    await deleteDialog.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '完成多选', exact: true }).click();
   });
   let syncPort = 0;
   await check('single instance guard keeps exactly one main window across duplicate launches', async () => {

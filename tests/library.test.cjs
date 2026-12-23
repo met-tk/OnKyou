@@ -607,6 +607,68 @@ test('移出单个或批量作品仅移除索引、绝不删除源文件，且�
   assert.deepEqual(restoredAfter.works.map(w => w.rjId).sort(), ['RJ100001', 'RJ100002']);
 });
 
+test('deleteWorks 支持回收站与永久删除，严格拦截非法模式、根目录、嵌套父目录及符号链接', async t => {
+  const trashed = [];
+  const { root, write, store } = await fixture(t, {
+    trashItem: async target => {
+      trashed.push(target);
+      await fs.rm(target, { recursive: true, force: true });
+    },
+  });
+  await write('RJ200001/01.mp3', 'audio-trash');
+  await write('RJ200002/01.mp3', 'audio-perm');
+  await write('Parent/RJ200003/01.mp3', 'nested');
+  await write('Parent/direct.mp3', 'parent-direct');
+  await store.addRoot(root);
+  const lib = store.getLibrary();
+  const wTrash = lib.works.find(w => w.rjId === 'RJ200001');
+  const wPerm = lib.works.find(w => w.rjId === 'RJ200002');
+  const wParent = lib.works.find(w => path.basename(w.path) === 'Parent');
+
+  // 非法删除模式拒绝
+  await assert.rejects(() => Promise.resolve().then(() => store.deleteWorks(wTrash.id, {})), /删除模式无效/);
+  await assert.rejects(() => Promise.resolve().then(() => store.deleteWorks(wTrash.id, { mode: 'invalid' })), /删除模式无效/);
+
+  // 禁止删除包含子作品的父目录
+  await assert.rejects(store.deleteWorks(wParent.id, { mode: 'permanent' }), /包含其他根目录、作品或已隐藏作品/);
+
+  // 回收站模式删除
+  const withList = await store.createPlaylist('待删除');
+  await store.addWorkToPlaylist(withList.playlists[0].id, [wTrash.id, wPerm.id]);
+  await store.saveSettings({ playback: { workId: wTrash.id, trackPath: '01.mp3', currentTime: 5 } });
+  const trashRes = await store.deleteWorks(wTrash.id, { mode: 'trash' });
+  assert.deepEqual(trashRes.deletedIds, [wTrash.id]);
+  assert.deepEqual(trashRes.failures, []);
+  assert.equal(trashed.length, 1);
+  assert.equal(trashRes.library.settings.playback, null);
+  assert.deepEqual(trashRes.library.playlists[0].workIds, [wPerm.id]);
+  await assert.rejects(fs.access(wTrash.path));
+
+  // 永久删除模式直接移除磁盘文件夹
+  const permRes = await store.deleteWorks(wPerm.id, { mode: 'permanent' });
+  assert.deepEqual(permRes.deletedIds, [wPerm.id]);
+  assert.deepEqual(permRes.failures, []);
+  await assert.rejects(fs.access(wPerm.path));
+
+  // 单作品根目录禁止删除
+  const singleRoot = path.join(root, 'SingleRoot');
+  await fs.mkdir(singleRoot, { recursive: true });
+  await fs.writeFile(path.join(singleRoot, '01.mp3'), 'solo');
+  const soloFixture = await fixture(t, { trashItem: async target => { await fs.rm(target, { recursive: true, force: true }); } });
+  await soloFixture.write('01.mp3', 'solo');
+  const soloLib = await soloFixture.store.addRoot(soloFixture.root);
+  await assert.rejects(soloFixture.store.deleteWorks(soloLib.works[0].id, { mode: 'trash' }), /直接位于音声库根目录/);
+  await assert.rejects(soloFixture.store.deleteWorks(soloLib.works[0].id, { mode: 'permanent' }), /直接位于音声库根目录/);
+
+  // 隐藏作品定位仅允许已登记目录内合法作品，且包含已隐藏子作品的父目录禁止删除
+  const wNested = store.getLibrary().works.find(w => w.rjId === 'RJ200003');
+  await store.removeWorks(wNested.id);
+  await assert.rejects(store.deleteWorks(wParent.id, { mode: 'permanent' }), /已隐藏作品/);
+  const shown = await store.ignoredPathToShow(wNested.id);
+  assert.equal(path.resolve(shown), path.resolve(wNested.path));
+  await assert.rejects(store.ignoredPathToShow('../bad'), /作品索引无效/);
+});
+
 test('DLsite 同步失败保留真实超时与接口错误详情并写入诊断日志', async t => {
   const { directory, root, write, store } = await fixture(t, {
     fetch: async () => {

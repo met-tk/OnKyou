@@ -714,6 +714,7 @@ function startMainProcess() {
     handle('removeRoot', notifyDaemonAfter(id => library.removeRoot(id)));
     handle('removeWorks', notifyDaemonAfter(workIds => library.removeWorks(workIds)));
     handle('restoreIgnoredWorks', notifyDaemonAfter(workIds => library.restoreIgnoredWorks(workIds)));
+    handle('deleteWorks', notifyDaemonAfter((workIds, options) => library.deleteWorks(workIds, options)));
     handle('createPlaylist', notifyDaemonAfter(name => library.createPlaylist(name)));
     handle('renamePlaylist', notifyDaemonAfter((id, name) => library.renamePlaylist(id, name)));
     handle('deletePlaylist', notifyDaemonAfter(id => library.deletePlaylist(id)));
@@ -918,6 +919,7 @@ function startMainProcess() {
       lyricsWindow.setBounds({ x: clampedX, y: clampedY, width: Math.round(width), height: Math.round(height) });
     });
     handle('showInFolder', async (id, relative) => { const target = await library.pathToShow(id, relative); shell.showItemInFolder(target); });
+    handle('showIgnoredInFolder', async id => { const target = await library.ignoredPathToShow(id); shell.showItemInFolder(target); });
     handle('openDLsite', async id => { await shell.openExternal(dlsiteUrl(id)); });
     handle('openCreatorProfile', async () => { await shell.openExternal(CREATOR_URL); });
     handle('getUpdateState', () => updater.getState());
