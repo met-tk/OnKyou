@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDownUp, ArrowLeft, ArrowRight, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
-  Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, FolderOpen, FolderPlus, Heart,
+  ArrowDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUp, Calendar, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
+  Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, FolderOpen, FolderPlus, Hash, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
   ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
   RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
@@ -2156,21 +2156,18 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [deleteDialogOpen, confirmPermanentDelete]);
 
-  const sortLabel = sortMode === 'added'
-    ? '添加时间'
-    : sortMode === 'title'
-      ? '标题排序'
-      : sortMode === 'rj-asc'
-        ? 'RJ 号升序'
-        : sortMode === 'rj-desc'
-          ? 'RJ 号降序'
-          : sortMode === 'release-desc'
-            ? '发售日期降序'
-            : sortMode === 'release-asc'
-              ? '发售日期升序'
-              : sortMode === 'recent'
-                ? '最近收听'
-                : '列表顺序';
+  const SORT_META: Record<SortMode, { label: string; toast: string; direction: 'asc' | 'desc' | null }> = {
+    added: { label: '添加时间（降序）', toast: '排序：添加时间 · 降序 ↓（新到旧）', direction: 'desc' },
+    title: { label: '作品名称（升序）', toast: '排序：作品名称 · 升序 ↑（A→Z）', direction: 'asc' },
+    'rj-asc': { label: 'RJ 号（升序）', toast: '排序：RJ 号 · 升序 ↑', direction: 'asc' },
+    'rj-desc': { label: 'RJ 号（降序）', toast: '排序：RJ 号 · 降序 ↓', direction: 'desc' },
+    'release-desc': { label: '发售日期（降序）', toast: '排序：发售日期 · 降序 ↓', direction: 'desc' },
+    'release-asc': { label: '发售日期（升序）', toast: '排序：发售日期 · 升序 ↑', direction: 'asc' },
+    recent: { label: '最近收听（降序）', toast: '排序：最近收听 · 降序 ↓（最近优先）', direction: 'desc' },
+    playlist: { label: '列表顺序', toast: '排序：列表顺序', direction: null },
+  };
+  const sortMeta = SORT_META[sortMode];
+  const sortLabel = sortMeta.label;
   const queueItems = playback.queue ?? [];
 
   const cycleSort = () => {
@@ -2179,6 +2176,7 @@ function App() {
       : ['added', 'title', 'recent', 'rj-asc', 'rj-desc', 'release-desc', 'release-asc'];
     const next = order[(order.indexOf(sortMode) + 1) % order.length];
     setSortMode(next);
+    showToast(SORT_META[next].toast);
   };
 
   const toggleWorkSelection = (id: string) => {
@@ -2337,8 +2335,18 @@ function App() {
               ))}
             </div>
             <div className="library-icon-actions">
-              <button type="button" className="icon-chip-btn" aria-label={`切换排序：当前${sortLabel}`} title={`排序：${sortLabel}`} onClick={cycleSort}>
-                <ArrowDownUp size={17} />
+              <button type="button" className={`icon-chip-btn sort-chip-btn ${sortMode !== 'added' && sortMode !== 'playlist' ? 'has-custom-sort' : ''}`} aria-label={`切换排序：当前${sortLabel}`} title={`排序：${sortLabel}`} onClick={cycleSort}>
+                {sortMode === 'title' ? <ArrowDownAZ size={17} />
+                  : sortMode === 'recent' ? <Clock3 size={16} />
+                    : sortMode === 'rj-asc' || sortMode === 'rj-desc' ? <Hash size={16} />
+                      : sortMode === 'release-desc' || sortMode === 'release-asc' ? <Calendar size={16} />
+                        : sortMode === 'playlist' ? <ListOrdered size={17} />
+                          : <ArrowDownWideNarrow size={17} />}
+                {sortMeta.direction && sortMode !== 'added' && sortMode !== 'title' && (
+                  <span className="sort-dir-badge" aria-hidden="true">
+                    {sortMeta.direction === 'asc' ? <ArrowUp size={9} strokeWidth={2.75} /> : <ArrowDown size={9} strokeWidth={2.75} />}
+                  </span>
+                )}
               </button>
               {librarySource === 'local' && (
                 <>

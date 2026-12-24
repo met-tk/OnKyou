@@ -1,3 +1,15 @@
+# 音境 OnKyou 1.0.22
+
+## 重塑安卓端防拉伸开屏 Logo 与升级手机端排序提示
+
+- 替换 Android 端旧版纵向拉伸的开屏图片：移除全部 11 张固定宽高比的 `drawable*/splash.png` 及空目录，改用重新精绘的居中透明底矢量品牌徽标（严格镜像对称、7 根等宽等距心形声波条与厚实圆润耳罩包边，导出 `mdpi`～`xxxhdpi` 五档 `288dp` 基准图标并完整落入 Android 12+ `66.7%` 圆形裁切安全区）。
+- 重构安卓开屏主题配置：新增 `drawable/splash.xml`（深梅紫纯色底 `#1d1720` + `<bitmap android:gravity="center">` 居中显示，兼容 Android 7～11），更新 `values/styles.xml`（改用 `android:windowBackground` 取代拉伸的 `android:background`）并新增 `values-v31/styles.xml`（适配 Android 12+ `windowSplashScreenAnimatedIcon`），竖屏、横屏与任意长宽比下均不变形、不裁切。
+- 升级 Android 端排序按钮视觉与切换反馈：保持纯图案无文字按钮风格，图标随当前排序方式动态变化（`ArrowDownWideNarrow` / `ArrowDownAZ` / `Clock3` / `Hash` / `Calendar` / `ListOrdered`），并在最近收听、RJ 号、发售日期排序下于右下角叠加极简 `↑` / `↓` 方向角标；每次点击立即弹出轻提示明确显示当前排序方式与升降序方向（同时同步更新 `aria-label` 与 `title`）。
+
+## 升级说明
+
+Windows 安装版请退出音境后直接运行 OnKyou-1.0.22-setup-win-x64.exe 覆盖安装，请勿先卸载，以免清除本机收藏和设置。便携版请将新版 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名，可直接覆盖升级。可使用附件中的 SHA-256 清单核对三个安装包。
+
 # 音境 OnKyou 1.0.21
 
 ## 升级「已隐藏的作品」弹窗为封面预览画廊与详情视图

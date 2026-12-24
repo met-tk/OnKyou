@@ -396,6 +396,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .icon-chip-btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 .icon-chip-btn.danger { background: var(--error-bg); border-color: var(--error-border); color: var(--error-text); }
 .icon-chip-btn.wide { width: 44px; height: 40px; }
+.sort-chip-btn { position: relative; }
+.sort-chip-btn.has-custom-sort { border-color: var(--accent); color: var(--accent); }
+.sort-dir-badge { position: absolute; right: 2px; bottom: 2px; width: 13px; height: 13px; border-radius: 999px; display: grid; place-items: center; background: var(--accent); color: var(--accent-ink); border: 1.5px solid var(--raised); line-height: 0; pointer-events: none; }
 .icon-pill-action { display: grid; place-items: center; width: 48px; height: 48px; border: 0; border-radius: 50%; background: var(--accent); color: var(--accent-ink); box-shadow: 0 8px 18px var(--shadow); }
 .batch-banner { margin: 0 20px 16px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel); font-size: 12px; color: var(--text); }
 .batch-banner.has-failures { background: var(--error-bg); border-color: var(--error-border); color: var(--error-text); }

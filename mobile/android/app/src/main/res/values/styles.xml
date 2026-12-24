@@ -2,6 +2,7 @@
 <resources>
 
     <color name="action_mode_bg">#251d29</color>
+    <color name="splash_bg">#1d1720</color>
 
     <!-- Base application theme. -->
     <style name="AppTheme" parent="Theme.AppCompat.Light.DarkActionBar">
@@ -17,17 +18,17 @@
         <item name="windowActionModeOverlay">true</item>
         <item name="android:actionModeBackground">@color/action_mode_bg</item>
         <item name="actionModeBackground">@color/action_mode_bg</item>
-        <item name="android:windowBackground">#1d1720</item>
-        <item name="android:statusBarColor">#1d1720</item>
+        <item name="android:windowBackground">@color/splash_bg</item>
+        <item name="android:statusBarColor">@color/splash_bg</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
 
-
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
-        <item name="android:background">@drawable/splash</item>
-        <item name="windowSplashScreenBackground">#1d1720</item>
+        <item name="android:windowBackground">@drawable/splash</item>
+        <item name="windowSplashScreenBackground">@color/splash_bg</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/splash_logo</item>
         <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
-        <item name="android:statusBarColor">#1d1720</item>
+        <item name="android:statusBarColor">@color/splash_bg</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
 </resources>
