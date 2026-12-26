@@ -24,7 +24,8 @@ const TINY_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAf
 const LONG_TITLE = '01_这是一个非常长非常长用于验证移动端播放器主标题与迷你播放器自动滚动显示完整内容的测试音轨标题_Extended_Mix';
 const work = {
   id: workId, title: '测试音声', rjId: 'RJ123456', circle: '测试社团', cvs: ['声优甲', '声优乙'],
-  tags: ['ASMR', '睡眠'], description: '', coverUrl: null, audioCount: 1, videoCount: 1,
+  tags: ['ASMR', '睡眠', '耳语', '治愈', '双声道'], releaseDate: '2026-01-15', ageCategory: '全年龄',
+  description: '用于验证紧凑模式隐藏简介的作品介绍文本', coverUrl: null, audioCount: 1, videoCount: 1,
   formats: ['WAV', 'MP4'], addedAt: '2026-01-01T00:00:00Z', modifiedAt: '2026-01-01T00:00:00Z', favorite: false,
 };
 const fixture = {
@@ -208,7 +209,7 @@ async function ready() {
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), '关闭播放列表', 'drawer must receive focus');
       assert.equal(await page.locator('.library-screen').evaluate(element => element.inert), true, 'background must be inert while drawer is open');
       await page.screenshot({ path: path.join(output, `mobile-playlists-${width}.png`) });
-      await page.getByRole('dialog', { name: '播放列表' }).getByRole('button', { name: /深夜收藏/ }).click();
+      await page.getByRole('dialog', { name: '播放列表' }).locator('.playlist-item').filter({ hasText: '深夜收藏' }).click();
       await page.getByRole('heading', { name: '深夜收藏', exact: true }).waitFor();
       assert.equal(await page.locator('.work-card').count(), 1);
       assert.equal(await page.locator('.library-screen').evaluate(element => element.inert), false, 'drawer close must restore background focusability');
@@ -275,12 +276,201 @@ async function ready() {
       assert.equal(await page.locator('.work-grid').getAttribute('data-columns'), '1', '1-column layout must persist');
       await page.getByRole('button', { name: '设置', exact: true }).last().click();
       await page.getByRole('group', { name: '音声库视图' }).getByRole('button', { name: '双栏', exact: true }).click();
+      const workLayoutGroup = page.getByRole('group', { name: '作品详情布局' });
+      assert.equal(await workLayoutGroup.getByRole('button', { name: '经典', exact: true }).getAttribute('aria-pressed'), 'true', 'work detail layout must default to classic (collapse disabled)');
       await page.getByRole('button', { name: '音声库', exact: true }).last().click();
       assert.equal(await page.locator('.work-grid').getAttribute('data-columns'), '2', '2-column layout must restore');
       await page.locator('.work-card').first().click();
       await page.getByRole('button', { name: '按社团筛选：测试社团' }).waitFor({ state: 'visible' });
       await page.getByRole('button', { name: '按声优筛选：声优甲' }).waitFor({ state: 'visible' });
-      await page.getByRole('button', { name: '#ASMR' }).click();
+      assert.equal(await page.locator('.work-compact-dock').count(), 0, 'classic mode must not render collapse dock');
+      assert.equal(await page.locator('.work-desc').count(), 1, 'classic mode must show description');
+      if (width === 390) await page.screenshot({ path: path.join(output, 'mobile-work-classic-390.png') });
+      await page.getByRole('button', { name: '返回音声库' }).click();
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('group', { name: '作品详情布局' }).getByRole('button', { name: '紧凑', exact: true }).click();
+      await page.getByRole('button', { name: '音声库', exact: true }).last().click();
+      await page.locator('.work-card').first().click();
+      await page.locator('.work-compact-hero').waitFor({ state: 'visible' });
+      assert.equal(await page.locator('.work-compact-dock').count(), 0, 'compact mode must not mount fixed dock');
+      assert.equal(await page.locator('.work-desc').count(), 0, 'compact mode must hide work description');
+      assert.equal(await page.locator('.work-subbar-code').textContent(), 'RJ123456', 'compact mode subbar must show RJ id');
+      assert.equal(await page.locator('.work-subbar-play').count(), 0, 'compact mode subbar must not show play button');
+      const compactCheck = await page.evaluate(async () => {
+        const spacer = document.createElement('div');
+        spacer.id = 'compact-scroll-spacer';
+        spacer.style.height = '1000px';
+        document.querySelector('.track-section').append(spacer);
+        window.scrollTo(0, 0);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const hero = document.querySelector('.work-compact-hero');
+        const cover = document.querySelector('.ref-compact-cover-wrap')?.getBoundingClientRect();
+        const rjBadge = document.querySelector('.cover-badge-rj')?.textContent || '';
+        const dateBadge = document.querySelector('.cover-badge-date')?.textContent || '';
+        const trackFontSize = parseFloat(getComputedStyle(document.querySelector('.folder-row')).fontSize);
+        const pills = [...hero.querySelectorAll('.ref-pill')];
+        const heroRect = hero.getBoundingClientRect();
+        const clipped = pills.filter(n => { const r = n.getBoundingClientRect(); return r.left < heroRect.left - 1 || r.right > heroRect.right + 1; }).map(n => n.textContent || '');
+        const tagCount = hero.querySelectorAll('.ref-pill.is-tag').length;
+        const circleCount = hero.querySelectorAll('.ref-pill.is-circle').length;
+        const cvCount = hero.querySelectorAll('.ref-pill.is-cv').length;
+        window.scrollTo(0, 260);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const scrolledTop = hero.getBoundingClientRect().top;
+        window.scrollTo(0, 0);
+        document.querySelector('#compact-scroll-spacer')?.remove();
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          coverW: cover?.width ?? 0,
+          coverH: cover?.height ?? 0,
+          rjBadge, dateBadge, trackFontSize, clipped, tagCount, circleCount, cvCount, scrolledTop,
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      const expectedRefSize = width <= 340 ? 82 : 96;
+      assert(Math.abs(compactCheck.coverW - expectedRefSize) <= 1 && Math.abs(compactCheck.coverH - expectedRefSize) <= 1, `compact cover size invalid (${compactCheck.coverW}x${compactCheck.coverH})`);
+      assert.equal(compactCheck.rjBadge, 'RJ123456', 'compact cover must show RJ badge');
+      assert.equal(compactCheck.dateBadge, '2026-01-15', 'compact cover must show release date badge');
+      assert(compactCheck.trackFontSize >= 14.5, `track/folder font size must be enlarged (${compactCheck.trackFontSize})`);
+      assert.equal(compactCheck.tagCount, 5, 'compact mode must show all 5 tags');
+      assert.equal(compactCheck.circleCount, 1, 'compact mode must show circle pill');
+      assert.equal(compactCheck.cvCount, 2, 'compact mode must show all CV pills');
+      assert.deepEqual(compactCheck.clipped, [], `compact pills clipped: ${compactCheck.clipped.join(', ')}`);
+      assert(compactCheck.scrolledTop < 0, `compact hero must scroll away instead of staying fixed (${compactCheck.scrolledTop})`);
+      assert(compactCheck.overflow <= 1, `compact mode overflows at ${width}px`);
+      if (width === 390 || width === 320) await page.screenshot({ path: path.join(output, `mobile-work-compact-${width}.png`) });
+      await page.getByRole('button', { name: '返回音声库' }).click();
+      await page.getByRole('button', { name: '设置', exact: true }).last().click();
+      await page.getByRole('group', { name: '作品详情布局' }).getByRole('button', { name: '折叠悬停', exact: true }).click();
+      await page.getByRole('button', { name: '音声库', exact: true }).last().click();
+      await page.locator('.work-card').first().click();
+      await page.getByRole('button', { name: '按社团筛选：测试社团' }).waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: '按声优筛选：声优甲' }).waitFor({ state: 'visible' });
+      await page.evaluate(async () => {
+        const spacer = document.createElement('div');
+        spacer.id = 'work-collapse-spacer';
+        spacer.style.height = '1400px';
+        document.querySelector('.track-section').append(spacer);
+        window.scrollTo(0, 0);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const expandedState = await page.locator('.work-screen').evaluate(el => ({
+        docked: el.dataset.docked,
+        heroOpacity: Number(getComputedStyle(el.querySelector('.work-hero-collapse-group')).opacity),
+        actionBarVisible: Boolean(el.querySelector('.work-action-bar')),
+      }));
+      assert.equal(expandedState.docked, 'false', 'work header must start expanded');
+      assert.equal(expandedState.heroOpacity, 1, 'hero collapse group must start opaque');
+      assert.equal(expandedState.actionBarVisible, true, '1.0.22 work action bar must remain visible');
+      await page.evaluate(async () => {
+        window.scrollTo(0, 140);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const midState = await page.evaluate(() => {
+        const motion = document.querySelector('.hero-cover-motion');
+        const transform = motion?.style.transform || '';
+        const scaleMatch = /scale\(([-0-9.]+)\)/.exec(transform);
+        const txMatch = /translate3d\(([-0-9.]+)px/.exec(transform);
+        return {
+          scale: scaleMatch ? Number(scaleMatch[1]) : 1,
+          tx: txMatch ? Number(txMatch[1]) : 0,
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      assert(midState.scale > 0.2 && midState.scale < 0.95, `cover must scale smoothly during scroll (${midState.scale})`);
+      assert(midState.tx < 0, `cover must translate left toward dock slot (${midState.tx})`);
+      assert(midState.overflow <= 1, `collapsing work header overflows at ${width}px`);
+      if (width === 390) await page.screenshot({ path: path.join(output, 'mobile-work-collapsing-390.png') });
+      await page.evaluate(async () => {
+        window.scrollTo(0, 520);
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const dockedCheck = await page.evaluate(() => {
+        const el = document.querySelector('.work-screen');
+        const subbar = document.querySelector('.work-subbar').getBoundingClientRect();
+        const dockEl = document.querySelector('.work-compact-dock');
+        const dock = dockEl.getBoundingClientRect();
+        const dockBg = document.querySelector('.work-dock-bg');
+        const dockBgStyle = dockBg ? getComputedStyle(dockBg) : null;
+        const dockCover = document.querySelector('.work-compact-cover').getBoundingClientRect();
+        const subbarPlayCount = document.querySelectorAll('.work-subbar-play').length;
+        const expandBtn = document.querySelector('.work-subbar-expand')?.getBoundingClientRect();
+        const actionBtnCount = document.querySelectorAll('.work-subbar-action').length;
+        const chipEls = [...dockEl.querySelectorAll('.ref-pill')];
+        const clippedChips = chipEls
+          .filter(node => {
+            const r = node.getBoundingClientRect();
+            return r.left < dock.left - 1 || r.right > dock.right + 1;
+          })
+          .map(node => node.textContent || '');
+        return {
+          docked: el.dataset.docked,
+          interactive: el.dataset.dockInteractive,
+          subbarY: subbar.y,
+          subbarBottom: subbar.y + subbar.height,
+          dockY: dock.y,
+          dockH: dock.height,
+          backdropFilter: dockBgStyle?.backdropFilter || 'none',
+          coverW: dockCover.width,
+          coverH: dockCover.height,
+          rjBadge: dockEl.querySelector('.cover-badge-rj')?.textContent || '',
+          dateBadge: dockEl.querySelector('.cover-badge-date')?.textContent || '',
+          title: dockEl.querySelector('.ref-compact-title')?.textContent || '',
+          tagCount: dockEl.querySelectorAll('.ref-pill.is-tag').length,
+          ageText: dockEl.querySelector('.ref-pill.is-age')?.textContent || '',
+          circleText: dockEl.querySelector('.ref-pill.is-circle')?.textContent || '',
+          cvCount: dockEl.querySelectorAll('.ref-pill.is-cv').length,
+          clippedChips,
+          subbarPlayCount,
+          actionBtnCount,
+          expandW: expandBtn?.width ?? 0,
+          expandH: expandBtn?.height ?? 0,
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      });
+      assert.equal(dockedCheck.docked, 'true', 'work header must dock after scrolling down');
+      assert.equal(dockedCheck.interactive, 'true', 'compact dock must become interactive when docked');
+      assert(dockedCheck.subbarY >= -1 && dockedCheck.subbarY <= 2, `subbar must stick at top (${dockedCheck.subbarY})`);
+      assert(Math.abs(dockedCheck.dockY - dockedCheck.subbarBottom) <= 2, 'compact dock must align flush under subbar');
+      assert(dockedCheck.dockH >= 120, `expanded dock card must be >= 120px tall (${dockedCheck.dockH})`);
+      assert.equal(dockedCheck.backdropFilter, 'none', 'dock background must avoid expensive backdrop-filter blur');
+      assert(Math.abs(dockedCheck.coverW - expectedRefSize) <= 1 && Math.abs(dockedCheck.coverH - expectedRefSize) <= 1, `dock cover size invalid (${dockedCheck.coverW}x${dockedCheck.coverH})`);
+      assert.equal(dockedCheck.rjBadge, 'RJ123456', 'dock cover must show RJ badge');
+      assert.equal(dockedCheck.dateBadge, '2026-01-15', 'dock cover must show release date badge');
+      assert(dockedCheck.title.includes('测试音声'), 'compact dock title must show work title');
+      assert.equal(dockedCheck.tagCount, 5, 'all 5 tags must render in dock');
+      assert.equal(dockedCheck.ageText, '全年龄', 'age pill must render in dock');
+      assert.equal(dockedCheck.circleText, '测试社团', 'circle pill must render in dock');
+      assert.equal(dockedCheck.cvCount, 2, 'all 2 CV pills must render in dock');
+      assert.deepEqual(dockedCheck.clippedChips, [], `dock pills must wrap cleanly without horizontal clipping: ${dockedCheck.clippedChips.join(', ')}`);
+      assert.equal(dockedCheck.subbarPlayCount, 0, 'subbar must not show duplicate play button when docked');
+      assert(dockedCheck.actionBtnCount >= 1, 'subbar must retain non-duplicate action buttons');
+      assert(dockedCheck.expandW >= 32 && dockedCheck.expandH >= 32, 'subbar expand button size invalid');
+      assert(dockedCheck.overflow <= 1, `docked work header overflows at ${width}px`);
+      if (width === 390 || width === 320) await page.screenshot({ path: path.join(output, `mobile-work-docked-${width}.png`) });
+      await page.locator('.work-subbar-expand').click();
+      await page.waitForFunction(() => window.scrollY <= 1, undefined, { timeout: 5000 });
+      await page.evaluate(async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const restoredState = await page.locator('.work-screen').evaluate(el => {
+        const motion = el.querySelector('.hero-cover-motion');
+        const transform = motion?.style.transform || '';
+        const scaleMatch = /scale\(([-0-9.]+)\)/.exec(transform);
+        const txMatch = /translate3d\(([-0-9.]+)px/.exec(transform);
+        return {
+          docked: el.dataset.docked,
+          scale: scaleMatch ? Number(scaleMatch[1]) : 1,
+          tx: txMatch ? Number(txMatch[1]) : 0,
+          groupOpacity: Number(getComputedStyle(el.querySelector('.work-hero-collapse-group')).opacity),
+        };
+      });
+      assert.equal(restoredState.docked, 'false', 'work header must restore expanded state');
+      assert.equal(restoredState.scale, 1, 'cover scale must return to 1');
+      assert.equal(restoredState.tx, 0, 'cover tx must return to 0');
+      assert.equal(restoredState.groupOpacity, 1, 'hero collapse group opacity must return to 1');
+      await page.evaluate(() => { document.querySelector('#work-collapse-spacer')?.remove(); window.scrollTo(0, 0); });
+      await page.locator('.work-tags button').filter({ hasText: '#ASMR' }).click();
       assert.equal(await page.locator('.work-card').count(), 1, 'tag filter must keep only exact matches');
       await page.screenshot({ path: path.join(output, `mobile-filter-${width}.png`) });
       await page.locator('.mini-player .marquee-box.is-scrolling').waitFor({ state: 'visible' });
@@ -341,6 +531,31 @@ async function ready() {
       await track.waitFor({ state: 'visible' });
       assert.match(await track.getAttribute('class'), /active/, 'current track must remain highlighted');
       assert.equal(await page.locator('.folder-row[aria-expanded="true"]').count(), 2, 'both parent folders must expand');
+      await page.waitForTimeout(450);
+      await page.evaluate(async () => {
+        await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      });
+      const locateCheck = await page.evaluate(id => {
+        const el = document.querySelector('.work-screen');
+        const target = document.querySelector(`[data-entry-id="${id}"]`);
+        const subbar = document.querySelector('.work-subbar')?.getBoundingClientRect();
+        const dock = document.querySelector('.work-compact-dock')?.getBoundingClientRect();
+        const mini = document.querySelector('.mini-player')?.getBoundingClientRect();
+        const box = target?.getBoundingClientRect();
+        const dockActive = el?.dataset.dockInteractive === 'true' || el?.dataset.docked === 'true';
+        const obstructedTop = dockActive && dock ? dock.bottom : (subbar?.bottom ?? 0);
+        const miniTop = mini ? mini.top : window.innerHeight;
+        return {
+          found: Boolean(box),
+          top: box?.top ?? 0,
+          bottom: box?.bottom ?? 0,
+          obstructedTop,
+          miniTop,
+        };
+      }, trackId);
+      assert(locateCheck.found, 'located track must exist');
+      assert(locateCheck.top >= locateCheck.obstructedTop - 2, `located track obscured by top chrome (${locateCheck.top} < ${locateCheck.obstructedTop})`);
+      assert(locateCheck.bottom <= locateCheck.miniTop + 2, `located track obscured by mini player (${locateCheck.bottom} > ${locateCheck.miniTop})`);
       await page.screenshot({ path: path.join(output, `mobile-located-track-${width}.png`) });
       await page.locator('.video-row').click();
       assert.equal(await page.evaluate(() => window.__videoOpened), `/v1/works/${workId}/videos/${videoId}`);

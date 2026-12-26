@@ -22,6 +22,7 @@ import SleepSheet, { formatSleepClock } from './SleepSheet';
 import SubtitleView from './SubtitleView';
 import TextPreviewModal from './TextPreviewModal';
 import UpdateSheet, { UpdateSettings } from './UpdateSheet';
+import WorkDetailHeader, { type WorkDetailMode } from './WorkDetailHeader';
 import { isUpdating, updateError } from '../../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../../shared/recentSearches';
 import { scoreWorkSearch, tokenizeSearchQuery } from '../../shared/search';
@@ -87,6 +88,12 @@ function readColumns(): GridColumns {
 
 function readViewMode(): ViewMode {
   return readStorage('onkyou.mobile.viewMode') === 'list' ? 'list' : 'grid';
+}
+
+function readWorkDetailMode(): WorkDetailMode {
+  const stored = readStorage('onkyou.mobile.workDetailMode');
+  if (stored === 'collapse' || stored === 'compact') return stored;
+  return 'classic';
 }
 
 function readSource(): LibrarySource | null {
@@ -326,6 +333,7 @@ function App() {
   const [speed, setSpeed] = useState(readSpeed);
   const [columns, setColumns] = useState<GridColumns>(readColumns);
   const [viewMode, setViewMode] = useState<ViewMode>(readViewMode);
+  const [workDetailMode, setWorkDetailMode] = useState<WorkDetailMode>(readWorkDetailMode);
   const [seekPosition, setSeekPosition] = useState<number | null>(null);
   const [online, setOnline] = useState(false);
   const [focusEntryId, setFocusEntryId] = useState<string | null>(null);
@@ -420,6 +428,7 @@ function App() {
   const playlistTrigger = useRef<HTMLButtonElement>(null);
   const playlistDrawer = useRef<HTMLElement>(null);
   const playlistClose = useRef<HTMLButtonElement>(null);
+  const workScreenRef = useRef<HTMLElement>(null);
   const filterReturn = useRef<{ screen: 'work' | 'player'; work: MobileWork | null; entries: MobileEntry[]; expanded: Set<string>; playerReturnScreen: 'library' | 'work' } | null>(null);
   const subtitleListCache = useRef<Map<string, MobileSubtitleOption[]>>(new Map());
   const subtitleContentCache = useRef<Map<string, SubtitleContentResponse>>(new Map());
@@ -456,6 +465,10 @@ function App() {
   useEffect(() => {
     try { localStorage.setItem('onkyou.mobile.viewMode', viewMode); } catch {}
   }, [viewMode]);
+
+  useEffect(() => {
+    try { localStorage.setItem('onkyou.mobile.workDetailMode', workDetailMode); } catch {}
+  }, [workDetailMode]);
 
   useEffect(() => {
     try { localStorage.setItem('onkyou.mobile.source', librarySource); } catch {}
@@ -1175,6 +1188,7 @@ function App() {
       setExpanded(new Set());
       setFocusEntryId(null);
       setScreen('work');
+      window.scrollTo(0, 0);
     }
     try {
       const response = await fetchWorkEntries(src, selected.id);
@@ -1213,9 +1227,31 @@ function App() {
 
   useEffect(() => {
     if (screen !== 'work' || !focusEntryId) return;
-    const target = [...document.querySelectorAll<HTMLElement>('[data-entry-id]')]
-      .find(element => element.dataset.entryId === focusEntryId);
-    if (target) { target.scrollIntoView({ block: 'center', behavior: 'smooth' }); setFocusEntryId(null); }
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        const target = [...document.querySelectorAll<HTMLElement>('[data-entry-id]')]
+          .find(element => element.dataset.entryId === focusEntryId);
+        if (!target) return;
+        const subbar = document.querySelector<HTMLElement>('.work-subbar');
+        const dock = document.querySelector<HTMLElement>('.work-compact-dock');
+        const mini = document.querySelector<HTMLElement>('.mini-player');
+        const topSafe = (subbar?.getBoundingClientRect().height ?? 59) + (dock?.getBoundingClientRect().height ?? 0) + 12;
+        const bottomSafe = (mini?.getBoundingClientRect().height ?? 0) + 20;
+        const rect = target.getBoundingClientRect();
+        const visibleH = Math.max(120, window.innerHeight - topSafe - bottomSafe);
+        const targetCenterDoc = rect.top + window.scrollY + rect.height / 2;
+        const desiredTop = Math.max(0, Math.round(targetCenterDoc - topSafe - visibleH / 2));
+        const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        window.scrollTo({ top: desiredTop, behavior: reduced ? 'auto' : 'smooth' });
+        setFocusEntryId(null);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
   }, [screen, entries, expanded, focusEntryId]);
 
   const viewCurrentWork = async () => {
@@ -1946,8 +1982,8 @@ function App() {
   const renderTree = (parent = '', depth = 0): React.ReactNode => entries.filter(entry => entry.parent === parent).map(entry => {
     if (entry.type === 'folder') return (
       <div key={entry.id} className="folder-group">
-        <button className="folder-row" style={{ paddingLeft: `${16 + depth * 15}px` }} onClick={() => toggleFolder(entry.path)} aria-expanded={expanded.has(entry.path)}>
-          {expanded.has(entry.path) ? <ChevronDown size={17} /> : <ChevronRight size={17} />}
+        <button className="folder-row" style={{ paddingLeft: `${12 + depth * 12}px` }} onClick={() => toggleFolder(entry.path)} aria-expanded={expanded.has(entry.path)}>
+          {expanded.has(entry.path) ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
           <span className="folder-spine" /><span className="folder-name">{entry.name}</span>
         </button>
         {expanded.has(entry.path) && <div className="folder-children">{renderTree(entry.path, depth + 1)}</div>}
@@ -1958,8 +1994,8 @@ function App() {
       const active = current && playback.video;
       return (
         <button key={entry.id} data-entry-id={entry.id} className={`track-row video-row${active ? ' active' : ''}`} aria-current={active || undefined}
-          style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => active ? control('showVideo') : openVideo(entry)}>
-          <span className="track-icon"><Video size={17} /></span>
+          style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => active ? control('showVideo') : openVideo(entry)}>
+          <span className="track-icon"><Video size={18} /></span>
           <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
           <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'VIDEO'}</span>
         </button>
@@ -1968,8 +2004,8 @@ function App() {
     if (entry.type === 'image' && entry.url) {
       const imageIndex = imageEntries.findIndex(item => item.id === entry.id);
       return (
-        <button key={entry.id} data-entry-id={entry.id} className="track-row image-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}>
-          <span className="track-icon"><ImageIcon size={17} /></span>
+        <button key={entry.id} data-entry-id={entry.id} className="track-row image-row" style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}>
+          <span className="track-icon"><ImageIcon size={18} /></span>
           <span className="track-name">{entry.name}</span>
           <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'IMG'}</span>
         </button>
@@ -1977,8 +2013,8 @@ function App() {
     }
     if (entry.type === 'text' && librarySource === 'local') {
       return (
-        <button key={entry.id} className="track-row text-row" style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => setTextPreviewEntry(entry)}>
-          <span className="track-icon"><FileText size={16} /></span>
+        <button key={entry.id} className="track-row text-row" style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => setTextPreviewEntry(entry)}>
+          <span className="track-icon"><FileText size={17} /></span>
           <span className="track-name">{entry.name}</span>
           <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'TXT'}</span>
         </button>
@@ -1986,8 +2022,8 @@ function App() {
     }
     if (entry.type !== 'audio') return null;
     if (entry.extension.toLowerCase() === '.wma') return (
-      <div key={entry.id} className="track-row unsupported" style={{ paddingLeft: `${19 + depth * 16}px` }}>
-        <span className="track-icon"><Music2 size={16} /></span>
+      <div key={entry.id} className="track-row unsupported" style={{ paddingLeft: `${14 + depth * 12}px` }}>
+        <span className="track-icon"><Music2 size={18} /></span>
         <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
         <span className="track-extension">WMA</span>
       </div>
@@ -1995,8 +2031,8 @@ function App() {
     const active = current && !playback.video;
     const trackTitle = entry.name.replace(/\.[^.]+$/, '');
     return (
-      <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${19 + depth * 16}px` }} onClick={() => playTrack(entry)}>
-        <span className="track-icon">{active && playback.playing ? <Music2 size={17} /> : <Play size={15} fill="currentColor" />}</span>
+      <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => playTrack(entry)}>
+        <span className="track-icon">{active && playback.playing ? <Music2 size={18} /> : <Play size={16} fill="currentColor" />}</span>
         {active ? <MarqueeText className="track-name" text={trackTitle} /> : <span className="track-name">{trackTitle}</span>}
         <span className="track-extension">{entry.extension.replace('.', '').toUpperCase()}</span>
       </button>
@@ -2674,6 +2710,22 @@ function App() {
                   <button type="button" className={viewMode === 'list' ? 'selected' : ''} aria-pressed={viewMode === 'list'} onClick={() => setViewMode('list')}>列表</button>
                 </div>
               </div>
+              <div className="setting-row stacked library-view-setting">
+                <span>作品详情布局</span>
+                <div className="setting-options" role="group" aria-label="作品详情布局">
+                  {([['classic', '经典'], ['collapse', '折叠悬停'], ['compact', '紧凑']] as const).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={workDetailMode === val ? 'selected' : ''}
+                      aria-pressed={workDetailMode === val}
+                      onClick={() => setWorkDetailMode(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </section>
 
             <section className="settings-group" aria-labelledby="settings-playback">
@@ -2843,81 +2895,193 @@ function App() {
       )}
 
       {screen === 'work' && (
-        <main className="work-screen">
-          <header className="subbar">
-            <button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button>
-            <span>作品详情</span>
-            <div className="subbar-spacer" />
-          </header>
-          {work && (
+        <main className={`work-screen mode-${workDetailMode}`} ref={workScreenRef}>
+          {work ? (
             <>
-              <div className="work-hero">
-                <div className="hero-cover-wrap">
-                  <Cover path={work.coverUrl} title={work.title} className="hero-cover" revision={library?.revision} />
-                  {librarySource === 'local' && (
-                    <button type="button" className="hero-cover-edit" aria-label="更换封面" title="更换本地封面" onClick={() => void pickLocalWorkCover()}>
-                      <ImagePlus size={18} />
-                    </button>
-                  )}
-                </div>
-                <div className="work-action-bar" role="toolbar" aria-label="作品操作">
-                  {librarySource === 'local' && (
-                    <button type="button" className={`work-action-btn ${work.favorite ? 'active' : ''}`} aria-label={work.favorite ? '取消收藏' : '收藏'} title={work.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(work)}>
-                      <Heart size={19} fill={work.favorite ? 'currentColor' : 'none'} />
-                    </button>
-                  )}
-                  <button type="button" className="work-action-btn" aria-label="加入播放列表" title="加入播放列表" onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([work.id]); }}>
-                    <ListPlus size={19} />
-                  </button>
-                  {librarySource === 'local' && (
-                    <button type="button" className="work-action-btn" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { setWorkError(''); syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
-                      <Pencil size={18} />
-                    </button>
-                  )}
-                  {work.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
+              <WorkDetailHeader
+                mode={workDetailMode}
+                work={work}
+                revision={library?.revision}
+                librarySource={librarySource}
+                screenRef={workScreenRef}
+                workEditorOpen={workEditorOpen}
+                layoutDeps={`${workDetailMode}:${work.id}:${entries.length}:${expanded.size}:${workTab}:${workEditorOpen}:${work.tags?.length ?? 0}:${work.cvs?.length ?? 0}:${work.description?.length ?? 0}`}
+                onBack={() => setScreen('library')}
+                onPickCover={() => void pickLocalWorkCover()}
+                subbarDockActionsSlot={
+                  <>
+                    {librarySource === 'local' && (
+                      <button
+                        type="button"
+                        className={`work-subbar-action ${work.favorite ? 'active' : ''}`}
+                        aria-label={work.favorite ? '取消收藏' : '收藏'}
+                        title={work.favorite ? '取消收藏' : '收藏'}
+                        onClick={() => void toggleWorkFavorite(work)}
+                      >
+                        <Heart size={16} fill={work.favorite ? 'currentColor' : 'none'} />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="work-action-btn"
-                      aria-label={`在 DLsite 打开 ${work.rjId}`}
-                      title="打开 DLsite 页面"
-                      onClick={() => {
-                        const code = work.rjId!.trim().toUpperCase();
-                        const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
-                        if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setWorkError(errorMessage(e)));
-                        else window.open(url, '_blank', 'noopener,noreferrer');
-                      }}
+                      className="work-subbar-action"
+                      aria-label="加入播放列表"
+                      title="加入播放列表"
+                      onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([work.id]); }}
                     >
-                      <ExternalLink size={18} />
+                      <ListPlus size={17} />
                     </button>
-                  )}
-                </div>
-                <h1>{work.title}</h1>
-                <div className="work-credits" aria-label="作品社团与声优">
-                  {work.circle
-                    ? <LongPressButton type="button" className="credit-chip circle" onLongPress={() => copyCredit('circle', work.circle)} onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}（长按复制）`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></LongPressButton>
-                    : <span className="credit-fallback">{work.rjId || '未知社团'}</span>}
-                  {work.cvs?.map(cv => (
-                    <LongPressButton key={cv} type="button" className="credit-chip cv" onLongPress={() => copyCredit('cv', cv)} onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}（长按复制）`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></LongPressButton>
-                  ))}
-                </div>
-                <div className="work-meta">
-                  <span>{work.audioCount} 条音轨</span>
-                  {work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}
-                  {work.rjId && <span>{work.rjId}</span>}
-                  {work.ageCategory && <span>{work.ageCategory}</span>}
-                  {work.releaseDate && <span>{work.releaseDate}</span>}
-                  {work.seriesName && <span>{work.seriesName}</span>}
-                  {work.makerId && <span>{work.makerId}</span>}
-                  {work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}
-                </div>
-                {work.description && <p className="work-desc">{work.description}</p>}
-                {work.tags?.length > 0 && (
-                  <div className="work-tags" aria-label="ジャンル标签">
-                    {work.tags.map(tag => <LongPressButton key={tag} type="button" onLongPress={() => copyCredit('tag', tag)} onClick={() => filterLibrary('tag', tag)} aria-label={`按标签筛选：${tag}（长按复制）`}>#{tag}</LongPressButton>)}
+                    {work.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
+                      <button
+                        type="button"
+                        className="work-subbar-action"
+                        aria-label={`在 DLsite 打开 ${work.rjId}`}
+                        title="打开 DLsite 页面"
+                        onClick={() => {
+                          const code = work.rjId!.trim().toUpperCase();
+                          const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
+                          if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setWorkError(errorMessage(e)));
+                          else window.open(url, '_blank', 'noopener,noreferrer');
+                        }}
+                      >
+                        <ExternalLink size={16} />
+                      </button>
+                    )}
+                  </>
+                }
+                compactActionsSlot={
+                  <>
+                    {librarySource === 'local' && (
+                      <button
+                        type="button"
+                        className={`work-subbar-action ${work.favorite ? 'active' : ''}`}
+                        aria-label={work.favorite ? '取消收藏' : '收藏'}
+                        title={work.favorite ? '取消收藏' : '收藏'}
+                        onClick={() => void toggleWorkFavorite(work)}
+                      >
+                        <Heart size={16} fill={work.favorite ? 'currentColor' : 'none'} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="work-subbar-action"
+                      aria-label="加入播放列表"
+                      title="加入播放列表"
+                      onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([work.id]); }}
+                    >
+                      <ListPlus size={17} />
+                    </button>
+                    {librarySource === 'local' && (
+                      <button
+                        type="button"
+                        className="work-subbar-action"
+                        aria-label="编辑与匹配资料"
+                        title="编辑与匹配资料"
+                        onClick={() => { setWorkError(''); syncEditorFields(work); setWorkEditorOpen(v => !v); }}
+                      >
+                        <Pencil size={16} />
+                      </button>
+                    )}
+                    {work.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
+                      <button
+                        type="button"
+                        className="work-subbar-action"
+                        aria-label={`在 DLsite 打开 ${work.rjId}`}
+                        title="打开 DLsite 页面"
+                        onClick={() => {
+                          const code = work.rjId!.trim().toUpperCase();
+                          const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
+                          if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setWorkError(errorMessage(e)));
+                          else window.open(url, '_blank', 'noopener,noreferrer');
+                        }}
+                      >
+                        <ExternalLink size={16} />
+                      </button>
+                    )}
+                  </>
+                }
+                compactPillsSlot={
+                  <>
+                    {work.tags?.map(tag => (
+                      <LongPressButton key={`tag-${tag}`} type="button" className="ref-pill is-tag" onLongPress={() => copyCredit('tag', tag)} onClick={() => filterLibrary('tag', tag)} aria-label={`按标签筛选：${tag}（长按复制）`}>{tag}</LongPressButton>
+                    ))}
+                    {work.ageCategory && <span className="ref-pill is-age">{work.ageCategory}</span>}
+                    {work.audioCount > 0 && <span className="ref-pill is-meta">{work.audioCount} 轨</span>}
+                    {work.videoCount > 0 && <span className="ref-pill is-meta">{work.videoCount} 视频</span>}
+                    {work.seriesName && <span className="ref-pill is-meta">{work.seriesName}</span>}
+                    {work.makerId && <span className="ref-pill is-meta">{work.makerId}</span>}
+                    {work.favorite && <span className="ref-pill is-meta is-fav"><Heart size={10} fill="currentColor" /></span>}
+                    {work.circle && (
+                      <LongPressButton type="button" className="ref-pill is-circle" onLongPress={() => copyCredit('circle', work.circle)} onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}（长按复制）`}>{work.circle}</LongPressButton>
+                    )}
+                    {work.cvs?.map(cv => (
+                      <LongPressButton key={`cv-${cv}`} type="button" className="ref-pill is-cv" onLongPress={() => copyCredit('cv', cv)} onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}（长按复制）`}>{cv}</LongPressButton>
+                    ))}
+                  </>
+                }
+                actionBarSlot={
+                  <div className="work-action-bar" role="toolbar" aria-label="作品操作">
+                    {librarySource === 'local' && (
+                      <button type="button" className={`work-action-btn ${work.favorite ? 'active' : ''}`} aria-label={work.favorite ? '取消收藏' : '收藏'} title={work.favorite ? '取消收藏' : '收藏'} onClick={() => void toggleWorkFavorite(work)}>
+                        <Heart size={19} fill={work.favorite ? 'currentColor' : 'none'} />
+                      </button>
+                    )}
+                    <button type="button" className="work-action-btn" aria-label="加入播放列表" title="加入播放列表" onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([work.id]); }}>
+                      <ListPlus size={19} />
+                    </button>
+                    {librarySource === 'local' && (
+                      <button type="button" className="work-action-btn" aria-label="编辑与匹配资料" title="编辑与匹配资料" onClick={() => { setWorkError(''); syncEditorFields(work); setWorkEditorOpen(v => !v); }}>
+                        <Pencil size={18} />
+                      </button>
+                    )}
+                    {work.rjId && /^(?:RJ|BJ|VJ)\d{6,10}$/i.test(work.rjId) && (
+                      <button
+                        type="button"
+                        className="work-action-btn"
+                        aria-label={`在 DLsite 打开 ${work.rjId}`}
+                        title="打开 DLsite 页面"
+                        onClick={() => {
+                          const code = work.rjId!.trim().toUpperCase();
+                          const url = `https://www.dlsite.com/maniax/work/=/product_id/${code}.html`;
+                          if (Capacitor.isNativePlatform()) void native.openExternalUrl({ url }).catch(e => setWorkError(errorMessage(e)));
+                          else window.open(url, '_blank', 'noopener,noreferrer');
+                        }}
+                      >
+                        <ExternalLink size={18} />
+                      </button>
+                    )}
                   </div>
-                )}
-
-                {workEditorOpen && librarySource === 'local' && (
+                }
+                creditsSlot={
+                  <div className="work-credits" aria-label="作品社团与声优">
+                    {work.circle
+                      ? <LongPressButton type="button" className="credit-chip circle" onLongPress={() => copyCredit('circle', work.circle)} onClick={() => filterLibrary('circle', work.circle)} aria-label={`按社团筛选：${work.circle}（长按复制）`}><span className="credit-chip-kind">社团</span><span className="credit-chip-value">{work.circle}</span></LongPressButton>
+                      : <span className="credit-fallback">{work.rjId || '未知社团'}</span>}
+                    {work.cvs?.map(cv => (
+                      <LongPressButton key={cv} type="button" className="credit-chip cv" onLongPress={() => copyCredit('cv', cv)} onClick={() => filterLibrary('cv', cv)} aria-label={`按声优筛选：${cv}（长按复制）`}><span className="credit-chip-kind">CV</span><span className="credit-chip-value">{cv}</span></LongPressButton>
+                    ))}
+                  </div>
+                }
+                metaSlot={
+                  <div className="work-meta">
+                    <span>{work.audioCount} 条音轨</span>
+                    {work.videoCount > 0 && <span>{work.videoCount} 个视频</span>}
+                    {work.rjId && <span>{work.rjId}</span>}
+                    {work.ageCategory && <span>{work.ageCategory}</span>}
+                    {work.releaseDate && <span>{work.releaseDate}</span>}
+                    {work.seriesName && <span>{work.seriesName}</span>}
+                    {work.makerId && <span>{work.makerId}</span>}
+                    {work.favorite && <span><Heart size={13} fill="currentColor" />已收藏</span>}
+                  </div>
+                }
+                tagsSlot={
+                  work.tags?.length > 0 ? (
+                    <div className="work-tags" aria-label="ジャンル标签">
+                      {work.tags.map(tag => <LongPressButton key={tag} type="button" onLongPress={() => copyCredit('tag', tag)} onClick={() => filterLibrary('tag', tag)} aria-label={`按标签筛选：${tag}（长按复制）`}>#{tag}</LongPressButton>)}
+                    </div>
+                  ) : null
+                }
+                descriptionSlot={work.description ? <p className="work-desc">{work.description}</p> : null}
+                editorSlot={
                   <div className="work-editor-card">
                     <div className="work-editor-rj-row">
                       <input type="text" value={editRjId} onChange={e => { setEditRjId(e.target.value); setWorkError(''); }} placeholder="RJ / BJ / VJ 编号" />
@@ -2942,8 +3106,8 @@ function App() {
                       <p className="error-box" role="alert">{workError || work.metadataError}</p>
                     )}
                   </div>
-                )}
-              </div>
+                }
+              />
 
               <section className="track-section">
                 <div className="section-heading">
@@ -2971,6 +3135,12 @@ function App() {
                 ) : <div className="track-tree">{renderTree()}</div>) : !workError && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}
               </section>
             </>
+          ) : (
+            <header className="subbar work-subbar">
+              <button className="icon-button" aria-label="返回音声库" onClick={() => setScreen('library')}><ArrowLeft size={23} /></button>
+              <span className="work-subbar-title">作品详情</span>
+              <div className="subbar-spacer" />
+            </header>
           )}
         </main>
       )}
