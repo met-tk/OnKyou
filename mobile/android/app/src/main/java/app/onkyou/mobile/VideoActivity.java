@@ -47,7 +47,7 @@ public final class VideoActivity extends Activity {
     private PlayerView playerView;
     private LinearLayout toolbar, errorPanel;
     private TextView title, errorText;
-    private ImageButton listen, pip, rotate, retry;
+    private ImageButton listen, pip, autoRotate, rotate, retry;
     private ListenableFuture<MediaController> connection;
     private MediaController controller;
     private String videoId, resumeId;
@@ -58,6 +58,8 @@ public final class VideoActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        setRequestedOrientation(getPreferences(MODE_PRIVATE).getInt("videoOrientation",
+                ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR));
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
         WindowInsetsControllerCompat bars = WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         bars.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
@@ -65,22 +67,37 @@ public final class VideoActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
-        playerView = new PlayerView(this);
+        playerView = (PlayerView) getLayoutInflater().inflate(R.layout.video_player, root, false);
         playerView.setControllerShowTimeoutMs(4000);
         playerView.setShowNextButton(false);
         playerView.setShowPreviousButton(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
-        root.addView(playerView, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(playerView);
+        VideoControls.attach(playerView);
 
-        toolbar = new LinearLayout(this);
+        toolbar = new LinearLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                // Fit the icons before allocating the remaining width to the title.
+                int buttons = pip.getVisibility() == View.GONE ? 4 : 5;
+                int available = MeasureSpec.getSize(widthSpec);
+                int side = Math.min(dp(6), Math.max(0, (available - buttons * dp(48)) / 2));
+                setPadding(side, 0, side, 0);
+                int width = Math.min(dp(48), available / buttons);
+                for (int i = 0; i < getChildCount(); i++) {
+                    View child = getChildAt(i);
+                    if (child instanceof ImageButton) child.getLayoutParams().width = width;
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
         toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setPadding(dp(6), 0, dp(6), 0);
         toolbar.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xC0000000, 0x66000000, Color.TRANSPARENT}));
+                new int[]{0x8C000000, 0x48000000, Color.TRANSPARENT}));
         root.addView(toolbar, new FrameLayout.LayoutParams(-1, dp(60), Gravity.TOP));
         addButton(toolbar, R.drawable.ic_video_back, "返回", view -> finish());
         title = new TextView(this);
         title.setTextColor(Color.WHITE);
+        title.setShadowLayer(dp(3), 0, dp(1), 0xBD000000);
         title.setTextSize(15);
         title.setSingleLine(true);
         title.setEllipsize(TextUtils.TruncateAt.END);
@@ -91,9 +108,12 @@ public final class VideoActivity extends Activity {
         if (Build.VERSION.SDK_INT < 26 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             pip.setVisibility(View.GONE);
         }
+        autoRotate = addButton(toolbar, R.drawable.ic_video_unlocked, "重力自动旋转", view ->
+                selectOrientation(automatic() ? ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                        : ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR));
         rotate = addButton(toolbar, R.drawable.ic_video_rotate, "切换横竖屏", view ->
-                setRequestedOrientation(landscape() ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                        : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE));
+                selectOrientation(landscape() ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
         updateRotationLabel();
         enable(listen, false);
         enable(pip, false);
@@ -257,7 +277,27 @@ public final class VideoActivity extends Activity {
 
     private boolean inPip() { return Build.VERSION.SDK_INT >= 26 && isInPictureInPictureMode(); }
     private boolean landscape() { return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE; }
-    private void updateRotationLabel() { label(rotate, landscape() ? "切换至竖屏" : "切换至横屏"); }
+    private boolean automatic() {
+        return getRequestedOrientation() == ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR;
+    }
+
+    private void selectOrientation(int orientation) {
+        // LOCKED retains the exact current rotation, including upside-down landscape.
+        // On the next launch, restore its axis instead of locking the launch screen.
+        int saved = orientation == ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                ? (landscape() ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+                : orientation;
+        getPreferences(MODE_PRIVATE).edit().putInt("videoOrientation", saved).apply();
+        setRequestedOrientation(orientation);
+        updateRotationLabel();
+    }
+
+    private void updateRotationLabel() {
+        if (autoRotate == null || rotate == null) return;
+        autoRotate.setImageResource(automatic() ? R.drawable.ic_video_unlocked : R.drawable.ic_video_locked);
+        label(autoRotate, automatic() ? "重力自动旋转已开启，点击锁定方向" : "方向已锁定，点击开启重力自动旋转");
+        label(rotate, landscape() ? "切换并锁定竖屏" : "切换并锁定横屏");
+    }
 
     private ImageButton addButton(LinearLayout parent, int icon, String description, View.OnClickListener action) {
         ImageButton button = new ImageButton(this);

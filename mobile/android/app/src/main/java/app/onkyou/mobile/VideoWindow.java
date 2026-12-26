@@ -3,6 +3,14 @@ package app.onkyou.mobile;
 /** PiP can become temporarily invisible while the device is locked. */
 final class VideoWindow {
     enum Exit { KEEP_AUDIO, CLOSE, PAUSE }
+    enum Tap { BACK, PLAY_PAUSE, FORWARD }
+    static final long SEEK_MS = 10_000L;
+
+    static Tap doubleTap(float x, int width) {
+        if (x < width / 3f) return Tap.BACK;
+        if (x >= width * 2f / 3f) return Tap.FORWARD;
+        return Tap.PLAY_PAUSE;
+    }
 
     static Exit onStop(boolean listening, boolean finishing) {
         if (listening) return Exit.KEEP_AUDIO;

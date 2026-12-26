@@ -4,6 +4,19 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class VideoPlaybackTest {
+    @Test public void doubleTapsUseCurrentWidthInPortraitAndLandscape() {
+        for (int width : new int[] {320, 1080, 2341}) {
+            assertEquals(VideoWindow.Tap.BACK, VideoWindow.doubleTap(0, width));
+            assertEquals(VideoWindow.Tap.BACK, VideoWindow.doubleTap(width / 3f - 1, width));
+            assertEquals(VideoWindow.Tap.PLAY_PAUSE, VideoWindow.doubleTap(width / 3f, width));
+            assertEquals(VideoWindow.Tap.PLAY_PAUSE, VideoWindow.doubleTap(width / 2f, width));
+            assertEquals(VideoWindow.Tap.PLAY_PAUSE, VideoWindow.doubleTap(width * 2f / 3f - 1, width));
+            assertEquals(VideoWindow.Tap.FORWARD, VideoWindow.doubleTap(width * 2f / 3f, width));
+            assertEquals(VideoWindow.Tap.FORWARD, VideoWindow.doubleTap(width - 1, width));
+        }
+        assertEquals(10_000L, VideoWindow.SEEK_MS);
+    }
+
     @Test public void sourcesRoundTripWithoutCollidingWithAudioOrEachOther() {
         VideoSource local = VideoSource.fromRequest("local://video/abc/def", "local", "abc", "def");
         VideoSource lan = VideoSource.fromRequest("/v1/works/abc/videos/def", "lan", "abc", "def");

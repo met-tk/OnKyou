@@ -21,12 +21,33 @@ let videoClickTimer;
 
 document.getElementById('title').textContent = title;
 document.title = title;
-try {
-  const media = new URL(params.get('media'));
-  if (media.protocol !== 'onkyou-media:' || media.hostname !== 'work') throw new Error('Invalid media URL');
-  video.src = media.href;
-} catch {
-  error.hidden = false;
+// 在页面加载完成后再请求媒体，避免慢盘拖住主进程的 loadFile。
+window.addEventListener('load', () => {
+  try {
+    const media = new URL(params.get('media'));
+    if (media.protocol !== 'onkyou-media:' || media.hostname !== 'work') throw new Error('Invalid media URL');
+    video.src = media.href;
+  } catch {
+    error.hidden = false;
+  }
+}, { once: true });
+
+// 仅供主进程在首次显示前读取。慢盘或损坏文件不应一直阻塞开窗。
+async function initialVideoAspect() {
+  if (video.readyState === HTMLMediaElement.HAVE_NOTHING && !video.error && error.hidden) {
+    await new Promise(resolve => {
+      const finish = () => {
+        clearTimeout(timeout);
+        video.removeEventListener('loadedmetadata', finish);
+        video.removeEventListener('error', finish);
+        resolve();
+      };
+      const timeout = setTimeout(finish, 600);
+      video.addEventListener('loadedmetadata', finish);
+      video.addEventListener('error', finish);
+    });
+  }
+  return video.videoWidth / video.videoHeight;
 }
 
 function formatTime(seconds) {
@@ -47,8 +68,8 @@ function updateTime() {
 
 function updatePlayback() {
   const playing = !video.paused && !video.ended;
-  play.querySelector('.play-icon').hidden = playing;
-  play.querySelector('.pause-icon').hidden = !playing;
+  play.querySelector('.play-icon').toggleAttribute('hidden', playing);
+  play.querySelector('.pause-icon').toggleAttribute('hidden', !playing);
   play.setAttribute('aria-label', playing ? '暂停' : '播放');
   centerPlay.classList.toggle('is-playing', playing);
   centerPlay.tabIndex = playing ? -1 : 0;
@@ -59,8 +80,8 @@ function updatePlayback() {
 
 function updateVolume() {
   const muted = video.muted || video.volume === 0;
-  mute.querySelector('.volume-icon').hidden = muted;
-  mute.querySelector('.muted-icon').hidden = !muted;
+  mute.querySelector('.volume-icon').toggleAttribute('hidden', muted);
+  mute.querySelector('.muted-icon').toggleAttribute('hidden', !muted);
   mute.setAttribute('aria-label', muted ? '取消静音' : '静音');
   volume.value = String(video.volume);
   volume.style.setProperty('--progress', `${video.volume * 100}%`);
@@ -75,7 +96,7 @@ function scheduleHide() {
   clearTimeout(hideControlsTimer);
   if (video.paused || !speedMenu.hidden) return;
   hideControlsTimer = setTimeout(() => {
-    if (!document.querySelector('.controls:hover, .controls:focus-within')) document.body.classList.add('controls-idle');
+    if (!document.querySelector('.controls:hover, .controls :focus-visible')) document.body.classList.add('controls-idle');
   }, 2600);
 }
 
@@ -143,9 +164,8 @@ speedMenu.addEventListener('click', event => {
   speed.focus();
 });
 video.addEventListener('ratechange', () => {
-  const value = `${video.playbackRate}×`;
-  document.getElementById('speed-value').textContent = value;
-  speed.setAttribute('aria-label', `播放速度，当前 ${video.playbackRate} 倍`);
+  speed.title = `播放速度，当前 ${video.playbackRate} 倍`;
+  speed.setAttribute('aria-label', speed.title);
   for (const option of speedMenu.querySelectorAll('[data-speed]')) {
     option.setAttribute('aria-pressed', String(Number(option.dataset.speed) === video.playbackRate));
   }
@@ -160,8 +180,8 @@ document.addEventListener('focusin', showControls);
 document.addEventListener('focusout', () => setTimeout(scheduleHide, 0));
 document.addEventListener('fullscreenchange', () => {
   const active = Boolean(document.fullscreenElement);
-  fullscreen.querySelector('.fullscreen-icon').hidden = active;
-  fullscreen.querySelector('.exit-fullscreen-icon').hidden = !active;
+  fullscreen.querySelector('.fullscreen-icon').toggleAttribute('hidden', active);
+  fullscreen.querySelector('.exit-fullscreen-icon').toggleAttribute('hidden', !active);
   fullscreen.setAttribute('aria-label', active ? '退出全屏' : '全屏');
   fullscreen.title = active ? '退出全屏' : '全屏';
   fullscreen.setAttribute('aria-pressed', String(active));
@@ -189,12 +209,13 @@ if (document.pictureInPictureEnabled && typeof video.requestPictureInPicture ===
 
 document.addEventListener('keydown', event => {
   if (event.code === 'Escape' && !speedMenu.hidden) { closeSpeedMenu(); speed.focus(); return; }
-  if (['BUTTON', 'INPUT'].includes(event.target?.tagName) || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  if (event.code === 'KeyF' || event.code === 'F11') { event.preventDefault(); void toggleFullscreen().catch(() => {}); return; }
+  if (['BUTTON', 'INPUT'].includes(event.target?.tagName)) return;
   if (event.code === 'Space') { event.preventDefault(); togglePlayback(); }
   if (event.code === 'ArrowLeft') { event.preventDefault(); video.currentTime = Math.max(0, video.currentTime - 10); showControls(); }
   if (event.code === 'ArrowRight') { event.preventDefault(); video.currentTime = Math.min(video.duration || Infinity, video.currentTime + 10); showControls(); }
   if (event.code === 'KeyM') { event.preventDefault(); video.muted = !video.muted; showControls(); }
-  if (event.code === 'KeyF' || event.code === 'F11') { event.preventDefault(); void toggleFullscreen().catch(() => {}); }
 });
 
 updateTime();

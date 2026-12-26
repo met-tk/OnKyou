@@ -22,8 +22,8 @@
     button svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none; }
     [hidden] { display:none !important; }
     ::selection { background:var(--accent); color:var(--ink); }
-    .stage { position:relative; width:100%; height:100%; display:grid; place-items:center; background:#0b090d; }
-    video { display:block; width:100%; height:100%; object-fit:contain; }
+    .stage { position:relative; width:100%; height:100%; display:grid; place-items:center; background:#0b090d; overflow:hidden; }
+    video { position:absolute; inset:0; display:block; width:100%; height:100%; object-fit:contain; }
     .topbar { position:absolute; z-index:3; inset:0 0 auto; height:48px; display:flex; align-items:center; padding:0 156px 0 22px; background:var(--glass); backdrop-filter:blur(22px) saturate(1.25); -webkit-app-region:drag; border-bottom:1px solid var(--glass-border); transition:opacity .2s ease; }
     #title { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:13px; font-weight:600; letter-spacing:-.01em; }
     .center-play { position:absolute; z-index:2; width:74px; height:74px; display:grid; place-items:center; padding:0; color:var(--text); background:var(--glass); border:1px solid var(--glass-border); border-radius:50%; backdrop-filter:blur(20px); box-shadow:0 14px 38px #0007; transition:opacity .18s ease, transform .18s ease; }
@@ -49,18 +49,35 @@
     #volume::-webkit-slider-thumb { width:11px; height:11px; margin-top:-4px; }
     .spacer { flex:1; }
     .speed-wrap { position:relative; }
-    #speed { min-width:69px; font-size:13px; font-variant-numeric:tabular-nums; }
-    #speed svg { width:17px; height:17px; }
-    #speed-menu { position:absolute; right:0; bottom:calc(100% + 14px); width:98px; padding:6px; border:1px solid var(--glass-border); border-radius:13px; background:var(--glass-strong); backdrop-filter:blur(24px); box-shadow:0 14px 36px #0009; }
+    #speed-menu { position:absolute; right:0; bottom:calc(100% + 14px); width:98px; max-height:calc(100vh - 140px); overflow-y:auto; scrollbar-width:thin; padding:6px; border:1px solid var(--glass-border); border-radius:13px; background:var(--glass-strong); backdrop-filter:blur(24px); box-shadow:0 14px 36px #0009; }
     #speed-menu button { width:100%; height:36px; border:0; border-radius:8px; background:transparent; color:var(--text); font-variant-numeric:tabular-nums; text-align:center; }
     #speed-menu button:hover,#speed-menu button[aria-pressed="true"] { background:var(--glass-hover); color:var(--text); }
-    #error { position:absolute; z-index:4; max-width:min(560px,calc(100% - 36px)); padding:18px 22px; border:1px solid #ffc2b736; border-radius:13px; background:#351f1de8; box-shadow:0 18px 42px #0008; color:#fff3ef; text-align:center; }
+    #error { position:absolute; z-index:2; margin:0; max-width:min(560px,calc(100% - 36px)); padding:18px 22px; border:1px solid #ffc2b736; border-radius:13px; background:#351f1de8; box-shadow:0 18px 42px #0008; color:#fff3ef; text-align:center; }
+    .stage:has(#error:not([hidden])) .center-play { display:none; }
     body.controls-idle .controls { opacity:0; pointer-events:none; transform:translate(-50%,8px); }
-    body.controls-idle .controls:focus-within { opacity:1; pointer-events:auto; transform:translateX(-50%); }
+    body.controls-idle .controls:has(:focus-visible) { opacity:1; pointer-events:auto; transform:translateX(-50%); }
     body.controls-idle .topbar { opacity:0; }
     body.controls-idle .topbar:hover { opacity:1; }
-    :fullscreen .topbar { padding-right:22px; }
-    @media (max-width:680px) { .controls { width:calc(100% - 20px); bottom:10px; padding:8px 10px 7px; } .topbar { padding-left:14px; } .control-row { gap:0; } .time { min-width:80px; font-size:11px; } #volume { width:52px; } .icon-button { min-width:40px; padding:0 7px; } }
+    :fullscreen .topbar { padding-right:22px; -webkit-app-region:no-drag; }
+    @media (max-width:680px), (max-height:420px) {
+      .controls { width:min(1000px,calc(100% - 20px)); bottom:10px; padding:8px 10px 7px; border-radius:13px; }
+      .topbar { padding-left:14px; }
+      .control-row { gap:0; min-height:36px; margin-top:4px; }
+      .time { min-width:80px; font-size:11px; }
+      #volume { width:52px; }
+      .icon-button { min-width:36px; height:36px; padding:0 7px; }
+    }
+    @media (max-width:420px) {
+      .control-row { position:static; }
+      .timeline { width:calc(100% - 102px); }
+      .time { position:absolute; top:8px; right:10px; min-width:0; line-height:18px; }
+      #volume { width:clamp(32px, 16vw, 64px); }
+    }
+    @media (max-height:320px) {
+      .center-play { width:54px; height:54px; }
+      .center-play svg { width:24px; height:24px; }
+      #error { font-size:12px; padding:8px 12px; }
+    }
     @media (prefers-reduced-motion:reduce) { *,*::before { transition-duration:.01ms !important; } }
   </style>
 </head>
@@ -89,7 +106,7 @@
         <span class="spacer"></span>
         <div class="speed-wrap">
           <button id="speed" class="icon-button" type="button" aria-label="播放速度，当前 1 倍" title="播放速度" aria-haspopup="true" aria-expanded="false">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a9 9 0 1 1 16 0M12 14l4-5M4 17h16"/></svg><span id="speed-value">1×</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17a9 9 0 1 1 16 0M12 14l4-5M4 17h16"/></svg>
           </button>
           <div id="speed-menu" role="group" aria-label="选择播放速度" hidden>
             <button type="button" data-speed="0.5">0.5×</button><button type="button" data-speed="0.75">0.75×</button>

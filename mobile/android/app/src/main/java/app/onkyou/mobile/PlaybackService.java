@@ -745,6 +745,10 @@ public final class PlaybackService extends MediaSessionService {
                                 .putLong("position:" + previousMediaId, 0).apply();
                     }
                     previousMediaId = item == null ? null : item.mediaId;
+                    // Video buttons, double taps and the system session share the same interval.
+                    boolean video = VideoSource.fromMediaId(previousMediaId) != null;
+                    player.setSeekBackIncrementMs(video ? VideoWindow.SEEK_MS : C.DEFAULT_SEEK_BACK_INCREMENT_MS);
+                    player.setSeekForwardIncrementMs(video ? VideoWindow.SEEK_MS : C.DEFAULT_SEEK_FORWARD_INCREMENT_MS);
                     if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO && "track".equals(sleepMode)) {
                         finishTrackSleep();
                     }

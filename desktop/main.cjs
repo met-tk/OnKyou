@@ -1,6 +1,6 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, net, protocol, screen, shell } = require('electron');
+const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, net, protocol, screen, session, shell } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
@@ -37,6 +37,8 @@ app.setAppUserModelId('com.onkyou.desktop');
 protocol.registerSchemesAsPrivileged([{ scheme: 'onkyou-media', privileges: { standard: true, secure: true, stream: true, supportFetchAPI: true, corsEnabled: true } }]);
 
 const pageUrl = pathToFileURL(path.join(__dirname, '..', 'dist', 'index.html')).href;
+const videoPage = path.join(__dirname, 'video-player.html');
+const videoPageUrl = pathToFileURL(videoPage).href;
 let developmentUrl = null;
 if (process.env.ONKYOU_DEV_URL) {
   const parsed = new URL(process.env.ONKYOU_DEV_URL);
@@ -82,6 +84,22 @@ function getOpenAtLogin() {
 
 const DRAG_MODES = new Set(['move', 'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']);
 const ALLOWED_LYRICS_COMMANDS = new Set(['toggle-play', 'prev-track', 'next-track', 'seek', 'select-subtitle']);
+
+// Electron 的工作区和窗口尺寸均使用 DIP。仅在首次显示前定窗，后续缩放交给用户。
+function videoWindowBounds(area, ratio) {
+  const minWidth = Math.min(320, area.width);
+  const minHeight = Math.min(240, area.height);
+  const maxWidth = Math.min(1280, Math.round(area.width * 0.9));
+  const maxHeight = Math.min(900, Math.round(area.height * 0.9));
+  const aspect = Number.isFinite(ratio) && ratio > 0 ? ratio : 16 / 9;
+  const width = Math.max(minWidth, Math.min(maxWidth, Math.round(maxHeight * aspect)));
+  const height = Math.max(minHeight, Math.min(maxHeight, Math.round(maxWidth / aspect)));
+  return {
+    x: area.x + Math.round((area.width - width) / 2),
+    y: area.y + Math.round((area.height - height) / 2),
+    width, height,
+  };
+}
 
 function startMainProcess() {
   let mainWindow = null;
@@ -300,8 +318,6 @@ function startMainProcess() {
           if (!allowed) event.preventDefault();
         });
         win.webContents.on('will-attach-webview', event => event.preventDefault());
-        win.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-        win.webContents.session.setPermissionCheckHandler(() => false);
         win.once('ready-to-show', () => {
           if (win.isDestroyed()) return;
           win.setAlwaysOnTop(true, 'screen-saver');
@@ -458,8 +474,6 @@ function startMainProcess() {
           if (!allowed) event.preventDefault();
         });
         win.webContents.on('will-attach-webview', event => event.preventDefault());
-        win.webContents.session.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
-        win.webContents.session.setPermissionCheckHandler(() => false);
         win.on('app-command', (_event, command) => {
           if (command === 'browser-backward' || command === 'browser-forward') {
             win.webContents.send('onkyou:navigate', command === 'browser-backward' ? 'back' : 'forward');
@@ -751,11 +765,11 @@ function startMainProcess() {
         'dark-pink': ['#2b202ab8', '#f6ecf0'], 'dark-blue': ['#202939b8', '#edf1f7'], 'dark-green': ['#10201ab8', '#ecf0e8'],
         'light-pink': ['#f4eaf0db', '#3c2b36'], 'light-blue': ['#eaf0f6db', '#293747'], 'light-ivory': ['#f0ede3db', '#353a32'],
       }[theme] || ['#2b202ab8', '#f6ecf0'];
+      const { workArea } = screen.getDisplayMatching(mainWindow.getBounds());
       const playerWindow = new BrowserWindow({
-        width: 1100,
-        height: 720,
-        minWidth: 640,
-        minHeight: 420,
+        ...videoWindowBounds(workArea),
+        minWidth: Math.min(320, workArea.width),
+        minHeight: Math.min(240, workArea.height),
         show: false,
         title: entry.name,
         backgroundColor: '#0b090d',
@@ -770,10 +784,12 @@ function startMainProcess() {
       playerWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
       playerWindow.webContents.on('will-navigate', event => event.preventDefault());
       try {
-        await playerWindow.loadFile(path.join(__dirname, 'video-player.html'), { query: { media: mediaUrl(id, relative), title: entry.name, theme } });
+        await playerWindow.loadFile(videoPage, { query: { media: mediaUrl(id, relative), title: entry.name, theme } });
+        const ratio = await playerWindow.webContents.executeJavaScript('initialVideoAspect()');
+        playerWindow.setContentBounds(videoWindowBounds(workArea, ratio));
         playerWindow.show();
       } catch (error) {
-        playerWindow.close();
+        if (!playerWindow.isDestroyed()) playerWindow.close();
         throw error;
       }
     });
@@ -1028,6 +1044,15 @@ function startMainProcess() {
       },
     });
     const initialized = library.init();
+    // 所有窗口共用默认会话。只允许本机播放器主框架响应用户手势进入全屏。
+    const allowPermission = (contents, permission, details) =>
+      permission === 'fullscreen' && details.isMainFrame && Boolean(contents) &&
+      videoWindows.has(BrowserWindow.fromWebContents(contents)) && contents.getURL().split('?')[0] === videoPageUrl;
+    session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+      callback(allowPermission(contents, permission, details));
+    });
+    session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
+      allowPermission(contents, permission, details));
     protocol.handle('onkyou-media', async request => {
       try { await initialized; return library.mediaResponse(request); }
       catch { return new Response('音声库初始化失败。', { status: 503 }); }
