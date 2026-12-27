@@ -2,26 +2,23 @@ package app.onkyou.mobile;
 
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
-import android.view.GestureDetector;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import androidx.annotation.OptIn;
 import androidx.appcompat.widget.TooltipCompat;
-import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
-import androidx.media3.common.util.Util;
 import androidx.media3.ui.PlayerView;
 
 /** Keep Media3's timeline, focus handling, settings and transport actions. */
 @OptIn(markerClass = UnstableApi.class)
 final class VideoControls {
-    static void attach(PlayerView view) {
+    static VideoGestures attach(PlayerView view) {
         float density = view.getResources().getDisplayMetrics().density;
         View shade = view.findViewById(androidx.media3.ui.R.id.exo_controls_background);
         shade.setBackgroundColor(0x16000000);
@@ -60,7 +57,7 @@ final class VideoControls {
             sizeButton(play, primary, gap);
             sizeButton(forward, secondary, 0);
         });
-        attachGestures(view, density);
+        return attachGestures(view, density);
     }
 
     private static void styleButton(ImageButton button, String tooltip) {
@@ -89,7 +86,7 @@ final class VideoControls {
         return drawable;
     }
 
-    private static void attachGestures(PlayerView view, float density) {
+    private static VideoGestures attachGestures(PlayerView view, float density) {
         ImageView feedback = new ImageView(view.getContext());
         feedback.setBackground(circle());
         feedback.setColorFilter(Color.WHITE);
@@ -97,54 +94,25 @@ final class VideoControls {
         feedback.setVisibility(View.GONE);
         int size = Math.round(56 * density);
         view.getOverlayFrameLayout().addView(feedback, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
-        GestureDetector gestures = new GestureDetector(view.getContext(), new GestureDetector.SimpleOnGestureListener() {
-            @Override public boolean onDown(MotionEvent event) { return true; }
 
-            @Override public boolean onSingleTapConfirmed(MotionEvent event) {
-                if (view.getUseController() && view.getPlayer() != null) view.performClick();
-                return true;
-            }
-
-            @Override public boolean onDoubleTap(MotionEvent event) {
-                Player player = view.getPlayer();
-                if (!view.getUseController() || player == null || view.getWidth() == 0) return false;
-                int icon;
-                float offset;
-                switch (VideoWindow.doubleTap(event.getX(), view.getWidth())) {
-                    case BACK:
-                        if (!player.isCommandAvailable(Player.COMMAND_SEEK_BACK)) return false;
-                        player.seekBack();
-                        icon = androidx.media3.ui.R.drawable.exo_icon_rewind;
-                        offset = -view.getWidth() / 3f;
-                        break;
-                    case FORWARD:
-                        if (!player.isCommandAvailable(Player.COMMAND_SEEK_FORWARD)) return false;
-                        player.seekForward();
-                        icon = androidx.media3.ui.R.drawable.exo_icon_fastforward;
-                        offset = view.getWidth() / 3f;
-                        break;
-                    default:
-                        icon = Util.shouldShowPlayButton(player) ? androidx.media3.ui.R.drawable.exo_icon_play
-                                : androidx.media3.ui.R.drawable.exo_icon_pause;
-                        if (!Util.handlePlayPauseButtonAction(player)) return false;
-                        offset = 0;
-                }
-                feedback.animate().cancel();
-                feedback.setImageResource(icon);
-                feedback.setTranslationX(offset);
-                feedback.setAlpha(1);
-                feedback.setVisibility(View.VISIBLE);
-                feedback.animate().alpha(0).setStartDelay(230).setDuration(170)
-                        .withEndAction(() -> feedback.setVisibility(View.GONE)).start();
-                return true;
-            }
-        });
-        // Children receive events first. Scrubbing and tapping a visible button
-        // never start a gesture on the underlying video.
-        view.setOnTouchListener((v, event) -> {
-            if (!view.getUseController() || view.getPlayer() == null) return false;
-            gestures.onTouchEvent(event);
-            return true;
-        });
+        TextView preview = new TextView(view.getContext());
+        preview.setTextColor(Color.WHITE);
+        preview.setTextSize(16);
+        preview.setTextDirection(View.TEXT_DIRECTION_LTR);
+        preview.setSingleLine();
+        preview.setGravity(Gravity.CENTER);
+        preview.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int x = Math.round(14 * density), y = Math.round(7 * density);
+        preview.setPadding(x, y, x, y);
+        GradientDrawable background = new GradientDrawable();
+        background.setCornerRadius(18 * density);
+        background.setColor(0xB8101014);
+        preview.setBackground(background);
+        preview.setVisibility(View.GONE);
+        FrameLayout.LayoutParams badge = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        badge.topMargin = Math.round(68 * density);
+        // Keep the non-interactive time preview legible above the controls in short windows.
+        view.addView(preview, badge);
+        return new VideoGestures(view, feedback, preview);
     }
 }

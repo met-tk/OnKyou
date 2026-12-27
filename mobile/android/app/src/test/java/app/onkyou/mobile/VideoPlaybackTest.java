@@ -4,6 +4,22 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class VideoPlaybackTest {
+    @Test public void horizontalScrubIsRelativeAndUsesTheCurrentViewport() {
+        assertEquals(345_000, VideoWindow.swipePosition(300_000, 600_000, 180, 360));
+        assertEquals(255_000, VideoWindow.swipePosition(300_000, 600_000, -400, 800));
+        assertEquals(300_000, VideoWindow.swipePosition(300_000, 600_000, 0, 800));
+        assertEquals(390_000, VideoWindow.swipePosition(300_000, 600_000, 990, 800));
+        assertEquals(210_000, VideoWindow.swipePosition(300_000, 600_000, -990, 800));
+    }
+
+    @Test public void shortClipsAndTimelineEdgesLimitScrubDistance() {
+        assertEquals(25_000, VideoWindow.swipePosition(10_000, 30_000, 180, 360));
+        assertEquals(0, VideoWindow.swipePosition(2_000, 60_000, -200, 360));
+        assertEquals(60_000, VideoWindow.swipePosition(58_000, 60_000, 200, 360));
+        assertEquals(10_000, VideoWindow.swipePosition(10_000, -1, 220, 360));
+        assertEquals(10_000, VideoWindow.swipePosition(10_000, 60_000, 220, 0));
+    }
+
     @Test public void doubleTapsUseCurrentWidthInPortraitAndLandscape() {
         for (int width : new int[] {320, 1080, 2341}) {
             assertEquals(VideoWindow.Tap.BACK, VideoWindow.doubleTap(0, width));

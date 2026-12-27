@@ -45,6 +45,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 @OptIn(markerClass = UnstableApi.class)
 public final class VideoActivity extends Activity {
     private PlayerView playerView;
+    private VideoGestures gestures;
     private LinearLayout toolbar, errorPanel;
     private TextView title, errorText;
     private ImageButton listen, pip, autoRotate, rotate, retry;
@@ -73,7 +74,7 @@ public final class VideoActivity extends Activity {
         playerView.setShowPreviousButton(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         root.addView(playerView);
-        VideoControls.attach(playerView);
+        gestures = VideoControls.attach(playerView);
 
         toolbar = new LinearLayout(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -173,6 +174,7 @@ public final class VideoActivity extends Activity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        gestures.cancel();
         setIntent(intent);
         listening = false;
         if (controller != null) refresh();
@@ -181,6 +183,16 @@ public final class VideoActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         if (!inPip()) wasInPip = false;
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus && gestures != null) gestures.cancel();
+    }
+
+    @Override protected void onPause() {
+        gestures.cancel();
+        super.onPause();
     }
 
     @Override protected void onStop() {
@@ -213,6 +225,9 @@ public final class VideoActivity extends Activity {
     private void refresh() {
         MediaItem item = controller.getCurrentMediaItem();
         VideoSource video = item == null ? null : VideoSource.fromMediaId(item.mediaId);
+        if (item == null || !item.mediaId.equals(videoId) || inPip() || controller.getPlayerError() != null) {
+            gestures.cancel();
+        }
         if (video == null) { finish(); return; }
         videoId = item.mediaId;
         title.setText(item.mediaMetadata.title);
@@ -272,6 +287,7 @@ public final class VideoActivity extends Activity {
 
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
+        if (gestures != null) gestures.cancel();
         updateRotationLabel();
     }
 

@@ -12,6 +12,14 @@ final class VideoWindow {
         return Tap.PLAY_PAUSE;
     }
 
+    // Relative to the position at touch-down, never to a moving playback clock.
+    static long swipePosition(long start, long duration, float distance, int width) {
+        if (width <= 0 || duration <= 0) return start;
+        double fraction = Math.max(-1d, Math.min(1d, (double) distance / width));
+        long delta = Math.round(fraction * Math.min(90_000L, duration));
+        return Math.max(0, Math.min(duration, start + delta));
+    }
+
     static Exit onStop(boolean listening, boolean finishing) {
         if (listening) return Exit.KEEP_AUDIO;
         return finishing ? Exit.CLOSE : Exit.PAUSE;
