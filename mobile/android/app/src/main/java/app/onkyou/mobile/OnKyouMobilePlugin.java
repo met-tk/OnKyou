@@ -22,7 +22,6 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
-import androidx.media3.common.MimeTypes;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.session.MediaController;
@@ -482,6 +481,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void openVideo(PluginCall call) {
         String path = call.getString("path", "");
         String title = call.getString("title", "视频");
+        String extension = call.getString("extension", "");
         final VideoSource source;
         try {
             source = VideoSource.fromRequest(path, call.getString("source", ""),
@@ -506,13 +506,9 @@ public final class OnKyouMobilePlugin extends Plugin {
                     localStore.recordWorkPlayed(source.workId);
                 } else {
                     item.setUri(pairedClient().url(path));
-                    String lowerPath = path.toLowerCase(java.util.Locale.ROOT);
-                    if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v")) {
-                        item.setMimeType(MimeTypes.VIDEO_MP4);
-                    } else if (lowerPath.endsWith(".webm")) {
-                        item.setMimeType(MimeTypes.VIDEO_WEBM);
-                    } else if (lowerPath.endsWith(".mkv")) {
-                        item.setMimeType(MimeTypes.VIDEO_MATROSKA);
+                    String mimeType = VideoCompatibility.mimeTypeFor(path, extension);
+                    if (mimeType != null) {
+                        item.setMimeType(mimeType);
                     }
                 }
                 withController(call, media -> {
@@ -583,7 +579,17 @@ public final class OnKyouMobilePlugin extends Plugin {
                     media.seekToDefaultPosition(value.intValue());
                     media.play();
                     break;
-                case "retry": media.prepare(); media.play(); break;
+                case "retry": {
+                    PlaybackService retryService = PlaybackService.current();
+                    String activeVideoId = retryService == null ? null : retryService.videoId();
+                    if (retryService != null && activeVideoId != null) {
+                        retryService.retryVideo(activeVideoId);
+                    } else {
+                        media.prepare();
+                        media.play();
+                    }
+                    break;
+                }
                 default: call.reject("未知的播放操作"); return;
             }
             call.resolve(); emitPlayback(false, "closeVideo".equals(action));

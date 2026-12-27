@@ -36,6 +36,8 @@ Inno Setup 编译器使用 [Portapps 的便携压缩包](https://github.com/port
 
 Android 预览版内置 [ZXing Android Embedded 4.3.0](https://github.com/journeyapps/zxing-android-embedded) 和其 [ZXing Core](https://github.com/zxing/zxing)，均采用 Apache-2.0 许可，用于设备本地解析配对二维码。扫码不需要 Google Play 服务动态下载模块。
 
+Android 预览版同时集成了 [NextLib Media3 Extensions (`io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.19.0`)](https://github.com/anilbeesetti/nextlib)，项目许可为 **GPL-3.0**（内部打包 FFmpeg、`libdav1d`、`libass` 等原生解码与解复用组件，相应原生依赖许可文本随 AAR 内置在 `assets/native-dependencies/`），用于在设备硬件 `MediaCodec` 不支持或初始化失败时提供 H.264/HEVC/AV1/VP8/VP9 及多类音频编码的软件解码与容器容错回退。公开发布包含该组件的 Android 安装包时，需同步遵守 GPL-3.0 的分发与源码提供义务。
+
 - [Kikoeru / kikoeru-express](https://github.com/kikoeru-project/kikoeru-express)：GPL-3.0。研究其多音声根目录扫描与资料缓存的产品理念；音境的扫描、索引和缓存代码独立实现，没有复制或分发该项目源码。
 - [DLVoiceLibrary](https://github.com/dekotan24/DLVoiceLibrary)：项目本体为 MIT。研究其保留真实作品文件结构的使用方式；音境没有直接复用其代码或未明确标注许可证的依赖。
 - [Kikoto](https://github.com/yexca/kikoto)：AGPL-3.0。研究其常驻播放器与收藏的交互流程；音境的界面与播放器独立实现，没有复制或分发该项目源码。

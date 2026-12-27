@@ -17,9 +17,11 @@ import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
 import androidx.media3.common.TrackSelectionParameters;
+import androidx.media3.common.Tracks;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
@@ -28,13 +30,25 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.RenderersFactory;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+import androidx.media3.exoplayer.source.MediaSource;
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.extractor.DefaultExtractorsFactory;
+import androidx.media3.extractor.mp4.Mp4Extractor;
 import androidx.media3.session.MediaSession;
 import androidx.media3.session.MediaSessionService;
 
 import com.google.common.util.concurrent.ListenableFuture;
+
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager;
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode;
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary;
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory;
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory;
 
 import org.json.JSONObject;
 
@@ -542,6 +556,21 @@ public final class PlaybackService extends MediaSessionService {
 
     private MediaSession mediaSession;
     private ExoPlayer player;
+    private DefaultTrackSelector trackSelector;
+    private DefaultMediaSourceFactory defaultMediaSourceFactory;
+    private DefaultMediaSourceFactory mp4TolerantMediaSourceFactory;
+    @Nullable private FfmpegMediaSourceFactory ffmpegMediaSourceFactory;
+    @Nullable private DecoderManager decoderManager;
+    private boolean ffmpegAvailable;
+    @Nullable private MediaItem activeVideoItem;
+    private VideoCompatibility.FallbackStage videoFallbackStage = VideoCompatibility.FallbackStage.STANDARD;
+    private boolean videoListening;
+    private boolean videoSurfaceAttached;
+    private boolean pendingVideoStart;
+    private boolean escalatingVideoFallback;
+    private boolean videoHasBeenReady;
+    private long videoFallbackSeq = 0L;
+    @Nullable private Runnable pendingVideoFallback;
     private AudioQueue suspendedAudio;
 
     // Only the service owns the player. The two activities and Capacitor callbacks run on its main looper.
@@ -581,39 +610,246 @@ public final class PlaybackService extends MediaSessionService {
         return item != null && VideoSource.fromMediaId(item.mediaId) != null ? item.mediaId : null;
     }
 
+    boolean isRecoveringVideo(@Nullable String id) {
+        return escalatingVideoFallback && id != null && id.equals(videoId());
+    }
+
+    private MediaSource createVideoMediaSource(MediaItem item, VideoCompatibility.FallbackStage stage) {
+        if (stage == VideoCompatibility.FallbackStage.FFMPEG_FULL && ffmpegMediaSourceFactory != null) {
+            return ffmpegMediaSourceFactory.createMediaSource(item);
+        }
+        if ((stage == VideoCompatibility.FallbackStage.MP4_TOLERANT_FFMPEG
+                || stage == VideoCompatibility.FallbackStage.MP4_TOLERANT_SYSTEM)
+                && mp4TolerantMediaSourceFactory != null) {
+            return mp4TolerantMediaSourceFactory.createMediaSource(item);
+        }
+        return defaultMediaSourceFactory.createMediaSource(item);
+    }
+
+    private void applyDecoderModeForStage(VideoCompatibility.FallbackStage stage) {
+        if (decoderManager == null) return;
+        switch (stage) {
+            case FFMPEG_DECODERS:
+            case MP4_TOLERANT_FFMPEG:
+            case FFMPEG_FULL:
+                decoderManager.selectVideoDecoder(DecoderMode.FFMPEG);
+                decoderManager.selectAudioDecoder(DecoderMode.FFMPEG);
+                break;
+            case SYSTEM_SOFTWARE:
+            case MP4_TOLERANT_SYSTEM:
+                decoderManager.selectVideoDecoder(DecoderMode.SOFTWARE);
+                decoderManager.selectAudioDecoder(DecoderMode.AUTO);
+                break;
+            default:
+                decoderManager.selectVideoDecoder(DecoderMode.AUTO);
+                decoderManager.selectAudioDecoder(DecoderMode.AUTO);
+                break;
+        }
+    }
+
+    private void cancelPendingVideoFallback() {
+        videoFallbackSeq++;
+        if (pendingVideoFallback != null) {
+            handler.removeCallbacks(pendingVideoFallback);
+            pendingVideoFallback = null;
+        }
+        escalatingVideoFallback = false;
+    }
+
+    private void resetVideoDecoderState() {
+        cancelPendingVideoFallback();
+        videoFallbackStage = VideoCompatibility.FallbackStage.STANDARD;
+        videoHasBeenReady = false;
+        applyDecoderModeForStage(VideoCompatibility.FallbackStage.STANDARD);
+    }
+
+    private boolean hasUnrenderedMediaTrack(Tracks tracks) {
+        if (tracks == null) return false;
+        boolean hasVideoGroup = false;
+        boolean hasAudioGroup = false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_VIDEO && group.length > 0) hasVideoGroup = true;
+            else if (group.getType() == C.TRACK_TYPE_AUDIO && group.length > 0) hasAudioGroup = true;
+        }
+        if (!videoListening && hasVideoGroup && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+            return true;
+        }
+        return hasAudioGroup && !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO);
+    }
+
+    private void scheduleVideoFallback(String expectedVideoId, VideoCompatibility.FallbackStage nextStage) {
+        if (serviceDestroyed || player == null || expectedVideoId == null || nextStage == null || escalatingVideoFallback) {
+            return;
+        }
+        final boolean autoPlay = player.getPlayWhenReady();
+        cancelPendingVideoFallback();
+        final long seq = videoFallbackSeq;
+        escalatingVideoFallback = true;
+        pendingVideoFallback = () -> applyVideoFallbackStage(expectedVideoId, nextStage, seq, autoPlay);
+        handler.post(pendingVideoFallback);
+    }
+
+    private void applyVideoFallbackStage(
+            String id,
+            VideoCompatibility.FallbackStage stage,
+            long expectedSeq,
+            boolean autoPlay) {
+        if (expectedSeq != videoFallbackSeq) return;
+        pendingVideoFallback = null;
+        if (serviceDestroyed || player == null || id == null || !id.equals(videoId()) || activeVideoItem == null) {
+            escalatingVideoFallback = false;
+            return;
+        }
+        long currentPos = Math.max(0L, player.getCurrentPosition());
+        long resumePos = videoHasBeenReady
+                ? currentPos
+                : (currentPos > 0L
+                        ? currentPos
+                        : Math.max(0L, getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("position:" + id, 0L)));
+        boolean wasListening = videoListening;
+        float speed = player.getPlaybackParameters().speed;
+        videoFallbackStage = stage;
+        videoHasBeenReady = false;
+        player.stop();
+        applyDecoderModeForStage(stage);
+        if (trackSelector != null) {
+            trackSelector.setParameters(trackSelector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, wasListening));
+        } else {
+            player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, wasListening).build());
+        }
+        if (speed > 0f && speed != 1f) {
+            player.setPlaybackSpeed(speed);
+        }
+        player.setMediaSource(createVideoMediaSource(activeVideoItem, stage), resumePos);
+        escalatingVideoFallback = false;
+        if (autoPlay && (wasListening || videoSurfaceAttached)) {
+            pendingVideoStart = false;
+            player.prepare();
+            player.play();
+        } else {
+            pendingVideoStart = autoPlay;
+        }
+    }
+
     void openVideo(MediaItem item) {
-        if (player == null || mediaSession == null || item == null) return;
+        if (serviceDestroyed || player == null || mediaSession == null || item == null) return;
         if (item.mediaId.equals(videoId())) {
-            setListening(item.mediaId, false);
+            activeVideoItem = item;
+            if (videoSurfaceAttached) {
+                setListening(item.mediaId, false);
+            }
             if (player.getPlaybackState() == Player.STATE_ENDED) {
                 player.seekTo(0);
-                player.prepare();
-                player.play();
+                if (videoSurfaceAttached) {
+                    pendingVideoStart = false;
+                    player.prepare();
+                    player.play();
+                } else {
+                    pendingVideoStart = true;
+                }
             } else if (player.getPlayerError() != null) {
-                player.prepare();
-                player.play();
+                if (videoSurfaceAttached) {
+                    retryVideo(item.mediaId);
+                } else {
+                    pendingVideoStart = true;
+                }
+            } else if (!videoSurfaceAttached) {
+                pendingVideoStart = true;
             }
             return;
         }
         persistPosition();
         if (suspendedAudio == null) suspendedAudio = new AudioQueue(player);
         player.pause();
+        player.stop();
+        resetVideoDecoderState();
         player.setRepeatMode(Player.REPEAT_MODE_OFF);
         player.setShuffleModeEnabled(false);
         player.setPlaybackParameters(PlaybackParameters.DEFAULT);
-        player.setTrackSelectionParameters(suspendedAudio.trackSelection.buildUpon().clearOverrides().build());
+        if (trackSelector != null) {
+            trackSelector.setParameters(trackSelector.buildUponParameters()
+                    .clearOverrides()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false));
+        } else {
+            player.setTrackSelectionParameters(suspendedAudio.trackSelection.buildUpon()
+                    .clearOverrides()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .build());
+        }
+        activeVideoItem = item;
+        videoListening = false;
+        videoHasBeenReady = false;
         long position = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("position:" + item.mediaId, 0);
-        player.setMediaItem(item, position);
-        setListening(item.mediaId, false);
+        player.setMediaSource(createVideoMediaSource(item, videoFallbackStage), position);
         mediaSession.setSessionActivity(sessionActivity(VideoActivity.class));
-        player.prepare();
-        player.play();
+        // Wait for VideoActivity to attach its SurfaceView before starting MediaCodec decoding,
+        // avoiding PlaceholderSurface -> SurfaceView orientation switch failures on OEM hardware decoders.
+        if (videoSurfaceAttached) {
+            pendingVideoStart = false;
+            player.prepare();
+            player.play();
+        } else {
+            pendingVideoStart = true;
+        }
+    }
+
+    void onVideoSurfaceAttached(@Nullable String id) {
+        if (serviceDestroyed || player == null || id == null || !id.equals(videoId())) return;
+        videoSurfaceAttached = true;
+        setListening(id, false);
+        if (pendingVideoStart) {
+            pendingVideoStart = false;
+            if (player.getPlayerError() != null) {
+                retryVideo(id);
+                return;
+            }
+            if (player.getPlaybackState() == Player.STATE_IDLE) {
+                player.prepare();
+            }
+            player.play();
+        }
+    }
+
+    void onVideoSurfaceDetached(@Nullable String id) {
+        if (id == null || id.equals(videoId())) {
+            videoSurfaceAttached = false;
+        }
+    }
+
+    void retryVideo(@Nullable String id) {
+        if (serviceDestroyed || player == null || id == null || !id.equals(videoId())) return;
+        cancelPendingVideoFallback();
+        if (activeVideoItem == null) {
+            player.prepare();
+            player.play();
+            return;
+        }
+        PlaybackException error = player.getPlayerError();
+        VideoCompatibility.FallbackStage target = videoFallbackStage;
+        if (error != null) {
+            VideoCompatibility.FallbackStage next = VideoCompatibility.nextStage(
+                    videoFallbackStage, error.errorCode, error.getCause(), ffmpegAvailable);
+            if (next != null) {
+                target = next;
+            } else if (ffmpegAvailable && VideoCompatibility.isFormatOrCodecError(error.errorCode)) {
+                target = VideoCompatibility.FallbackStage.FFMPEG_FULL;
+            }
+        }
+        applyVideoFallbackStage(id, target, videoFallbackSeq, true);
     }
 
     void setListening(String id, boolean listen) {
         if (player == null || id == null || !id.equals(videoId())) return;
-        player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
-                .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen).build());
+        videoListening = listen;
+        if (trackSelector != null) {
+            trackSelector.setParameters(trackSelector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen));
+        } else {
+            player.setTrackSelectionParameters(player.getTrackSelectionParameters().buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen).build());
+        }
     }
 
     boolean pauseVideo(String id) {
@@ -631,17 +867,22 @@ public final class PlaybackService extends MediaSessionService {
         persistPosition();
         AudioQueue queue = suspendedAudio;
         suspendedAudio = null;
+        activeVideoItem = null;
+        videoListening = false;
+        videoSurfaceAttached = false;
+        pendingVideoStart = false;
         player.pause();
         player.stop();
-        setListening(id, false);
         player.clearMediaItems();
         mediaSession.setSessionActivity(sessionActivity(MainActivity.class));
-        if (queue == null) return;
-        player.setRepeatMode(queue.repeat);
-        player.setShuffleModeEnabled(queue.shuffle);
-        player.setPlaybackParameters(queue.parameters);
-        player.setTrackSelectionParameters(queue.trackSelection);
-        if (restoreAudio && !queue.items.isEmpty()) {
+        if (queue != null) {
+            player.setRepeatMode(queue.repeat);
+            player.setShuffleModeEnabled(queue.shuffle);
+            player.setPlaybackParameters(queue.parameters);
+            player.setTrackSelectionParameters(queue.trackSelection);
+        }
+        resetVideoDecoderState();
+        if (queue != null && restoreAudio && !queue.items.isEmpty()) {
             player.setMediaItems(queue.items, queue.index, queue.position);
             player.prepare();
         }
@@ -714,20 +955,67 @@ public final class PlaybackService extends MediaSessionService {
                 }
             };
 
-            DefaultMediaSourceFactory mediaSourceFactory = new DefaultMediaSourceFactory(this)
+            defaultMediaSourceFactory = new DefaultMediaSourceFactory(this)
                     .setDataSourceFactory(sourceFactory)
                     .setLoadErrorHandlingPolicy(loadErrorPolicy);
+            DefaultExtractorsFactory mp4TolerantExtractors = new DefaultExtractorsFactory()
+                    .setMp4ExtractorFlags(Mp4Extractor.FLAG_WORKAROUND_IGNORE_EDIT_LISTS);
+            mp4TolerantMediaSourceFactory = new DefaultMediaSourceFactory(sourceFactory, mp4TolerantExtractors)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy);
 
+            boolean hasFfmpeg = false;
+            try {
+                hasFfmpeg = FfmpegLibrary.isAvailable();
+            } catch (Throwable ignored) {
+                hasFfmpeg = false;
+            }
+            ffmpegAvailable = hasFfmpeg;
+            ffmpegMediaSourceFactory = ffmpegAvailable ? new FfmpegMediaSourceFactory(sourceFactory) : null;
+
+            trackSelector = new DefaultTrackSelector(this);
             AudioAttributes audioAttributes = new AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
                     .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                     .build();
 
-            player = new ExoPlayer.Builder(this)
-                    .setLoadControl(loadControl)
-                    .setHandleAudioBecomingNoisy(true)
-                    .setMediaSourceFactory(mediaSourceFactory)
-                    .build();
+            ExoPlayer builtPlayer = null;
+            try {
+                decoderManager = new DecoderManager(DecoderMode.AUTO, DecoderMode.AUTO);
+                NextRenderersFactory nextRenderersFactory = new NextRenderersFactory(this)
+                        .setDecoderManager(decoderManager);
+                nextRenderersFactory.setEnableDecoderFallback(true);
+                nextRenderersFactory.setExtensionRendererMode(
+                        ffmpegAvailable ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+                                : DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF);
+                builtPlayer = new ExoPlayer.Builder(this, nextRenderersFactory)
+                        .setTrackSelector(trackSelector)
+                        .setLoadControl(loadControl)
+                        .setHandleAudioBecomingNoisy(true)
+                        .setMediaSourceFactory(defaultMediaSourceFactory)
+                        .build();
+                decoderManager.attach(builtPlayer);
+            } catch (Throwable ignored) {
+                if (decoderManager != null) {
+                    try { decoderManager.detach(); } catch (Throwable ignoredDetach) {}
+                    decoderManager = null;
+                }
+                if (builtPlayer != null) {
+                    try { builtPlayer.release(); } catch (Throwable ignoredRelease) {}
+                    builtPlayer = null;
+                }
+                ffmpegAvailable = false;
+                ffmpegMediaSourceFactory = null;
+                trackSelector = new DefaultTrackSelector(this);
+                RenderersFactory fallbackFactory = new DefaultRenderersFactory(this)
+                        .setEnableDecoderFallback(true);
+                builtPlayer = new ExoPlayer.Builder(this, fallbackFactory)
+                        .setTrackSelector(trackSelector)
+                        .setLoadControl(loadControl)
+                        .setHandleAudioBecomingNoisy(true)
+                        .setMediaSourceFactory(defaultMediaSourceFactory)
+                        .build();
+            }
+            player = builtPlayer;
             player.setWakeMode(C.WAKE_MODE_NETWORK);
             player.setAudioAttributes(audioAttributes, true);
 
@@ -759,9 +1047,43 @@ public final class PlaybackService extends MediaSessionService {
                     }
                 }
                 @Override public void onPlaybackStateChanged(int state) {
-                    if (state == Player.STATE_ENDED) {
+                    if (state == Player.STATE_READY) {
+                        String activeId = videoId();
+                        if (activeId != null && activeVideoItem != null && activeId.equals(activeVideoItem.mediaId)) {
+                            if (!escalatingVideoFallback && hasUnrenderedMediaTrack(player.getCurrentTracks())) {
+                                VideoCompatibility.FallbackStage next = VideoCompatibility.nextStageForUnrenderedTrack(
+                                        videoFallbackStage, ffmpegAvailable);
+                                if (next != null) {
+                                    scheduleVideoFallback(activeId, next);
+                                    return;
+                                }
+                            }
+                            videoHasBeenReady = true;
+                        }
+                    } else if (state == Player.STATE_ENDED) {
                         persistPosition();
                         if ("track".equals(sleepMode)) finishTrackSleep();
+                    }
+                }
+                @Override public void onTracksChanged(Tracks tracks) {
+                    if (player.getPlaybackState() != Player.STATE_READY) return;
+                    String activeId = videoId();
+                    if (activeId != null && activeVideoItem != null && activeId.equals(activeVideoItem.mediaId)
+                            && !escalatingVideoFallback && hasUnrenderedMediaTrack(tracks)) {
+                        VideoCompatibility.FallbackStage next = VideoCompatibility.nextStageForUnrenderedTrack(
+                                videoFallbackStage, ffmpegAvailable);
+                        if (next != null) {
+                            scheduleVideoFallback(activeId, next);
+                        }
+                    }
+                }
+                @Override public void onPlayerError(PlaybackException error) {
+                    String activeId = videoId();
+                    if (activeId == null || activeVideoItem == null || !activeId.equals(activeVideoItem.mediaId)) return;
+                    VideoCompatibility.FallbackStage next = VideoCompatibility.nextStage(
+                            videoFallbackStage, error.errorCode, error.getCause(), ffmpegAvailable);
+                    if (next != null) {
+                        scheduleVideoFallback(activeId, next);
                     }
                 }
             });
@@ -1040,10 +1362,26 @@ public final class PlaybackService extends MediaSessionService {
             serviceDestroyed = true;
         }
         handler.removeCallbacks(saveProgress);
+        cancelPendingVideoFallback();
         clearSleep();
         persistPosition();
-        if (mediaSession != null) mediaSession.release();
-        if (player != null) player.release();
+        activeVideoItem = null;
+        videoListening = false;
+        videoSurfaceAttached = false;
+        pendingVideoStart = false;
+        videoHasBeenReady = false;
+        if (mediaSession != null) {
+            mediaSession.release();
+            mediaSession = null;
+        }
+        if (decoderManager != null) {
+            try { decoderManager.detach(); } catch (RuntimeException ignored) {}
+            decoderManager = null;
+        }
+        if (player != null) {
+            player.release();
+            player = null;
+        }
         synchronized (lanLock) {
             if (cachedLanClient != null) {
                 cachedLanClient.close();

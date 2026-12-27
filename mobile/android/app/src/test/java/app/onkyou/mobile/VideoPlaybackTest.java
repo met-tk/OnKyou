@@ -78,4 +78,96 @@ public class VideoPlaybackTest {
         assertEquals(2390, VideoWindow.aspectThousandths(1000, 100, 1f));
         assertEquals(1778, VideoWindow.aspectThousandths(0, 0, Float.NaN));
     }
+
+    @Test public void infersVideoMimeFromExtensionBeforeExtensionlessLanPath() {
+        String lanPath = "/v1/works/a0/videos/b1";
+        assertEquals("video/mp4", VideoCompatibility.mimeTypeFor(lanPath, ".mp4"));
+        assertEquals("video/mp4", VideoCompatibility.mimeTypeFor(lanPath, "M4V"));
+        assertEquals("video/x-matroska", VideoCompatibility.mimeTypeFor(lanPath, ".mkv"));
+        assertEquals("video/webm", VideoCompatibility.mimeTypeFor(lanPath, ".webm"));
+        assertEquals("video/quicktime", VideoCompatibility.mimeTypeFor(lanPath, ".mov"));
+        assertEquals("video/x-msvideo", VideoCompatibility.mimeTypeFor(lanPath, ".avi"));
+        assertEquals("video/mp4", VideoCompatibility.mimeTypeFor("https://192.168.1.2/clip.mp4?t=1", ""));
+        assertNull(VideoCompatibility.mimeTypeFor(lanPath, ""));
+        assertNull(VideoCompatibility.mimeTypeFor(lanPath, ".unknown"));
+    }
+
+    @Test public void fallbackLadderEscalatesDecoderParsingAndSurfaceErrorsWithoutLooping() {
+        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_DECODERS,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 4001, null, true));
+        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_FULL,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.FFMPEG_DECODERS, 4003, null, true));
+        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.FFMPEG_FULL, 4005, null, true));
+
+        assertEquals(VideoCompatibility.FallbackStage.MP4_TOLERANT_FFMPEG,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 3001, null, true));
+        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_FULL,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.MP4_TOLERANT_FFMPEG, 3003, null, true));
+        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.FFMPEG_FULL, 3001, null, true));
+
+        Throwable surfaceCrash = new IllegalArgumentException("native_setSurface failed");
+        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_DECODERS,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 1004, surfaceCrash, true));
+        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 2001, null, true));
+        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 1004, new IllegalStateException("other"), true));
+
+        assertEquals(VideoCompatibility.FallbackStage.SYSTEM_SOFTWARE,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 4001, null, false));
+        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.SYSTEM_SOFTWARE, 4001, null, false));
+        assertEquals(VideoCompatibility.FallbackStage.MP4_TOLERANT_SYSTEM,
+                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 3001, null, false));
+        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.MP4_TOLERANT_SYSTEM, 3001, null, false));
+
+        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_DECODERS,
+                VideoCompatibility.nextStageForUnrenderedTrack(VideoCompatibility.FallbackStage.STANDARD, true));
+        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_FULL,
+                VideoCompatibility.nextStageForUnrenderedTrack(VideoCompatibility.FallbackStage.FFMPEG_DECODERS, true));
+        assertNull(VideoCompatibility.nextStageForUnrenderedTrack(VideoCompatibility.FallbackStage.FFMPEG_FULL, true));
+    }
+
+    @Test public void describesVideoFailureWithShortDiagnosticCode() {
+        assertEquals("手机暂不支持这段视频的格式或编码（4001 · DECODER_INIT_FAILED）。",
+                VideoCompatibility.describeFailure(4001, "ERROR_CODE_DECODER_INIT_FAILED", "lan"));
+        assertEquals("无法读取视频，请检查文件权限（2005 · IO_FILE_NOT_FOUND）。",
+                VideoCompatibility.describeFailure(2005, "ERROR_CODE_IO_FILE_NOT_FOUND", "local"));
+        assertEquals("无法加载视频，请检查电脑和 Wi-Fi 连接（2001）。",
+                VideoCompatibility.describeFailure(2001, null, "lan"));
+    }
+
+    @Test public void verticalZoneRespectsEdgeDeadzonesAndSplitsLeftBrightnessRightVolume() {
+        assertEquals(VideoWindow.VerticalZone.BRIGHTNESS,
+                VideoWindow.verticalZone(200, 300, 1000, 800, 40, 100, 50));
+        assertEquals(VideoWindow.VerticalZone.VOLUME,
+                VideoWindow.verticalZone(700, 300, 1000, 800, 40, 100, 50));
+        assertEquals(VideoWindow.VerticalZone.NONE,
+                VideoWindow.verticalZone(20, 300, 1000, 800, 40, 100, 50));
+        assertEquals(VideoWindow.VerticalZone.NONE,
+                VideoWindow.verticalZone(980, 300, 1000, 800, 40, 100, 50));
+        assertEquals(VideoWindow.VerticalZone.NONE,
+                VideoWindow.verticalZone(200, 80, 1000, 800, 40, 100, 50));
+        assertEquals(VideoWindow.VerticalZone.NONE,
+                VideoWindow.verticalZone(700, 770, 1000, 800, 40, 100, 50));
+        assertEquals(VideoWindow.VerticalZone.NONE,
+                VideoWindow.verticalZone(Float.NaN, 300, 1000, 800, 40, 100, 50));
+    }
+
+    @Test public void verticalSwipeFractionVolumeStepAndSeekAccumulationWorkCleanly() {
+        assertEquals(1f, VideoWindow.swipeFraction(0.5f, -650f, 1000, 0.01f), 0.001f);
+        assertEquals(0.01f, VideoWindow.swipeFraction(0.5f, 650f, 1000, 0.01f), 0.001f);
+        assertEquals(0f, VideoWindow.swipeFraction(0.5f, 650f, 1000, 0f), 0.001f);
+        assertEquals(0.5f, VideoWindow.swipeFraction(0.5f, 0f, 1000, 0f), 0.001f);
+        assertEquals(0, VideoWindow.volumeStep(0f, 15));
+        assertEquals(8, VideoWindow.volumeStep(0.5f, 15));
+        assertEquals(15, VideoWindow.volumeStep(1.2f, 15));
+        assertEquals(0, VideoWindow.volumeStep(0.5f, 0));
+        assertEquals(68, VideoWindow.percent(0.684f));
+        assertEquals(0, VideoWindow.percent(-0.2f));
+        assertEquals(100, VideoWindow.percent(1.5f));
+        assertEquals("+10s", VideoWindow.formatSeekDeltaSeconds(10_000L));
+        assertEquals("-20s", VideoWindow.formatSeekDeltaSeconds(-20_000L));
+        assertEquals("0s", VideoWindow.formatSeekDeltaSeconds(0L));
+        assertEquals(20_000L, VideoWindow.accumulateSeekDelta(10_000L, 10_000L, 400L, 900L));
+        assertEquals(-10_000L, VideoWindow.accumulateSeekDelta(20_000L, -10_000L, 400L, 900L));
+        assertEquals(10_000L, VideoWindow.accumulateSeekDelta(20_000L, 10_000L, 1200L, 900L));
+    }
 }

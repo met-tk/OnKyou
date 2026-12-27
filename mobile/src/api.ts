@@ -251,7 +251,7 @@ interface NativeApi {
   request(options: { path: string; ifNoneMatch?: string }): Promise<{ data?: unknown; notModified?: boolean }>;
   image(options: { path: string; revision: string }): Promise<{ fileUri: string }>;
   play(options: { tracks: QueueTrack[]; index: number; revision: string; positionMs?: number; source?: LibrarySource }): Promise<void>;
-  openVideo(options: { path: string; title: string; source?: LibrarySource; workId?: string; entryId?: string }): Promise<void>;
+  openVideo(options: { path: string; title: string; source?: LibrarySource; workId?: string; entryId?: string; extension?: string }): Promise<void>;
   openCreatorProfile(): Promise<void>;
   openExternalUrl(options: { url: string }): Promise<void>;
   minimize(): Promise<void>;

@@ -13,11 +13,11 @@ const { DEFAULT_SHUTDOWN_DELAY_SEC, validShutdownDelaySec, sanitizeShutdownDelay
 const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
 const FOLDER_ICON_SIG_VERSION = 'v1';
 const AUDIO = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma']);
-const VIDEO = new Set(['.mp4']);
+const VIDEO = new Set(['.mp4', '.m4v', '.mkv', '.webm', '.mov']);
 const IMAGE = new Set(['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.gif', '.bmp', '.avif']);
 const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.ass', '.ssa']);
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
-const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
+const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.mov': 'video/quicktime', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
 const DESKTOP_LYRICS_MODES = new Set(['scroll', 'compact']);
 const DESKTOP_LYRICS_ALIGNS = new Set(['center', 'stagger']);
@@ -1025,7 +1025,7 @@ class LibraryStore {
       const groups = new Map();
       const rootId = extractId(path.basename(root.path));
       const mediaEntries = entries.filter(entry => entry.type === 'audio' || entry.type === 'video');
-      const formatFoldersOnly = mediaEntries.length > 0 && mediaEntries.every(entry => /^(wav|mp3|flac|m4a|ogg|opus|aac|wma|mp4|audio|tracks|video|音声|音源|视频|映像)$/i.test(entry.path.split('/')[0]));
+      const formatFoldersOnly = mediaEntries.length > 0 && mediaEntries.every(entry => /^(wav|mp3|flac|m4a|ogg|opus|aac|wma|mp4|m4v|mkv|webm|mov|audio|tracks|video|音声|音源|视频|映像)$/i.test(entry.path.split('/')[0]));
       const directMedia = formatFoldersOnly || mediaEntries.some(entry => !entry.parent);
       for (const entry of mediaEntries) {
         const absoluteMedia = path.join(root.path, ...entry.path.split('/'));

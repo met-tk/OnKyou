@@ -1495,6 +1495,7 @@ function App() {
         source: librarySource,
         workId: work.id,
         entryId: selected.id,
+        extension: selected.extension,
       });
     } catch (failure) { setWorkError(errorMessage(failure)); }
   };

@@ -191,6 +191,32 @@ test('纯 MP4 作品和混合媒体作品都会入库，视频只从已登记路
   assert.equal((await store.mediaResponse(new Request(mediaUrl(videoOnly.id, '../secret.mp4')))).status, 404);
 });
 
+test('常见视频容器（m4v / mkv / webm / mov）会被识别为视频并返回正确 MIME 与 Range', async t => {
+  const { root, write, store } = await fixture(t);
+  await write('RJ456789/a.m4v', '0123456789');
+  await write('RJ456789/b.mkv', 'abcdefghij');
+  await write('RJ456789/c.webm', 'klmnopqrst');
+  await write('RJ456789/d.mov', 'uvwxyz0123');
+  const library = await store.addRoot(root);
+  const work = library.works.find(item => item.rjId === 'RJ456789');
+  assert.equal(work.videoCount, 4);
+  assert.deepEqual(work.formats, ['M4V', 'MKV', 'MOV', 'WEBM']);
+  const entries = (await store.getEntries(work.id)).filter(item => item.type === 'video');
+  assert.equal(entries.length, 4);
+  const expected = {
+    '.m4v': 'video/mp4',
+    '.mkv': 'video/x-matroska',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+  };
+  for (const entry of entries) {
+    const res = await store.mediaResponse(new Request(entry.url, { headers: { Range: 'bytes=1-4' } }));
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('content-type'), expected[entry.extension]);
+    assert.equal((await res.text()).length, 4);
+  }
+});
+
 test('批量 DLsite 匹配只接受唯一且名称吻合的候选，已同步作品和模糊候选保持原状', async t => {
   const calls = [];
   const searchCard = (id, title, circle = '音声社') => `<li data-list_item_product_id="${id}"><dd class="work_name"><a>${title}</a></dd><dd class="maker_name"><a>${circle}</a></dd></li>`;

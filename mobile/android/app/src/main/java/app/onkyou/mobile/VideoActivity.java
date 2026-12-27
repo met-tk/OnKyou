@@ -74,7 +74,7 @@ public final class VideoActivity extends Activity {
         playerView.setShowPreviousButton(false);
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
         root.addView(playerView);
-        gestures = VideoControls.attach(playerView);
+        gestures = VideoControls.attach(playerView, this);
 
         toolbar = new LinearLayout(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
@@ -109,12 +109,21 @@ public final class VideoActivity extends Activity {
         if (Build.VERSION.SDK_INT < 26 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
             pip.setVisibility(View.GONE);
         }
-        autoRotate = addButton(toolbar, R.drawable.ic_video_unlocked, "重力自动旋转", view ->
-                selectOrientation(automatic() ? ActivityInfo.SCREEN_ORIENTATION_LOCKED
-                        : ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR));
-        rotate = addButton(toolbar, R.drawable.ic_video_rotate, "切换横竖屏", view ->
-                selectOrientation(landscape() ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-                        : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE));
+        autoRotate = addButton(toolbar, R.drawable.ic_video_unlocked, "重力自动旋转", view -> {
+            boolean locking = automatic();
+            selectOrientation(locking ? ActivityInfo.SCREEN_ORIENTATION_LOCKED
+                    : ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR);
+            if (gestures != null) {
+                gestures.showCenterIcon(locking ? R.drawable.ic_video_locked : R.drawable.ic_video_unlocked);
+            }
+        });
+        rotate = addButton(toolbar, R.drawable.ic_video_rotate, "切换横竖屏", view -> {
+            selectOrientation(landscape() ? ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+            if (gestures != null) {
+                gestures.showCenterIcon(R.drawable.ic_video_rotate);
+            }
+        });
         updateRotationLabel();
         enable(listen, false);
         enable(pip, false);
@@ -130,7 +139,13 @@ public final class VideoActivity extends Activity {
         errorText.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         errorPanel.addView(errorText, new LinearLayout.LayoutParams(-1, -2));
         retry = addButton(errorPanel, R.drawable.ic_video_retry, "重试", view -> {
-            if (controller != null) { controller.prepare(); controller.play(); }
+            PlaybackService service = PlaybackService.current();
+            if (service != null && videoId != null && videoId.equals(service.videoId())) {
+                service.retryVideo(videoId);
+            } else if (controller != null) {
+                controller.prepare();
+                controller.play();
+            }
         });
         errorPanel.setVisibility(View.GONE);
         root.addView(errorPanel, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
@@ -149,7 +164,6 @@ public final class VideoActivity extends Activity {
         PlaybackService service = PlaybackService.current();
         videoId = service == null ? null : service.videoId();
         if (videoId == null) { finish(); return; }
-        service.setListening(videoId, false);
         SessionToken token = new SessionToken(this, new ComponentName(this, PlaybackService.class));
         ListenableFuture<MediaController> pending = new MediaController.Builder(this, token).buildAsync();
         connection = pending;
@@ -166,8 +180,23 @@ public final class VideoActivity extends Activity {
             playerView.setPlayer(controller);
             refresh();
             if (isFinishing()) return;
-            if (videoId.equals(resumeId)) controller.play();
+            String expectedVideoId = videoId;
+            boolean shouldResume = expectedVideoId != null && expectedVideoId.equals(resumeId);
             resumeId = null;
+            playerView.post(() -> {
+                if (connection != pending || isFinishing() || controller == null) return;
+                PlaybackService current = PlaybackService.current();
+                if (current != null && expectedVideoId != null) {
+                    current.onVideoSurfaceAttached(expectedVideoId);
+                }
+                if (shouldResume && controller.getPlayerError() == null) {
+                    if (controller.getPlaybackState() == Player.STATE_IDLE) {
+                        controller.prepare();
+                    }
+                    controller.play();
+                }
+                refresh();
+            });
             if (!inPip()) playerView.showController();
         }, ContextCompat.getMainExecutor(this));
     }
@@ -177,7 +206,21 @@ public final class VideoActivity extends Activity {
         gestures.cancel();
         setIntent(intent);
         listening = false;
-        if (controller != null) refresh();
+        PlaybackService service = PlaybackService.current();
+        String currentId = service == null ? null : service.videoId();
+        if (currentId != null) videoId = currentId;
+        if (controller != null) {
+            if (service != null && videoId != null) {
+                String expectedVideoId = videoId;
+                playerView.post(() -> {
+                    if (isFinishing() || controller == null) return;
+                    PlaybackService active = PlaybackService.current();
+                    if (active != null) active.onVideoSurfaceAttached(expectedVideoId);
+                    refresh();
+                });
+            }
+            refresh();
+        }
     }
 
     @Override protected void onResume() {
@@ -197,6 +240,7 @@ public final class VideoActivity extends Activity {
 
     @Override protected void onStop() {
         PlaybackService service = PlaybackService.current();
+        if (service != null) service.onVideoSurfaceDetached(videoId);
         if (service != null && videoId != null && videoId.equals(service.videoId())) {
             switch (VideoWindow.onStop(listening, isFinishing())) {
                 case KEEP_AUDIO: break;
@@ -225,14 +269,16 @@ public final class VideoActivity extends Activity {
     private void refresh() {
         MediaItem item = controller.getCurrentMediaItem();
         VideoSource video = item == null ? null : VideoSource.fromMediaId(item.mediaId);
-        if (item == null || !item.mediaId.equals(videoId) || inPip() || controller.getPlayerError() != null) {
+        PlaybackService service = PlaybackService.current();
+        boolean recovering = item != null && service != null && service.isRecoveringVideo(item.mediaId);
+        PlaybackException failure = recovering ? null : controller.getPlayerError();
+        if (item == null || !item.mediaId.equals(videoId) || inPip() || failure != null) {
             gestures.cancel();
         }
         if (video == null) { finish(); return; }
         videoId = item.mediaId;
         title.setText(item.mediaMetadata.title);
         boolean small = inPip();
-        PlaybackException failure = controller.getPlayerError();
         boolean ready = controller.getPlaybackState() == Player.STATE_READY;
         enable(listen, ready && controller.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_AUDIO));
         enable(pip, ready && controller.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_VIDEO));
@@ -242,12 +288,9 @@ public final class VideoActivity extends Activity {
         errorPanel.setVisibility(!small && failure != null ? View.VISIBLE : View.GONE);
         if (small) toolbar.setVisibility(View.GONE);
         else if (failure != null) {
-            boolean unsupported = (failure.errorCode >= 3001 && failure.errorCode <= 3004)
-                    || (failure.errorCode >= 4000 && failure.errorCode < 5000);
-            errorText.setText(unsupported ? "手机不支持这段视频的格式或编码。"
-                    : "local".equals(video.source) ? "无法读取视频，请检查文件权限。"
-                    : "无法加载视频，请检查电脑和 Wi-Fi 连接。");
-            retry.setVisibility(unsupported ? View.GONE : View.VISIBLE);
+            errorText.setText(VideoCompatibility.describeFailure(
+                    failure.errorCode, failure.getErrorCodeName(), video.source));
+            retry.setVisibility(View.VISIBLE);
             toolbar.setVisibility(View.VISIBLE);
         }
     }
@@ -287,7 +330,7 @@ public final class VideoActivity extends Activity {
 
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
-        if (gestures != null) gestures.cancel();
+        if (gestures != null) gestures.cancelActiveGesture();
         updateRotationLabel();
     }
 
