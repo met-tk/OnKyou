@@ -92,37 +92,100 @@ public class VideoPlaybackTest {
         assertNull(VideoCompatibility.mimeTypeFor(lanPath, ".unknown"));
     }
 
-    @Test public void fallbackLadderEscalatesDecoderParsingAndSurfaceErrorsWithoutLooping() {
-        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_DECODERS,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 4001, null, true));
-        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_FULL,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.FFMPEG_DECODERS, 4003, null, true));
-        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.FFMPEG_FULL, 4005, null, true));
+    @Test public void fallbackLadderPrioritizesHardwareAndDecouplesAudioVideoAndContainer() {
+        VideoCompatibility.PlaybackPlan initial = VideoCompatibility.PlaybackPlan.INITIAL;
+        assertEquals(VideoCompatibility.VideoDecoderStage.HARDWARE, initial.video);
+        assertEquals(VideoCompatibility.AudioDecoderStage.AUTO, initial.audio);
+        assertEquals(VideoCompatibility.DemuxStage.STANDARD, initial.demux);
 
-        assertEquals(VideoCompatibility.FallbackStage.MP4_TOLERANT_FFMPEG,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 3001, null, true));
-        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_FULL,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.MP4_TOLERANT_FFMPEG, 3003, null, true));
-        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.FFMPEG_FULL, 3001, null, true));
+        // Video decoder failure escalates HARDWARE -> SYSTEM_SOFTWARE -> FFMPEG -> FFMPEG_FULL -> null.
+        VideoCompatibility.PlaybackPlan v1 = VideoCompatibility.nextPlan(
+                initial, 4001, null, "MediaCodecVideoRenderer", "video/avc", true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.SYSTEM_SOFTWARE,
+                VideoCompatibility.AudioDecoderStage.AUTO,
+                VideoCompatibility.DemuxStage.STANDARD), v1);
+        VideoCompatibility.PlaybackPlan v2 = VideoCompatibility.nextPlan(
+                v1, 4003, null, "MediaCodecVideoRenderer", "video/avc", true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.FFMPEG,
+                VideoCompatibility.AudioDecoderStage.AUTO,
+                VideoCompatibility.DemuxStage.STANDARD), v2);
+        VideoCompatibility.PlaybackPlan v3 = VideoCompatibility.nextPlan(
+                v2, 4005, null, "FfmpegVideoRenderer", "video/avc", true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.FFMPEG,
+                VideoCompatibility.AudioDecoderStage.FFMPEG,
+                VideoCompatibility.DemuxStage.FFMPEG_FULL), v3);
+        assertNull(VideoCompatibility.nextPlan(v3, 4005, null, "FfmpegVideoRenderer", "video/avc", true));
 
+        // Audio-only failure or silent audio track MUST keep video on HARDWARE.
+        VideoCompatibility.PlaybackPlan a1 = VideoCompatibility.nextPlan(
+                initial, 4001, null, "MediaCodecAudioRenderer", "audio/ac3", true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.HARDWARE,
+                VideoCompatibility.AudioDecoderStage.FFMPEG,
+                VideoCompatibility.DemuxStage.STANDARD), a1);
+        VideoCompatibility.PlaybackPlan a2 = VideoCompatibility.nextPlan(
+                a1, 4003, null, "FfmpegAudioRenderer", "audio/ac3", true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.HARDWARE,
+                VideoCompatibility.AudioDecoderStage.FFMPEG,
+                VideoCompatibility.DemuxStage.FFMPEG_FULL), a2);
+        assertNull(VideoCompatibility.nextPlan(a2, 4003, null, "FfmpegAudioRenderer", "audio/ac3", true));
+
+        VideoCompatibility.PlaybackPlan silentAudio = VideoCompatibility.nextPlanForUnrenderedTracks(
+                initial, false, true, true);
+        assertEquals(VideoCompatibility.VideoDecoderStage.HARDWARE, silentAudio.video);
+        assertEquals(VideoCompatibility.AudioDecoderStage.FFMPEG, silentAudio.audio);
+
+        // Container error keeps video on HARDWARE through MP4_TOLERANT and FFMPEG_FULL first.
+        VideoCompatibility.PlaybackPlan c1 = VideoCompatibility.nextPlan(initial, 3001, null, null, null, true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.HARDWARE,
+                VideoCompatibility.AudioDecoderStage.AUTO,
+                VideoCompatibility.DemuxStage.MP4_TOLERANT), c1);
+        VideoCompatibility.PlaybackPlan c2 = VideoCompatibility.nextPlan(c1, 3003, null, null, null, true);
+        assertEquals(new VideoCompatibility.PlaybackPlan(
+                VideoCompatibility.VideoDecoderStage.HARDWARE,
+                VideoCompatibility.AudioDecoderStage.AUTO,
+                VideoCompatibility.DemuxStage.FFMPEG_FULL), c2);
+        assertNull(VideoCompatibility.nextPlan(c2, 3003, null, null, null, true));
+        assertNull(VideoCompatibility.nextPlan(c1, 3003, null, null, null, false));
+
+        // Surface runtime crash still falls back; network IO error never falls back.
         Throwable surfaceCrash = new IllegalArgumentException("native_setSurface failed");
-        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_DECODERS,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 1004, surfaceCrash, true));
-        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 2001, null, true));
-        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 1004, new IllegalStateException("other"), true));
+        assertEquals(VideoCompatibility.VideoDecoderStage.SYSTEM_SOFTWARE,
+                VideoCompatibility.nextPlan(initial, 1004, surfaceCrash, null, null, true).video);
+        assertNull(VideoCompatibility.nextPlan(initial, 2001, null, null, null, true));
+        assertNull(VideoCompatibility.nextPlan(initial, 1004, new IllegalStateException("other"), null, null, true));
 
-        assertEquals(VideoCompatibility.FallbackStage.SYSTEM_SOFTWARE,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 4001, null, false));
-        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.SYSTEM_SOFTWARE, 4001, null, false));
-        assertEquals(VideoCompatibility.FallbackStage.MP4_TOLERANT_SYSTEM,
-                VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.STANDARD, 3001, null, false));
-        assertNull(VideoCompatibility.nextStage(VideoCompatibility.FallbackStage.MP4_TOLERANT_SYSTEM, 3001, null, false));
+        // Without FFmpeg, video still degrades HARDWARE -> SYSTEM_SOFTWARE -> null.
+        VideoCompatibility.PlaybackPlan noFf = VideoCompatibility.nextPlan(
+                initial, 4001, null, "MediaCodecVideoRenderer", "video/avc", false);
+        assertEquals(VideoCompatibility.VideoDecoderStage.SYSTEM_SOFTWARE, noFf.video);
+        assertNull(VideoCompatibility.nextPlan(noFf, 4001, null, "MediaCodecVideoRenderer", "video/avc", false));
 
-        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_DECODERS,
-                VideoCompatibility.nextStageForUnrenderedTrack(VideoCompatibility.FallbackStage.STANDARD, true));
-        assertEquals(VideoCompatibility.FallbackStage.FFMPEG_FULL,
-                VideoCompatibility.nextStageForUnrenderedTrack(VideoCompatibility.FallbackStage.FFMPEG_DECODERS, true));
-        assertNull(VideoCompatibility.nextStageForUnrenderedTrack(VideoCompatibility.FallbackStage.FFMPEG_FULL, true));
+        // FFmpeg thread count stays balanced for big.LITTLE mobile CPUs.
+        assertEquals(2, VideoCompatibility.optimalFfmpegThreads(1));
+        assertEquals(4, VideoCompatibility.optimalFfmpegThreads(4));
+        assertEquals(6, VideoCompatibility.optimalFfmpegThreads(8));
+        assertEquals(4, VideoCompatibility.optimalFfmpegThreads(0));
+
+        // LoadControl heap buffer cap scales safely with device Java heap ceiling.
+        int mib = 1024 * 1024;
+        int media3Audio = 13 * mib;
+        int media3Video = 138 * mib;
+        assertEquals((128L * mib / 100L) * 35L, VideoCompatibility.targetBufferBytes(128L * mib, media3Video));
+        assertEquals((128L * mib / 100L) * 35L, VideoCompatibility.targetBufferBytes(128L * mib, media3Audio));
+        assertEquals(48 * mib, VideoCompatibility.targetBufferBytes(192L * mib, media3Audio));
+        assertEquals((192L * mib / 100L) * 35L, VideoCompatibility.targetBufferBytes(192L * mib, media3Video));
+        assertEquals(48 * mib, VideoCompatibility.targetBufferBytes(256L * mib, media3Audio));
+        assertEquals((256L * mib / 100L) * 35L, VideoCompatibility.targetBufferBytes(256L * mib, media3Video));
+        assertEquals(96 * mib, VideoCompatibility.targetBufferBytes(512L * mib, media3Video));
+        assertEquals(96 * mib, VideoCompatibility.targetBufferBytes(Long.MAX_VALUE, media3Video));
+        assertEquals(64 * mib, VideoCompatibility.targetBufferBytes(0L, media3Video));
+        assertEquals(32 * mib, VideoCompatibility.targetBufferBytes(64L * mib, media3Video));
     }
 
     @Test public void describesVideoFailureWithShortDiagnosticCode() {

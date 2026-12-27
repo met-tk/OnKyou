@@ -31,12 +31,18 @@ import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
+import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
-import androidx.media3.exoplayer.RenderersFactory;
+import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector;
+import androidx.media3.exoplayer.trackselection.ExoTrackSelection;
+import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.video.VideoRendererEventListener;
 import androidx.media3.extractor.DefaultExtractorsFactory;
 import androidx.media3.extractor.mp4.Mp4Extractor;
 import androidx.media3.session.MediaSession;
@@ -48,6 +54,7 @@ import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderManager;
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.DecoderMode;
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary;
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegMediaSourceFactory;
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer;
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory;
 
 import org.json.JSONObject;
@@ -563,7 +570,7 @@ public final class PlaybackService extends MediaSessionService {
     @Nullable private DecoderManager decoderManager;
     private boolean ffmpegAvailable;
     @Nullable private MediaItem activeVideoItem;
-    private VideoCompatibility.FallbackStage videoFallbackStage = VideoCompatibility.FallbackStage.STANDARD;
+    private VideoCompatibility.PlaybackPlan videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
     private boolean videoListening;
     private boolean videoSurfaceAttached;
     private boolean pendingVideoStart;
@@ -614,37 +621,38 @@ public final class PlaybackService extends MediaSessionService {
         return escalatingVideoFallback && id != null && id.equals(videoId());
     }
 
-    private MediaSource createVideoMediaSource(MediaItem item, VideoCompatibility.FallbackStage stage) {
-        if (stage == VideoCompatibility.FallbackStage.FFMPEG_FULL && ffmpegMediaSourceFactory != null) {
+    boolean isVideoSurfaceAttached() {
+        return videoSurfaceAttached && videoId() != null;
+    }
+
+    private MediaSource createVideoMediaSource(MediaItem item, VideoCompatibility.DemuxStage demux) {
+        if (demux == VideoCompatibility.DemuxStage.FFMPEG_FULL && ffmpegMediaSourceFactory != null) {
             return ffmpegMediaSourceFactory.createMediaSource(item);
         }
-        if ((stage == VideoCompatibility.FallbackStage.MP4_TOLERANT_FFMPEG
-                || stage == VideoCompatibility.FallbackStage.MP4_TOLERANT_SYSTEM)
-                && mp4TolerantMediaSourceFactory != null) {
+        if (demux == VideoCompatibility.DemuxStage.MP4_TOLERANT && mp4TolerantMediaSourceFactory != null) {
             return mp4TolerantMediaSourceFactory.createMediaSource(item);
         }
         return defaultMediaSourceFactory.createMediaSource(item);
     }
 
-    private void applyDecoderModeForStage(VideoCompatibility.FallbackStage stage) {
+    private void applyDecoderModeForPlan(VideoCompatibility.PlaybackPlan plan) {
         if (decoderManager == null) return;
-        switch (stage) {
-            case FFMPEG_DECODERS:
-            case MP4_TOLERANT_FFMPEG:
-            case FFMPEG_FULL:
-                decoderManager.selectVideoDecoder(DecoderMode.FFMPEG);
-                decoderManager.selectAudioDecoder(DecoderMode.FFMPEG);
+        DecoderMode videoMode;
+        switch (plan.video) {
+            case HARDWARE:
+                videoMode = DecoderMode.HARDWARE;
                 break;
             case SYSTEM_SOFTWARE:
-            case MP4_TOLERANT_SYSTEM:
-                decoderManager.selectVideoDecoder(DecoderMode.SOFTWARE);
-                decoderManager.selectAudioDecoder(DecoderMode.AUTO);
+                videoMode = DecoderMode.SOFTWARE;
                 break;
             default:
-                decoderManager.selectVideoDecoder(DecoderMode.AUTO);
-                decoderManager.selectAudioDecoder(DecoderMode.AUTO);
+                videoMode = DecoderMode.FFMPEG;
                 break;
         }
+        DecoderMode audioMode = plan.audio == VideoCompatibility.AudioDecoderStage.FFMPEG
+                ? DecoderMode.FFMPEG : DecoderMode.AUTO;
+        decoderManager.selectVideoDecoder(videoMode);
+        decoderManager.selectAudioDecoder(audioMode);
     }
 
     private void cancelPendingVideoFallback() {
@@ -656,42 +664,68 @@ public final class PlaybackService extends MediaSessionService {
         escalatingVideoFallback = false;
     }
 
-    private void resetVideoDecoderState() {
+    private void resetAudioDefaultDecoderState() {
         cancelPendingVideoFallback();
-        videoFallbackStage = VideoCompatibility.FallbackStage.STANDARD;
+        videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
         videoHasBeenReady = false;
-        applyDecoderModeForStage(VideoCompatibility.FallbackStage.STANDARD);
+        if (decoderManager != null) {
+            decoderManager.selectVideoDecoder(DecoderMode.AUTO);
+            decoderManager.selectAudioDecoder(DecoderMode.AUTO);
+        }
     }
 
-    private boolean hasUnrenderedMediaTrack(Tracks tracks) {
-        if (tracks == null) return false;
-        boolean hasVideoGroup = false;
-        boolean hasAudioGroup = false;
+    private boolean hasUnrenderedVideoTrack(Tracks tracks) {
+        if (tracks == null || videoListening) return false;
         for (Tracks.Group group : tracks.getGroups()) {
-            if (group.getType() == C.TRACK_TYPE_VIDEO && group.length > 0) hasVideoGroup = true;
-            else if (group.getType() == C.TRACK_TYPE_AUDIO && group.length > 0) hasAudioGroup = true;
+            if (group.getType() == C.TRACK_TYPE_VIDEO && group.length > 0) {
+                return !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO);
+            }
         }
-        if (!videoListening && hasVideoGroup && !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
-            return true;
-        }
-        return hasAudioGroup && !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO);
+        return false;
     }
 
-    private void scheduleVideoFallback(String expectedVideoId, VideoCompatibility.FallbackStage nextStage) {
-        if (serviceDestroyed || player == null || expectedVideoId == null || nextStage == null || escalatingVideoFallback) {
+    private boolean hasUnrenderedAudioTrack(Tracks tracks) {
+        if (tracks == null) return false;
+        for (Tracks.Group group : tracks.getGroups()) {
+            if (group.getType() == C.TRACK_TYPE_AUDIO && group.length > 0) {
+                return !tracks.isTypeSelected(C.TRACK_TYPE_AUDIO);
+            }
+        }
+        return false;
+    }
+
+    @Nullable
+    private static String extractRendererName(@Nullable PlaybackException error) {
+        if (error instanceof ExoPlaybackException) {
+            return ((ExoPlaybackException) error).rendererName;
+        }
+        return null;
+    }
+
+    @Nullable
+    private static String extractRendererMimeType(@Nullable PlaybackException error) {
+        if (error instanceof ExoPlaybackException) {
+            ExoPlaybackException exo = (ExoPlaybackException) error;
+            return exo.rendererFormat == null ? null : exo.rendererFormat.sampleMimeType;
+        }
+        return null;
+    }
+
+    private void scheduleVideoFallback(String expectedVideoId, VideoCompatibility.PlaybackPlan nextPlan) {
+        if (serviceDestroyed || player == null || expectedVideoId == null || nextPlan == null || escalatingVideoFallback) {
             return;
         }
         final boolean autoPlay = player.getPlayWhenReady();
         cancelPendingVideoFallback();
         final long seq = videoFallbackSeq;
         escalatingVideoFallback = true;
-        pendingVideoFallback = () -> applyVideoFallbackStage(expectedVideoId, nextStage, seq, autoPlay);
+        pendingVideoFallback = () -> applyVideoFallbackPlan(expectedVideoId, nextPlan, seq, autoPlay);
         handler.post(pendingVideoFallback);
     }
 
-    private void applyVideoFallbackStage(
+    private void applyVideoFallbackPlan(
             String id,
-            VideoCompatibility.FallbackStage stage,
+            VideoCompatibility.PlaybackPlan plan,
             long expectedSeq,
             boolean autoPlay) {
         if (expectedSeq != videoFallbackSeq) return;
@@ -708,10 +742,10 @@ public final class PlaybackService extends MediaSessionService {
                         : Math.max(0L, getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("position:" + id, 0L)));
         boolean wasListening = videoListening;
         float speed = player.getPlaybackParameters().speed;
-        videoFallbackStage = stage;
+        videoPlan = plan;
         videoHasBeenReady = false;
         player.stop();
-        applyDecoderModeForStage(stage);
+        applyDecoderModeForPlan(plan);
         if (trackSelector != null) {
             trackSelector.setParameters(trackSelector.buildUponParameters()
                     .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, wasListening));
@@ -722,7 +756,7 @@ public final class PlaybackService extends MediaSessionService {
         if (speed > 0f && speed != 1f) {
             player.setPlaybackSpeed(speed);
         }
-        player.setMediaSource(createVideoMediaSource(activeVideoItem, stage), resumePos);
+        player.setMediaSource(createVideoMediaSource(activeVideoItem, plan.demux), resumePos);
         escalatingVideoFallback = false;
         if (autoPlay && (wasListening || videoSurfaceAttached)) {
             pendingVideoStart = false;
@@ -764,7 +798,10 @@ public final class PlaybackService extends MediaSessionService {
         if (suspendedAudio == null) suspendedAudio = new AudioQueue(player);
         player.pause();
         player.stop();
-        resetVideoDecoderState();
+        cancelPendingVideoFallback();
+        videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
+        videoHasBeenReady = false;
+        applyDecoderModeForPlan(videoPlan);
         player.setRepeatMode(Player.REPEAT_MODE_OFF);
         player.setShuffleModeEnabled(false);
         player.setPlaybackParameters(PlaybackParameters.DEFAULT);
@@ -780,9 +817,8 @@ public final class PlaybackService extends MediaSessionService {
         }
         activeVideoItem = item;
         videoListening = false;
-        videoHasBeenReady = false;
         long position = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("position:" + item.mediaId, 0);
-        player.setMediaSource(createVideoMediaSource(item, videoFallbackStage), position);
+        player.setMediaSource(createVideoMediaSource(item, videoPlan.demux), position);
         mediaSession.setSessionActivity(sessionActivity(VideoActivity.class));
         // Wait for VideoActivity to attach its SurfaceView before starting MediaCodec decoding,
         // avoiding PlaceholderSurface -> SurfaceView orientation switch failures on OEM hardware decoders.
@@ -827,17 +863,21 @@ public final class PlaybackService extends MediaSessionService {
             return;
         }
         PlaybackException error = player.getPlayerError();
-        VideoCompatibility.FallbackStage target = videoFallbackStage;
+        VideoCompatibility.PlaybackPlan target = videoPlan;
         if (error != null) {
-            VideoCompatibility.FallbackStage next = VideoCompatibility.nextStage(
-                    videoFallbackStage, error.errorCode, error.getCause(), ffmpegAvailable);
+            VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlan(
+                    videoPlan, error.errorCode, error.getCause(),
+                    extractRendererName(error), extractRendererMimeType(error), ffmpegAvailable);
             if (next != null) {
                 target = next;
             } else if (ffmpegAvailable && VideoCompatibility.isFormatOrCodecError(error.errorCode)) {
-                target = VideoCompatibility.FallbackStage.FFMPEG_FULL;
+                target = new VideoCompatibility.PlaybackPlan(
+                        VideoCompatibility.VideoDecoderStage.FFMPEG,
+                        VideoCompatibility.AudioDecoderStage.FFMPEG,
+                        VideoCompatibility.DemuxStage.FFMPEG_FULL);
             }
         }
-        applyVideoFallbackStage(id, target, videoFallbackSeq, true);
+        applyVideoFallbackPlan(id, target, videoFallbackSeq, true);
     }
 
     void setListening(String id, boolean listen) {
@@ -881,7 +921,7 @@ public final class PlaybackService extends MediaSessionService {
             player.setPlaybackParameters(queue.parameters);
             player.setTrackSelectionParameters(queue.trackSelection);
         }
-        resetVideoDecoderState();
+        resetAudioDefaultDecoderState();
         if (queue != null && restoreAudio && !queue.items.isEmpty()) {
             player.setMediaItems(queue.items, queue.index, queue.position);
             player.prepare();
@@ -934,11 +974,26 @@ public final class PlaybackService extends MediaSessionService {
             DataSource.Factory lanHttpFactory = ReconnectingLanDataSource::new;
             DefaultDataSource.Factory sourceFactory = new DefaultDataSource.Factory(this, lanHttpFactory);
 
-            DefaultLoadControl loadControl = new DefaultLoadControl.Builder()
-                    .setBufferDurationsMs(30_000, 90_000, 1_500, 3_000)
-                    .setTargetBufferBytes(48 * 1024 * 1024)
-                    .setPrioritizeTimeOverSizeThresholds(false)
-                    .build();
+            // Keep 48 MB floor for lossless LAN audio while capping streaming video buffers safely inside Java heap.
+            final long maxHeapBytes = Runtime.getRuntime().maxMemory();
+            DefaultLoadControl loadControl = new DefaultLoadControl(
+                    new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE),
+                    30_000, 30_000,
+                    90_000, 90_000,
+                    1_500, 1_500,
+                    3_000, 3_000,
+                    C.LENGTH_UNSET,
+                    false, false,
+                    0, false) {
+                @Override
+                protected int calculateTargetBufferBytes(
+                        LoadControl.Parameters parameters,
+                        ExoTrackSelection[] trackSelectionArray) {
+                    return VideoCompatibility.targetBufferBytes(
+                            maxHeapBytes,
+                            super.calculateTargetBufferBytes(parameters, trackSelectionArray));
+                }
+            };
 
             DefaultLoadErrorHandlingPolicy loadErrorPolicy = new DefaultLoadErrorHandlingPolicy(5) {
                 @Override
@@ -981,8 +1036,36 @@ public final class PlaybackService extends MediaSessionService {
             ExoPlayer builtPlayer = null;
             try {
                 decoderManager = new DecoderManager(DecoderMode.AUTO, DecoderMode.AUTO);
-                NextRenderersFactory nextRenderersFactory = new NextRenderersFactory(this)
-                        .setDecoderManager(decoderManager);
+                final int ffmpegThreads = VideoCompatibility.optimalFfmpegThreads(
+                        Runtime.getRuntime().availableProcessors());
+                NextRenderersFactory nextRenderersFactory = new NextRenderersFactory(this) {
+                    @Override
+                    protected void buildVideoRenderers(
+                            Context context,
+                            int extensionRendererMode,
+                            MediaCodecSelector mediaCodecSelector,
+                            boolean enableDecoderFallback,
+                            Handler eventHandler,
+                            VideoRendererEventListener eventListener,
+                            long allowedVideoJoiningTimeMs,
+                            ArrayList<Renderer> out) {
+                        super.buildVideoRenderers(context, extensionRendererMode, mediaCodecSelector,
+                                enableDecoderFallback, eventHandler, eventListener, allowedVideoJoiningTimeMs, out);
+                        for (int i = 0; i < out.size(); i++) {
+                            if (out.get(i) instanceof FfmpegVideoRenderer) {
+                                out.set(i, new FfmpegVideoRenderer(
+                                        allowedVideoJoiningTimeMs,
+                                        eventHandler,
+                                        eventListener,
+                                        MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                                        ffmpegThreads,
+                                        8,
+                                        6));
+                            }
+                        }
+                    }
+                }.setDecoderManager(decoderManager);
+                nextRenderersFactory.forceEnableMediaCodecAsynchronousQueueing();
                 nextRenderersFactory.setEnableDecoderFallback(true);
                 nextRenderersFactory.setExtensionRendererMode(
                         ffmpegAvailable ? DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
@@ -1006,8 +1089,9 @@ public final class PlaybackService extends MediaSessionService {
                 ffmpegAvailable = false;
                 ffmpegMediaSourceFactory = null;
                 trackSelector = new DefaultTrackSelector(this);
-                RenderersFactory fallbackFactory = new DefaultRenderersFactory(this)
+                DefaultRenderersFactory fallbackFactory = new DefaultRenderersFactory(this)
                         .setEnableDecoderFallback(true);
+                fallbackFactory.forceEnableMediaCodecAsynchronousQueueing();
                 builtPlayer = new ExoPlayer.Builder(this, fallbackFactory)
                         .setTrackSelector(trackSelector)
                         .setLoadControl(loadControl)
@@ -1050,9 +1134,13 @@ public final class PlaybackService extends MediaSessionService {
                     if (state == Player.STATE_READY) {
                         String activeId = videoId();
                         if (activeId != null && activeVideoItem != null && activeId.equals(activeVideoItem.mediaId)) {
-                            if (!escalatingVideoFallback && hasUnrenderedMediaTrack(player.getCurrentTracks())) {
-                                VideoCompatibility.FallbackStage next = VideoCompatibility.nextStageForUnrenderedTrack(
-                                        videoFallbackStage, ffmpegAvailable);
+                            if (!escalatingVideoFallback) {
+                                Tracks tracks = player.getCurrentTracks();
+                                VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlanForUnrenderedTracks(
+                                        videoPlan,
+                                        hasUnrenderedVideoTrack(tracks),
+                                        hasUnrenderedAudioTrack(tracks),
+                                        ffmpegAvailable);
                                 if (next != null) {
                                     scheduleVideoFallback(activeId, next);
                                     return;
@@ -1069,9 +1157,12 @@ public final class PlaybackService extends MediaSessionService {
                     if (player.getPlaybackState() != Player.STATE_READY) return;
                     String activeId = videoId();
                     if (activeId != null && activeVideoItem != null && activeId.equals(activeVideoItem.mediaId)
-                            && !escalatingVideoFallback && hasUnrenderedMediaTrack(tracks)) {
-                        VideoCompatibility.FallbackStage next = VideoCompatibility.nextStageForUnrenderedTrack(
-                                videoFallbackStage, ffmpegAvailable);
+                            && !escalatingVideoFallback) {
+                        VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlanForUnrenderedTracks(
+                                videoPlan,
+                                hasUnrenderedVideoTrack(tracks),
+                                hasUnrenderedAudioTrack(tracks),
+                                ffmpegAvailable);
                         if (next != null) {
                             scheduleVideoFallback(activeId, next);
                         }
@@ -1080,8 +1171,9 @@ public final class PlaybackService extends MediaSessionService {
                 @Override public void onPlayerError(PlaybackException error) {
                     String activeId = videoId();
                     if (activeId == null || activeVideoItem == null || !activeId.equals(activeVideoItem.mediaId)) return;
-                    VideoCompatibility.FallbackStage next = VideoCompatibility.nextStage(
-                            videoFallbackStage, error.errorCode, error.getCause(), ffmpegAvailable);
+                    VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlan(
+                            videoPlan, error.errorCode, error.getCause(),
+                            extractRendererName(error), extractRendererMimeType(error), ffmpegAvailable);
                     if (next != null) {
                         scheduleVideoFallback(activeId, next);
                     }

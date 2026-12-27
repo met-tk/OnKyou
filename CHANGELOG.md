@@ -1,3 +1,16 @@
+# 音境 OnKyou 1.0.27
+
+## 优化 Android 高码率大视频硬解优先、动态缓冲与掉帧控制
+
+- **硬件解码绝对优先**：视频起播阶段严格锁定硬件 `MediaCodec`（`DecoderMode.HARDWARE`），防止高码率、高分辨率、高帧率或竖屏大视频在部分机型保守能力声明下被 `FfmpegVideoRenderer` 抢占轨道退化为 CPU 软解并触发逐帧软件转码拷贝。
+- **音视频与容器降级彻底解耦**：重构 `PlaybackPlan(video, audio, demux)` 状态机，仅音轨解码异常或无声时仅将音频切至 FFmpeg，视频始终保持硬解；容器解析异常按 `MP4_TOLERANT -> FFMPEG_FULL` 依次切换解封装器而不降级视频解码器；仅当视频轨道本身失败时才按 `HARDWARE -> SYSTEM_SOFTWARE（零拷贝 Surface）-> FFMPEG -> FFMPEG_FULL` 逐级回退。
+- **动态堆安全视频缓冲与异步硬解队列**：开启 `forceEnableMediaCodecAsynchronousQueueing()` 降低硬解送帧阻塞；放开原固定 48 MB 缓冲上限，按进程 `Runtime.getRuntime().maxMemory()` 的 35% 动态约束 Java 堆缓冲天花板（钳位在 `32~96 MiB`，无损局域网音频保持 48 MB 下限），在满足高码率大视频流式缓冲的同时防止低堆机型 OOM 与高频 GC 掉帧。
+- **优化 FFmpeg 软解流水线与全屏主线程负载**：回退至 FFmpeg 软解时收敛线程数为 `2~6` 并将输入/输出缓冲调整为 `8 / 6`；全屏视频附着播放时将后台 WebView 轮询降频至 `1000ms` 且跳过冗余进度桥接推送。
+
+## 升级说明
+
+Windows 端仅同步版本号。安装版请退出音境后直接运行 OnKyou-1.0.27-setup-win-x64.exe 覆盖安装，请勿先卸载。便携版请将 ZIP 完整解压到新目录，退出旧版后将备份的 `data` 文件夹复制到新版 `OnKyou.exe` 旁。Android 开发预览版沿用既有签名（`versionCode 52`），可直接覆盖升级；安装包内置 GPL-3.0 许可的 `nextlib-media3ext` 解码扩展，详见 `THIRD_PARTY_NOTICES.md`。附件中的 SHA-256 清单可用于核对三个安装包。
+
 # 音境 OnKyou 1.0.26
 
 ## 修复局域网视频播放回归并全面扩展 Android 编解码与视频交互

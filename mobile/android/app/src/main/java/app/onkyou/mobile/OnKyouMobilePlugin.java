@@ -117,14 +117,17 @@ public final class OnKyouMobilePlugin extends Plugin {
     private final Runnable playbackTick = new Runnable() {
         @Override public void run() {
             boolean active = controller != null && controller.isPlaying();
+            PlaybackService service = PlaybackService.current();
+            boolean videoForeground = service != null && service.isVideoSurfaceAttached();
             String powerPhase = PlaybackService.getRemoteShutdownPhase();
             boolean powerTransition = !powerPhase.equals(lastEmittedPowerPhase);
-            if (active || !"off".equals(PlaybackService.getSleepMode())
+            boolean timerActive = !"off".equals(PlaybackService.getSleepMode())
                     || "sending".equals(powerPhase) || "scheduled".equals(powerPhase)
-                    || powerTransition) {
+                    || powerTransition;
+            if ((active && !videoForeground) || timerActive) {
                 emitPlayback(powerTransition, false);
             }
-            handler.postDelayed(this, active ? 250 : 1000);
+            handler.postDelayed(this, (active && !videoForeground) ? 250 : 1000);
         }
     };
 

@@ -5,22 +5,65 @@ import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 
 import java.util.Locale;
+import java.util.Objects;
 
-/** Pure video compatibility, MIME inference, and automatic decoder/container fallback rules. */
+/** Pure video compatibility, MIME inference, and hardware-first decoupled fallback rules. */
 final class VideoCompatibility {
-    enum FallbackStage {
-        /** Media3 default extractors + hardware-first MediaCodec with decoder & FFmpeg extension fallback. */
-        STANDARD,
-        /** Media3 default extractors + forced FFmpeg software video/audio decoders. */
-        FFMPEG_DECODERS,
-        /** Media3 MP4 edit-list tolerant extractors + forced FFmpeg software video/audio decoders. */
-        MP4_TOLERANT_FFMPEG,
-        /** FFmpeg libavformat demuxer + forced FFmpeg software video/audio decoders. */
-        FFMPEG_FULL,
-        /** System software MediaCodec fallback when FFmpeg native libraries are unavailable. */
+    enum TrackScope { VIDEO, AUDIO, CONTAINER, UNKNOWN }
+
+    enum VideoDecoderStage {
+        /** Hardware MediaCodec only; prevents software decoders from stealing high-res/high-bitrate streams. */
+        HARDWARE,
+        /** Android system software MediaCodec (c2.android.*) with zero-copy Surface output. */
         SYSTEM_SOFTWARE,
-        /** MP4 edit-list tolerant extractors + system software MediaCodec when FFmpeg is unavailable. */
-        MP4_TOLERANT_SYSTEM
+        /** Bundled FFmpeg / dav1d software video decoder for codecs hardware/system MediaCodec cannot decode. */
+        FFMPEG
+    }
+
+    enum AudioDecoderStage {
+        /** Platform MediaCodec audio first, with FFmpeg audio extension automatically used for unsupported codecs. */
+        AUTO,
+        /** Forced FFmpeg audio decoder when platform audio decoding fails or stays unselected. */
+        FFMPEG
+    }
+
+    enum DemuxStage {
+        /** Default Media3 extractors. */
+        STANDARD,
+        /** Media3 MP4 extractor ignoring malformed edit lists while keeping fast HTTP range seeks. */
+        MP4_TOLERANT,
+        /** FFmpeg libavformat progressive demuxer for quirky containers or misnamed files. */
+        FFMPEG_FULL
+    }
+
+    static final class PlaybackPlan {
+        static final PlaybackPlan INITIAL = new PlaybackPlan(
+                VideoDecoderStage.HARDWARE, AudioDecoderStage.AUTO, DemuxStage.STANDARD);
+
+        final VideoDecoderStage video;
+        final AudioDecoderStage audio;
+        final DemuxStage demux;
+
+        PlaybackPlan(VideoDecoderStage video, AudioDecoderStage audio, DemuxStage demux) {
+            this.video = Objects.requireNonNull(video);
+            this.audio = Objects.requireNonNull(audio);
+            this.demux = Objects.requireNonNull(demux);
+        }
+
+        @Override public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof PlaybackPlan)) return false;
+            PlaybackPlan other = (PlaybackPlan) o;
+            return video == other.video && audio == other.audio && demux == other.demux;
+        }
+
+        @Override public int hashCode() {
+            return Objects.hash(video, audio, demux);
+        }
+
+        @Override public String toString() {
+            return video + "/" + audio + "/" + demux;
+        }
     }
 
     private VideoCompatibility() {}
@@ -64,62 +107,112 @@ final class VideoCompatibility {
         return isFormatOrCodecError(errorCode) || isSurfaceOrCodecRuntimeError(errorCode, cause);
     }
 
-    @Nullable
-    static FallbackStage nextStage(
-            FallbackStage current,
+    static TrackScope classifyFailure(
             int errorCode,
             @Nullable Throwable cause,
-            boolean ffmpegAvailable) {
-        if (current == null || !shouldAutoFallback(errorCode, cause)) return null;
-        if (ffmpegAvailable) {
-            if (isParsingError(errorCode)) {
-                switch (current) {
-                    case STANDARD:
-                    case FFMPEG_DECODERS:
-                        return FallbackStage.MP4_TOLERANT_FFMPEG;
-                    case MP4_TOLERANT_FFMPEG:
-                        return FallbackStage.FFMPEG_FULL;
-                    default:
-                        return null;
-                }
-            }
-            switch (current) {
-                case STANDARD:
-                    return FallbackStage.FFMPEG_DECODERS;
-                case FFMPEG_DECODERS:
-                case MP4_TOLERANT_FFMPEG:
-                    return FallbackStage.FFMPEG_FULL;
-                default:
-                    return null;
-            }
+            @Nullable String rendererName,
+            @Nullable String rendererMimeType) {
+        if (isParsingError(errorCode)) return TrackScope.CONTAINER;
+        if (rendererMimeType != null && !rendererMimeType.isEmpty()) {
+            if (MimeTypes.isVideo(rendererMimeType)) return TrackScope.VIDEO;
+            if (MimeTypes.isAudio(rendererMimeType)) return TrackScope.AUDIO;
         }
-        if (isParsingError(errorCode)) {
-            switch (current) {
-                case STANDARD:
-                case SYSTEM_SOFTWARE:
-                    return FallbackStage.MP4_TOLERANT_SYSTEM;
-                default:
-                    return null;
-            }
+        if (rendererName != null && !rendererName.isEmpty()) {
+            String lower = rendererName.toLowerCase(Locale.ROOT);
+            if (lower.contains("video")) return TrackScope.VIDEO;
+            if (lower.contains("audio")) return TrackScope.AUDIO;
         }
-        return current == FallbackStage.STANDARD ? FallbackStage.SYSTEM_SOFTWARE : null;
+        if (isSurfaceOrCodecRuntimeError(errorCode, cause)) return TrackScope.VIDEO;
+        return TrackScope.UNKNOWN;
     }
 
     @Nullable
-    static FallbackStage nextStageForUnrenderedTrack(FallbackStage current, boolean ffmpegAvailable) {
-        if (current == null) return null;
-        if (ffmpegAvailable) {
-            switch (current) {
-                case STANDARD:
-                    return FallbackStage.FFMPEG_DECODERS;
-                case FFMPEG_DECODERS:
-                case MP4_TOLERANT_FFMPEG:
-                    return FallbackStage.FFMPEG_FULL;
-                default:
-                    return null;
+    static PlaybackPlan nextPlan(
+            PlaybackPlan current,
+            int errorCode,
+            @Nullable Throwable cause,
+            @Nullable String rendererName,
+            @Nullable String rendererMimeType,
+            boolean ffmpegAvailable) {
+        if (current == null || !shouldAutoFallback(errorCode, cause)) return null;
+        TrackScope scope = classifyFailure(errorCode, cause, rendererName, rendererMimeType);
+        if (scope == TrackScope.CONTAINER) {
+            if (current.demux == DemuxStage.STANDARD) {
+                return new PlaybackPlan(current.video, current.audio, DemuxStage.MP4_TOLERANT);
             }
+            if (current.demux == DemuxStage.MP4_TOLERANT && ffmpegAvailable) {
+                return new PlaybackPlan(current.video, current.audio, DemuxStage.FFMPEG_FULL);
+            }
+            return null;
         }
-        return current == FallbackStage.STANDARD ? FallbackStage.SYSTEM_SOFTWARE : null;
+        if (scope == TrackScope.AUDIO) {
+            // Keep video on its current decoder (typically HARDWARE) when only audio needs FFmpeg.
+            if (ffmpegAvailable && current.audio != AudioDecoderStage.FFMPEG) {
+                return new PlaybackPlan(current.video, AudioDecoderStage.FFMPEG, current.demux);
+            }
+            if (ffmpegAvailable && current.demux != DemuxStage.FFMPEG_FULL) {
+                return new PlaybackPlan(current.video, AudioDecoderStage.FFMPEG, DemuxStage.FFMPEG_FULL);
+            }
+            return null;
+        }
+        return escalateVideoOrFull(current, current.audio, ffmpegAvailable);
+    }
+
+    @Nullable
+    static PlaybackPlan nextPlanForUnrenderedTracks(
+            PlaybackPlan current,
+            boolean unrenderedVideo,
+            boolean unrenderedAudio,
+            boolean ffmpegAvailable) {
+        if (current == null || (!unrenderedVideo && !unrenderedAudio)) return null;
+        if (!unrenderedVideo) {
+            // Only audio was unselected; never downgrade hardware video decoding for an audio track issue.
+            if (ffmpegAvailable && current.audio != AudioDecoderStage.FFMPEG) {
+                return new PlaybackPlan(current.video, AudioDecoderStage.FFMPEG, current.demux);
+            }
+            if (ffmpegAvailable && current.demux != DemuxStage.FFMPEG_FULL) {
+                return new PlaybackPlan(current.video, AudioDecoderStage.FFMPEG, DemuxStage.FFMPEG_FULL);
+            }
+            return null;
+        }
+        AudioDecoderStage nextAudio = (unrenderedAudio && ffmpegAvailable)
+                ? AudioDecoderStage.FFMPEG : current.audio;
+        return escalateVideoOrFull(current, nextAudio, ffmpegAvailable);
+    }
+
+    @Nullable
+    private static PlaybackPlan escalateVideoOrFull(
+            PlaybackPlan current,
+            AudioDecoderStage targetAudio,
+            boolean ffmpegAvailable) {
+        if (current.video == VideoDecoderStage.HARDWARE) {
+            return new PlaybackPlan(VideoDecoderStage.SYSTEM_SOFTWARE, targetAudio, current.demux);
+        }
+        if (current.video == VideoDecoderStage.SYSTEM_SOFTWARE && ffmpegAvailable) {
+            return new PlaybackPlan(VideoDecoderStage.FFMPEG, targetAudio, current.demux);
+        }
+        if (ffmpegAvailable && current.demux != DemuxStage.FFMPEG_FULL) {
+            return new PlaybackPlan(VideoDecoderStage.FFMPEG, AudioDecoderStage.FFMPEG, DemuxStage.FFMPEG_FULL);
+        }
+        return null;
+    }
+
+    static int optimalFfmpegThreads(int availableProcessors) {
+        if (availableProcessors <= 0) return 4;
+        return Math.max(2, Math.min(6, availableProcessors));
+    }
+
+    /**
+     * Bounds Media3's Java-heap LoadControl buffer below 35% of process maxMemory (clamped to 32..96 MiB)
+     * so high-bitrate LAN video gets generous buffering without triggering OOM or ART GC frame drops.
+     */
+    static int targetBufferBytes(long maxHeapBytes, int media3TargetBytes) {
+        long ceilingBytes = maxHeapBytes > 0L
+                ? Math.min(96L * 1024 * 1024, Math.max(32L * 1024 * 1024, (maxHeapBytes / 100L) * 35L))
+                : 64L * 1024 * 1024;
+        int heapSafeCeiling = (int) ceilingBytes;
+        int audioFloor = Math.min(48 * 1024 * 1024, heapSafeCeiling);
+        return Math.min(heapSafeCeiling, Math.max(audioFloor, media3TargetBytes));
     }
 
     @Nullable
