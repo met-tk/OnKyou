@@ -13,7 +13,9 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Protocol;
@@ -1149,5 +1151,111 @@ public class DlsiteWorkCodeTest {
         JSONObject merged = LocalLibraryStore.mergeScannedWork(scannedWithCode, oldNoCode, coverDir);
         assertEquals("local", merged.getString("metadataStatus"));
         assertEquals("", merged.getString("metadataError"));
+    }
+
+    @Test
+    public void testLocalRelocationFingerprintCacheHealsPlaylistsAndClearCache() throws Exception {
+        File tmp = Files.createTempDirectory("onkyou-reloc-test-").toFile();
+        File stateFile = new File(tmp, "state.json");
+        File fpCacheFile = new File(tmp, "onkyou_fingerprint_cache.json");
+        File coverDir = new File(tmp, "covers");
+        File thumbDir = new File(tmp, "thumbs");
+        File cacheFile = new File(tmp, "dlsite-cache.json");
+        assertTrue(coverDir.mkdirs());
+        File savedCover = new File(coverDir, "custom_w_old_1.jpg");
+        writeText(savedCover, "jpeg-data");
+        File vanishedOrphanCover = new File(coverDir, "custom_vanished_2.jpg");
+        writeText(vanishedOrphanCover, "orphan-jpeg");
+
+        JSONArray entriesA = new JSONArray()
+                .put(new JSONObject().put("id", "e1").put("path", "WAV/01.wav").put("name", "01.wav")
+                        .put("parent", "WAV").put("type", "audio").put("size", 2048).put("extension", ".wav"));
+        JSONArray entriesB = new JSONArray()
+                .put(new JSONObject().put("id", "e2").put("path", "01.mp3").put("name", "01.mp3")
+                        .put("parent", "").put("type", "audio").put("size", 4096).put("extension", ".mp3"));
+
+        JSONObject initial = new JSONObject()
+                .put("revision", 1L)
+                .put("roots", new JSONArray()
+                        .put(new JSONObject().put("id", "r1").put("treeUri", "content://test/r1").put("name", "目录A"))
+                        .put(new JSONObject().put("id", "r2").put("treeUri", "content://test/r2").put("name", "目录B")))
+                .put("playlists", new JSONArray()
+                        .put(new JSONObject().put("id", "pl_1").put("name", "自建列表")
+                                .put("workIds", new JSONArray().put("w_old_1").put("w_old_2"))))
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", new JSONArray()
+                        .put(new JSONObject().put("id", "w_old_1").put("rootId", "r1").put("folderPath", "原目录名")
+                                .put("title", "已匹配标题").put("circle", "测试社团").put("favorite", true)
+                                .put("metadataStatus", "synced").put("coverCacheFile", savedCover.getName())
+                                .put("entries", entriesA))
+                        .put(new JSONObject().put("id", "w_old_2").put("rootId", "r1").put("folderPath", "将移出作品")
+                                .put("title", "两步迁移作品").put("favorite", true).put("metadataStatus", "synced")
+                                .put("coverCacheFile", vanishedOrphanCover.getName())
+                                .put("entries", entriesB)));
+        writeText(stateFile, initial.toString());
+
+        LocalLibraryStore store = new LocalLibraryStore(stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, new OkHttpClient()));
+
+        // 第 1 次重扫：w_old_1 移动到目录 B 并改名；w_old_2 暂时移出（进入 vanished 缓存）
+        JSONObject moved1 = new JSONObject()
+                .put("id", "w_new_1").put("rootId", "r2").put("folderPath", "搬家后的目录名").put("folderName", "搬家后的目录名")
+                .put("title", "搬家后的目录名").put("rjId", JSONObject.NULL).put("manualTitle", "").put("manualRjId", "")
+                .put("circle", "").put("cvs", new JSONArray()).put("tags", new JSONArray()).put("description", "")
+                .put("coverEntryId", "").put("coverCacheFile", "").put("audioCount", 1).put("videoCount", 0)
+                .put("formats", new JSONArray().put("WAV")).put("addedAt", "2026-12-28T00:00:00Z")
+                .put("modifiedAt", "2026-12-28T00:00:00Z").put("lastPlayedAt", JSONObject.NULL)
+                .put("favorite", false).put("metadataStatus", "local").put("metadataError", "")
+                .put("entries", entriesA);
+
+        Map<String, List<JSONObject>> scan1 = new HashMap<>();
+        scan1.put("r1", Collections.emptyList());
+        scan1.put("r2", Collections.singletonList(moved1));
+        JSONObject res1 = store.applyScannedResultsLocked(scan1, new HashMap<>(), "2026-12-28T01:00:00Z");
+
+        assertTrue("应生成独立指纹缓存文件", fpCacheFile.exists());
+        assertEquals(1, res1.getJSONArray("works").length());
+        JSONObject w1 = res1.getJSONArray("works").getJSONObject(0);
+        assertEquals("w_new_1", w1.getString("id"));
+        assertEquals("已匹配标题", w1.getString("title"));
+        assertEquals("测试社团", w1.getString("circle"));
+        assertTrue(w1.getBoolean("favorite"));
+        assertEquals("synced", w1.getString("metadataStatus"));
+        assertTrue("迁移后的自定义封面必须保留", savedCover.exists());
+        assertTrue("暂时失踪作品的封面在指纹缓存清理前应保留", vanishedOrphanCover.exists());
+
+        JSONArray plAfter1 = res1.getJSONArray("playlists").getJSONObject(0).getJSONArray("workIds");
+        assertEquals(2, plAfter1.length());
+        assertEquals("w_new_1", plAfter1.getString(0));
+        assertEquals("w_old_2", plAfter1.getString(1));
+
+        // 第 2 次重扫：w_old_2 重新出现在目录 B，自动从 vanished 缓存认领并修复播放列表
+        JSONObject moved2 = new JSONObject()
+                .put("id", "w_new_2").put("rootId", "r2").put("folderPath", "移回来的作品").put("folderName", "移回来的作品")
+                .put("title", "移回来的作品").put("rjId", JSONObject.NULL).put("manualTitle", "").put("manualRjId", "")
+                .put("circle", "").put("cvs", new JSONArray()).put("tags", new JSONArray()).put("description", "")
+                .put("coverEntryId", "").put("coverCacheFile", "").put("audioCount", 1).put("videoCount", 0)
+                .put("formats", new JSONArray().put("MP3")).put("addedAt", "2026-12-28T02:00:00Z")
+                .put("modifiedAt", "2026-12-28T02:00:00Z").put("lastPlayedAt", JSONObject.NULL)
+                .put("favorite", false).put("metadataStatus", "local").put("metadataError", "")
+                .put("entries", entriesB);
+        Map<String, List<JSONObject>> scan2 = new HashMap<>();
+        scan2.put("r1", Collections.emptyList());
+        scan2.put("r2", Arrays.asList(moved1, moved2));
+        JSONObject res2 = store.applyScannedResultsLocked(scan2, new HashMap<>(), "2026-12-28T02:00:00Z");
+
+        JSONArray plAfter2 = res2.getJSONArray("playlists").getJSONObject(0).getJSONArray("workIds");
+        assertEquals(2, plAfter2.length());
+        assertEquals("w_new_1", plAfter2.getString(0));
+        assertEquals("w_new_2", plAfter2.getString(1));
+
+        // 模拟额外残留一个不再引用的孤儿封面，调用清理指纹缓存应删除缓存文件与孤儿封面，但保留活跃封面与播放列表
+        File strayCover = new File(coverDir, "dl_stray_999.jpg");
+        writeText(strayCover, "stray");
+        store.clearFingerprintCache();
+        assertFalse("清理后应删除指纹缓存文件", fpCacheFile.exists());
+        assertFalse("清理后应清理无引用的孤儿封面", strayCover.exists());
+        assertTrue("清理指纹缓存不应影响活跃作品封面", savedCover.exists());
+        assertEquals(2, store.getLibrary().getJSONArray("works").length());
+        assertEquals(2, store.getLibrary().getJSONArray("playlists").getJSONObject(0).getJSONArray("workIds").length());
     }
 }

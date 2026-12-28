@@ -558,6 +558,7 @@ button.ref-pill:active { filter: brightness(1.08); }
 .dialog-btn { min-height: 38px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel); color: var(--text); font-size: 12px; font-weight: 550; }
 .dialog-btn.danger-solid { background: var(--danger, #d95d67); border-color: var(--danger, #d95d67); color: #fff; }
 .drawer-header-actions { display: flex; align-items: center; gap: 4px; }
+.drawer-playlist-divider { height: 1px; background: var(--border); margin: 8px 12px 6px; opacity: .7; }
 .drawer-playlist-create { display: flex; gap: 6px; padding: 6px 8px 10px; }
 .drawer-playlist-create input, .drawer-playlist-rename input, .playlist-create-row input { flex: 1; min-width: 0; height: 38px; padding: 0 10px; border: 1px solid var(--border); border-radius: 9px; background: var(--raised); color: var(--text); font-size: 12px; }
 .drawer-playlist-create button, .playlist-create-row button { width: 38px; height: 38px; flex: none; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 9px; background: var(--raised); color: var(--accent); }

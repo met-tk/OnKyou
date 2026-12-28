@@ -33,10 +33,10 @@ export interface MobileWork {
 
 export interface LocalRoot {
   id: string;
-  treeUri: string;
+  treeUri?: string;
   name: string;
   lastScannedAt?: string | null;
-  workCount: number;
+  workCount?: number;
   canWrite?: boolean;
   error?: string;
 }
@@ -292,6 +292,7 @@ interface NativeApi {
   localSyncMetadata(options: { workId: string; force?: boolean }): Promise<{ work: MobileWork; library: LibraryResponse }>;
   localBatchSyncMetadata(options: { workIds?: string[]; force?: boolean }): Promise<BatchSyncResult>;
   localClearMetadataCache(): Promise<void>;
+  localClearFingerprintCache(): Promise<void>;
   localGetSettings(): Promise<LocalSettings>;
   localSaveSettings(options: Partial<LocalSettings>): Promise<LocalSettings>;
   localImage(options: { path: string; thumb?: boolean }): Promise<{ fileUri: string }>;

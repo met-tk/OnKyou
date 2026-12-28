@@ -756,6 +756,7 @@ function startMainProcess() {
       return chosen.canceled || !chosen.filePaths[0] ? null : chosen.filePaths[0];
     });
     handle('clearMetadataCache', () => library.clearMetadataCache());
+    handle('clearFingerprintCache', () => library.clearFingerprintCache());
     handle('openVideo', async (id, relative) => {
       await library.registeredPath(id, relative, ['video']);
       const entry = (await library.getEntries(id)).find(item => item.path === relative && item.type === 'video');
@@ -1110,7 +1111,7 @@ function startMainProcess() {
     event.preventDefault();
     readyToQuit = true;
     // 退出桌面端绝不关闭后台同步守护进程；仅在偏好设置关闭后才停止同步服务。
-    Promise.allSettled([library?.writeQueue, library?.logWriteQueue, audioFocus.shutdown()])
+    Promise.allSettled([library?.writeQueue, library?.cacheWriteQueue, library?.fpCacheWriteQueue, library?.logWriteQueue, audioFocus.shutdown()])
       .then(() => guiLock?.close()).catch(console.error).finally(() => app.quit());
   });
   app.on('will-quit', () => {

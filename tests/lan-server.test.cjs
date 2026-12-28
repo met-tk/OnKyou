@@ -71,7 +71,9 @@ test('LAN 服务的配对、只读目录、媒体 Range、撤销和身份持久�
   assert.equal(catalogue.works[0].coverUrl, `/v1/works/${work.id}/cover`);
   assert.equal(catalogue.works[0].videoCount, 1);
   assert.equal(catalogue.works[0].path, undefined);
-  assert.equal(catalogue.works[0].rootId, undefined);
+  assert.equal(catalogue.works[0].rootId, work.rootId);
+  assert.deepEqual(catalogue.roots, [{ id: work.rootId, name: '音声' }]);
+  assert.equal(catalogue.roots[0].path, undefined);
   assert.equal(catalogue.settings, undefined);
   assert.ok(!response.body.toString().includes(directory));
   assert.equal((await request(status, '/v1/library', { token, headers: { 'If-None-Match': response.headers.etag } })).status, 304);

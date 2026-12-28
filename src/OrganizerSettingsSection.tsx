@@ -163,6 +163,19 @@ export default function OrganizerSettingsSection({ api, value, onSave, notify }:
     }
   };
 
+  const clearFingerprintCache = async () => {
+    if (!api?.clearFingerprintCache) return;
+    setBusy(true);
+    try {
+      await api.clearFingerprintCache();
+      notify('已清理作品移动指纹缓存');
+    } catch (error) {
+      notify(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const previewText = useMemo(() => computeTemplatePreview(draft), [draft]);
 
   return (
@@ -203,6 +216,18 @@ export default function OrganizerSettingsSection({ api, value, onSave, notify }:
           )}
         </div>
       </div>
+
+      {api?.clearFingerprintCache && (
+        <div className="setting-row">
+          <div>
+            <h3>作品移动指纹缓存</h3>
+            <p>缓存作品内容指纹，用于移动本地文件夹后自动识别并同步自建播放列表与已匹配资料；清理不会影响当前音声库。</p>
+          </div>
+          <button type="button" className="icon-button" title="清理指纹缓存" aria-label="清理指纹缓存" disabled={busy} onClick={() => void clearFingerprintCache()}>
+            <Trash2 size={16} />
+          </button>
+        </div>
+      )}
 
       <div className="setting-row">
         <div>

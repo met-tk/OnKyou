@@ -150,3 +150,137 @@ test('批量加入与移出播放列表仅单次落盘，并支持原子校验�
   assert.equal(copyCalled, true);
   assert.equal(await fs.readFile(dst, 'utf8'), 'copyfile-fallback');
 });
+
+test('外部移动作品文件夹后重扫：通过指纹缓存自动认领并迁移播放列表、资料、收藏与播放进度', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-relocate-test-'));
+  t.after(async () => {
+    assert.equal(path.dirname(path.resolve(dir)), path.resolve(os.tmpdir()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const rootA = path.join(dir, 'rootA');
+  const rootB = path.join(dir, 'rootB');
+  const dataDir = path.join(dir, 'data');
+  await fs.mkdir(path.join(rootA, '无编号原创作品', 'WAV'), { recursive: true });
+  await fs.mkdir(path.join(rootA, 'RJ556677 原作名'), { recursive: true });
+  await fs.mkdir(rootB, { recursive: true });
+  await fs.writeFile(path.join(rootA, '无编号原创作品', 'WAV', '01_track.wav'), 'unique-wav-bytes-alpha');
+  await fs.writeFile(path.join(rootA, '无编号原创作品', 'WAV', '02_track.wav'), 'unique-wav-bytes-beta-123');
+  await fs.writeFile(path.join(rootA, 'RJ556677 原作名', '01.mp3'), 'mp3-content-556677');
+
+  const store = new LibraryStore(dataDir);
+  await store.init();
+  await store.addRoot(rootA);
+  await store.addRoot(rootB);
+
+  const initialWorks = store.getLibrary().works;
+  const noCodeWork = initialWorks.find(w => w.title === '无编号原创作品');
+  const rjWork = initialWorks.find(w => w.rjId === 'RJ556677');
+  assert.ok(noCodeWork && rjWork);
+
+  // 标记收藏、自定义标题、断点播放进度、加入播放列表，并写入自定义封面
+  await store.updateWork(noCodeWork.id, { favorite: true, title: '手写自定义标题' });
+  await store.saveSettings({ playback: { workId: noCodeWork.id, trackPath: 'WAV/01_track.wav', currentTime: 42 } });
+  const coverSrc = path.join(dir, 'custom.jpg');
+  await fs.writeFile(coverSrc, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00]));
+  await store.setCover(noCodeWork.id, coverSrc);
+  await store.updateWork(rjWork.id, { favorite: true });
+
+  let lib = await store.createPlaylist('常听合集');
+  const plId = lib.playlists[0].id;
+  await store.addWorkToPlaylist(plId, [noCodeWork.id, rjWork.id]);
+
+  // 确认独立指纹缓存文件已写入
+  await fs.access(store.fingerprintCacheFile);
+
+  // 模拟关闭软件后：
+  // 1) 无编号作品跨母文件夹移动到 rootB 并彻底改名
+  const movedNoCodePath = path.join(rootB, '搬家后的新目录名');
+  await fs.rename(path.join(rootA, '无编号原创作品'), movedNoCodePath);
+  // 2) 有 RJ 号的作品移动到 rootB，并新增一个音频文件（使内容指纹变化，走唯一 RJ 号兜底）
+  const movedRjPath = path.join(rootB, '[社团] RJ556677 新名字');
+  await fs.rename(path.join(rootA, 'RJ556677 原作名'), movedRjPath);
+  await fs.writeFile(path.join(movedRjPath, '02_bonus.mp3'), 'bonus-track');
+
+  // 新实例冷启动（内存 entries 为空，依赖 work-fingerprint-cache.json）
+  const restarted = new LibraryStore(dataDir);
+  lib = await restarted.init();
+  assert.equal(lib.works.length, 2);
+
+  const foundNoCode = lib.works.find(w => w.path === movedNoCodePath);
+  const foundRj = lib.works.find(w => w.path === movedRjPath);
+  assert.ok(foundNoCode && foundRj);
+  assert.notEqual(foundNoCode.id, noCodeWork.id);
+  assert.notEqual(foundRj.id, rjWork.id);
+
+  // 资料、收藏、自定义封面、断点续播与播放列表全部自动迁移且保持顺序
+  assert.equal(foundNoCode.title, '手写自定义标题');
+  assert.equal(foundNoCode.favorite, true);
+  assert.ok(foundNoCode.coverUrl && foundNoCode.coverUrl.includes('onkyou-media://cover/'));
+  assert.equal(lib.settings.playback?.workId, foundNoCode.id);
+  assert.equal(lib.settings.playback?.currentTime, 42);
+  assert.equal(foundRj.favorite, true);
+  assert.deepEqual(lib.playlists[0].workIds, [foundNoCode.id, foundRj.id]);
+
+  // 场景 2：两步跨步移动（先移出库并重扫进入 vanished 缓存 -> 再移回另一个根目录重扫）
+  const outsidePath = path.join(dir, 'outside_tmp');
+  await fs.rename(movedNoCodePath, outsidePath);
+  lib = await restarted.rescan();
+  assert.equal(lib.works.length, 1);
+  // 播放列表旧引用应保留等待认领
+  assert.deepEqual(lib.playlists[0].workIds, [foundNoCode.id, foundRj.id]);
+
+  const returnedPath = path.join(rootA, '再次搬回来的目录');
+  await fs.rename(outsidePath, returnedPath);
+  lib = await restarted.rescan();
+  const reFound = lib.works.find(w => w.path === returnedPath);
+  assert.ok(reFound);
+  assert.equal(reFound.title, '手写自定义标题');
+  assert.equal(reFound.favorite, true);
+  assert.deepEqual(lib.playlists[0].workIds, [reFound.id, foundRj.id]);
+
+  // 场景 3：手动清理指纹缓存应删除缓存文件且不影响现有作品、收藏与播放列表
+  const cleared = await restarted.clearFingerprintCache();
+  assert.equal(cleared.cleared, true);
+  await assert.rejects(fs.access(restarted.fingerprintCacheFile), { code: 'ENOENT' });
+  const afterClear = restarted.getLibrary();
+  assert.equal(afterClear.works.length, 2);
+  assert.deepEqual(afterClear.playlists[0].workIds, [reFound.id, foundRj.id]);
+});
+
+test('历史悬空播放列表 ID 可借由 covers 遗留缓存反查唯一 RJ 编号自动修复', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-legacy-orphan-'));
+  t.after(async () => {
+    assert.equal(path.dirname(path.resolve(dir)), path.resolve(os.tmpdir()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const root = path.join(dir, 'media');
+  const dataDir = path.join(dir, 'data');
+  await fs.mkdir(path.join(root, 'RJ889900 移动后作品'), { recursive: true });
+  await fs.writeFile(path.join(root, 'RJ889900 移动后作品', '01.mp3'), 'audio');
+  await fs.mkdir(path.join(dataDir, 'covers'), { recursive: true });
+
+  const oldOrphanId = 'abcdef0123456789abcdef01';
+  await fs.writeFile(path.join(dataDir, 'covers', `${oldOrphanId}-RJ889900-dlsite.jpg`), 'fake-jpg');
+
+  const store = new LibraryStore(dataDir);
+  await store.init();
+  let lib = await store.addRoot(root);
+  const currentWorkId = lib.works[0].id;
+  assert.notEqual(currentWorkId, oldOrphanId);
+
+  // 模拟升级前遗留的悬空播放列表记录（不在 fingerprint cache 中）
+  const rawState = JSON.parse(await fs.readFile(store.stateFile, 'utf8'));
+  rawState.playlists = [{
+    id: '11111111-1111-4111-8111-111111111111',
+    name: '历史列表',
+    workIds: [oldOrphanId],
+    createdAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
+  }];
+  await fs.writeFile(store.stateFile, JSON.stringify(rawState, null, 2), 'utf8');
+  await fs.rm(store.fingerprintCacheFile, { force: true });
+
+  const healedStore = new LibraryStore(dataDir);
+  lib = await healedStore.init();
+  assert.deepEqual(lib.playlists[0].workIds, [currentWorkId]);
+});

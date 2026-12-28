@@ -12,6 +12,10 @@ const { DEFAULT_SHUTDOWN_DELAY_SEC, validShutdownDelaySec, sanitizeShutdownDelay
 
 const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
 const FOLDER_ICON_SIG_VERSION = 'v1';
+const FINGERPRINT_CACHE_VERSION = 1;
+const MAX_VANISHED_FINGERPRINTS = 5000;
+const FINGERPRINT_HEX_RE = /^[0-9a-f]{32}$/i;
+const LEGACY_COVER_FILE_RE = /^([0-9a-f]{24})-((?:RJ|BJ|VJ)\d{6,10})-dlsite\.[a-z0-9]+$/i;
 const AUDIO = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma']);
 const VIDEO_MIME = {
   '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mkv': 'video/x-matroska',
@@ -464,12 +468,127 @@ function sanitizeDiagnosticText(value, maxLen = 200) {
   return `${cleaned.slice(0, Math.max(0, maxLen - 1))}…`;
 }
 
+function computeWorkFingerprint(files) {
+  if (!Array.isArray(files) || !files.length) return null;
+  const media = files.filter(entry => entry && (entry.type === 'audio' || entry.type === 'video'));
+  if (!media.length) return null;
+  const pathItems = media
+    .map(entry => `${String(entry.path || '').toLowerCase()}\0${Number(entry.size) || 0}`)
+    .sort();
+  const baseItems = media
+    .map(entry => `${path.basename(String(entry.path || '')).toLowerCase()}\0${Number(entry.size) || 0}`)
+    .sort();
+  const totalBytes = media.reduce((sum, entry) => sum + (Number(entry.size) || 0), 0);
+  return {
+    contentSig: crypto.createHash('sha256').update(pathItems.join('\n')).digest('hex').slice(0, 32),
+    basenameSig: crypto.createHash('sha256').update(baseItems.join('\n')).digest('hex').slice(0, 32),
+    mediaCount: media.length,
+    totalBytes,
+  };
+}
+
+function emptyFingerprintCache() {
+  return { version: FINGERPRINT_CACHE_VERSION, active: {}, vanished: {} };
+}
+
+function cleanFingerprintRecord(raw, id) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const normId = typeof id === 'string' && WORK_ID_HEX_RE.test(id.trim()) ? id.trim().toLowerCase() : '';
+  if (!normId) return null;
+  const rjRaw = typeof raw.rjId === 'string' ? normalizeWorkCode(raw.rjId) : '';
+  const rjId = rjRaw && WORKNO_RE.test(rjRaw) ? rjRaw : null;
+  const contentSig = typeof raw.contentSig === 'string' && FINGERPRINT_HEX_RE.test(raw.contentSig.trim())
+    ? raw.contentSig.trim().toLowerCase()
+    : '';
+  const basenameSig = typeof raw.basenameSig === 'string' && FINGERPRINT_HEX_RE.test(raw.basenameSig.trim())
+    ? raw.basenameSig.trim().toLowerCase()
+    : '';
+  if (!contentSig && !basenameSig && !rjId) return null;
+  return {
+    id: normId,
+    rjId,
+    contentSig,
+    basenameSig,
+    mediaCount: Number.isInteger(raw.mediaCount) && raw.mediaCount >= 0 ? raw.mediaCount : 0,
+    totalBytes: Number.isFinite(raw.totalBytes) && raw.totalBytes >= 0 ? raw.totalBytes : 0,
+  };
+}
+
+function buildRelocationSnapshot(work) {
+  if (!work || typeof work !== 'object') return null;
+  const cleanStrList = (arr, maxLen = 120, maxItems = 100) => Array.isArray(arr)
+    ? [...new Set(arr.filter(v => typeof v === 'string').map(v => v.trim().slice(0, maxLen)).filter(Boolean))].slice(0, maxItems)
+    : [];
+  const cleanCoverFile = v => (typeof v === 'string' && v.trim() && path.basename(v.trim()) === v.trim() && IMAGE.has(path.extname(v.trim()).toLowerCase())) ? v.trim() : undefined;
+  const rjRaw = typeof work.rjId === 'string' ? normalizeWorkCode(work.rjId) : '';
+  const rjId = rjRaw && WORKNO_RE.test(rjRaw) ? rjRaw : null;
+  const snapshot = {
+    title: typeof work.title === 'string' ? work.title.trim().slice(0, 1000) : '',
+    rjId,
+    circle: typeof work.circle === 'string' ? work.circle.trim().slice(0, 300) : '',
+    makerId: typeof work.makerId === 'string' ? work.makerId.trim().slice(0, 120) : '',
+    seriesId: typeof work.seriesId === 'string' ? work.seriesId.trim().slice(0, 120) : '',
+    seriesName: typeof work.seriesName === 'string' ? work.seriesName.trim().slice(0, 300) : '',
+    releaseDate: typeof work.releaseDate === 'string' ? work.releaseDate.trim().slice(0, 32) : '',
+    ageCategory: ['GEN', 'R15', 'R18'].includes(work.ageCategory) ? work.ageCategory : '',
+    cvs: cleanStrList(work.cvs, 120, 100),
+    tags: cleanStrList(work.tags, 80, 100),
+    description: typeof work.description === 'string' ? work.description.slice(0, 30000) : '',
+    addedAt: typeof work.addedAt === 'string' && Number.isFinite(Date.parse(work.addedAt)) ? work.addedAt : undefined,
+    favorite: Boolean(work.favorite),
+    lastPlayedAt: typeof work.lastPlayedAt === 'string' && Number.isFinite(Date.parse(work.lastPlayedAt)) ? work.lastPlayedAt : undefined,
+    metadataStatus: ['local', 'synced', 'error'].includes(work.metadataStatus) ? work.metadataStatus : 'local',
+    _coverOverride: cleanCoverFile(work._coverOverride),
+    _remoteCover: cleanCoverFile(work._remoteCover),
+    _remoteCoverUrl: typeof work._remoteCoverUrl === 'string' ? work._remoteCoverUrl.slice(0, 2000) : undefined,
+    _coverVersion: Number.isFinite(work._coverVersion) ? work._coverVersion : undefined,
+    _metadataNotFoundKey: typeof work._metadataNotFoundKey === 'string' ? work._metadataNotFoundKey.slice(0, 1000) : undefined,
+    _titleOverride: work._titleOverride ? true : undefined,
+    _rjOverride: work._rjOverride ? true : undefined,
+  };
+  return snapshot;
+}
+
+function sanitizeFingerprintCache(raw) {
+  const out = emptyFingerprintCache();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  if (raw.active && typeof raw.active === 'object' && !Array.isArray(raw.active)) {
+    for (const [id, item] of Object.entries(raw.active)) {
+      const cleaned = cleanFingerprintRecord(item, id);
+      if (!cleaned) continue;
+      out.active[cleaned.id] = {
+        ...cleaned,
+        updatedAt: typeof item.updatedAt === 'string' && Number.isFinite(Date.parse(item.updatedAt))
+          ? item.updatedAt
+          : new Date(0).toISOString(),
+      };
+    }
+  }
+  if (raw.vanished && typeof raw.vanished === 'object' && !Array.isArray(raw.vanished)) {
+    for (const [id, item] of Object.entries(raw.vanished)) {
+      const cleaned = cleanFingerprintRecord(item, id);
+      if (!cleaned) continue;
+      const snapshot = buildRelocationSnapshot(item.snapshot);
+      if (!snapshot) continue;
+      out.vanished[cleaned.id] = {
+        ...cleaned,
+        vanishedAt: typeof item.vanishedAt === 'string' && Number.isFinite(Date.parse(item.vanishedAt))
+          ? item.vanishedAt
+          : new Date(0).toISOString(),
+        snapshot,
+      };
+    }
+  }
+  return out;
+}
+
 class LibraryStore {
   constructor(dataDir, options = {}) {
     this.dataDir = path.resolve(dataDir);
     this.stateFile = path.join(this.dataDir, 'library.json');
     this.lockFile = path.join(this.dataDir, 'library.json.lock');
     this.metadataCacheFile = path.join(this.dataDir, 'metadata-cache.json');
+    this.fingerprintCacheFile = path.join(this.dataDir, 'work-fingerprint-cache.json');
     this.metadataLogFile = path.join(this.dataDir, 'logs', 'metadata-sync.log');
     this.fetch = options.fetch || globalThis.fetch;
     this.logError = typeof options.logError === 'function' ? options.logError : null;
@@ -483,7 +602,11 @@ class LibraryStore {
     this.thumbnailJobs = new Map();
     this.thumbnailQueue = Promise.resolve();
     this.metadataCache = null;
+    this.fingerprintCache = null;
+    this._pendingFingerprintCache = null;
+    this._pendingPlaylistRemap = null;
     this.cacheWriteQueue = Promise.resolve();
+    this.fpCacheWriteQueue = Promise.resolve();
     this.logWriteQueue = Promise.resolve();
     this.state = { version: 1, roots: [], works: [], playlists: [], ignoredWorks: [], settings: structuredClone(DEFAULT_SETTINGS), warnings: [] };
     this.entries = new Map();
@@ -551,34 +674,60 @@ class LibraryStore {
     const write = async () => {
       await fsp.mkdir(this.dataDir, { recursive: true });
       let mergedExternalPlaylists = false;
-      await withFileLock(this.lockFile, async () => {
-        const currentPlaylistsJson = JSON.stringify(this.state.playlists);
-        if (currentPlaylistsJson === this.lastSyncedPlaylistsJson) {
-          try {
-            const existing = await readJsonWithRetry(this.stateFile, 3, 35);
-            if (existing.found && existing.data && Array.isArray(existing.data.playlists)) {
-              const diskPlaylists = savedPlaylists(existing.data.playlists);
-              const diskPlaylistsJson = JSON.stringify(diskPlaylists);
-              if (diskPlaylistsJson !== this.lastSyncedPlaylistsJson) {
-                this.state.playlists = diskPlaylists;
-                mergedExternalPlaylists = true;
+      const pendingRemap = this._pendingPlaylistRemap && this._pendingPlaylistRemap.size > 0
+        ? new Map(this._pendingPlaylistRemap)
+        : null;
+      const pendingFpCache = this._pendingFingerprintCache;
+      try {
+        await withFileLock(this.lockFile, async () => {
+          const currentPlaylistsJson = JSON.stringify(this.state.playlists);
+          const shouldCheckDiskPlaylists = currentPlaylistsJson === this.lastSyncedPlaylistsJson || Boolean(pendingRemap);
+          if (shouldCheckDiskPlaylists) {
+            try {
+              const existing = await readJsonWithRetry(this.stateFile, 3, 35);
+              if (existing.found && existing.data && Array.isArray(existing.data.playlists)) {
+                const diskPlaylists = savedPlaylists(existing.data.playlists);
+                const diskPlaylistsJson = JSON.stringify(diskPlaylists);
+                if (diskPlaylistsJson !== this.lastSyncedPlaylistsJson) {
+                  if (pendingRemap) {
+                    const nowIso = new Date().toISOString();
+                    this._applyRelocationMapToPlaylists(diskPlaylists, pendingRemap, nowIso);
+                    this.state.playlists = diskPlaylists;
+                  } else if (currentPlaylistsJson === this.lastSyncedPlaylistsJson) {
+                    this.state.playlists = diskPlaylists;
+                  }
+                  mergedExternalPlaylists = true;
+                }
               }
-            }
-          } catch { /* ignore unreadable prior file during write */ }
+            } catch { /* ignore unreadable prior file during write */ }
+          }
+          const content = JSON.stringify(this.state, null, 2);
+          const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+          try {
+            await fsp.writeFile(temporary, content, 'utf8');
+            await atomicReplaceFile(temporary, this.stateFile);
+          } finally {
+            await fsp.rm(temporary, { force: true }).catch(() => {});
+          }
+          this.lastSyncedPlaylistsJson = JSON.stringify(this.state.playlists);
+          this._pendingPlaylistRemap = null;
+          this.stateVersion += 1;
+          this.libraryVersion += 1;
+          this.onStateWritten?.();
+        });
+      } catch (error) {
+        if (pendingFpCache) {
+          this._pendingFingerprintCache = null;
+          this._pendingPlaylistRemap = null;
+          this.fingerprintCache = null;
         }
-        const content = JSON.stringify(this.state, null, 2);
-        const temporary = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-        try {
-          await fsp.writeFile(temporary, content, 'utf8');
-          await atomicReplaceFile(temporary, this.stateFile);
-        } finally {
-          await fsp.rm(temporary, { force: true }).catch(() => {});
-        }
-        this.lastSyncedPlaylistsJson = JSON.stringify(this.state.playlists);
-        this.stateVersion += 1;
-        this.libraryVersion += 1;
-        this.onStateWritten?.();
-      });
+        throw error;
+      }
+      if (pendingFpCache) {
+        this._pendingFingerprintCache = null;
+        this.fingerprintCache = pendingFpCache;
+        await this._persistFingerprintCache().catch(() => {});
+      }
       if (mergedExternalPlaylists) this.onExternalPlaylists?.();
     };
     this.writeQueue = this.writeQueue.catch(() => {}).then(write);
@@ -906,6 +1055,7 @@ class LibraryStore {
       }
       this.state.scanId = crypto.randomUUID();
       await this.persist();
+      await this._removeFromFingerprintCache(removedIds).catch(() => {});
       return this.getLibrary();
     };
     this.scanQueue = this.scanQueue.catch(() => {}).then(runRemoveWorks);
@@ -1014,6 +1164,7 @@ class LibraryStore {
         }
         this.state.scanId = crypto.randomUUID();
         await this.persist();
+        await this._removeFromFingerprintCache(deletedIds).catch(() => {});
       }
       return {
         mode,
@@ -1028,11 +1179,15 @@ class LibraryStore {
 
   async _performRescan() {
     const previous = new Map(this.state.works.map(work => [work.id, work]));
+    const previousEntries = this.entries;
+    const fpCache = this.readOnly ? null : sanitizeFingerprintCache(structuredClone(await this._loadFingerprintCache()));
     const ignoredItems = this.state.ignoredWorks || [];
     const ignoredIds = new Set(ignoredItems.map(item => item.id.toLowerCase()));
     const ignoredPaths = new Set(ignoredItems.map(item => canonical(item.path)));
     const works = [];
     const allEntries = new Map();
+    const freshFingerprints = new Map();
+    const failedRootIds = new Set();
     const seenMedia = new Set();
     const warnings = this.state.warnings.filter(message => message.includes('原文件副本'));
     for (const root of this.state.roots) {
@@ -1041,6 +1196,7 @@ class LibraryStore {
       const previousRootPaths = this.state.roots.slice(0, this.state.roots.indexOf(root)).map(item => item.path).filter(previousPath => canonical(previousPath) !== canonical(root.path) && within(root.path, previousPath));
       try { entries = await walk(root.path, warnings, [this.dataDir, ...previousRootPaths]); }
       catch (error) {
+        failedRootIds.add(root.id);
         root.error = error.message;
         warnings.push(`${root.name}：${error.message}`);
         // 离线磁盘保留收藏和播放记录，重新接入后可继续扫描。
@@ -1103,9 +1259,10 @@ class LibraryStore {
         const work = { id, rootId: root.id, path: workPath, title: old?._titleOverride || old?.metadataStatus === 'synced' ? old.title : local.title, rjId, circle: old?.circle || local.circle, makerId: old?.makerId || '', seriesId: old?.seriesId || '', seriesName: old?.seriesName || '', releaseDate: old?.releaseDate || '', ageCategory: old?.ageCategory || '', cvs: old?.cvs?.length ? old.cvs : local.cvs, tags: old?.tags || [], description: old?.description || '', coverUrl: null, audioCount: media.filter(entry => entry.type === 'audio').length, videoCount: media.filter(entry => entry.type === 'video').length, formats: [...new Set(media.map(entry => entry.extension.slice(1).toUpperCase()))].sort(), addedAt: old?.addedAt || now, modifiedAt: stat.mtime.toISOString(), favorite: old?.favorite || false, metadataStatus: old?.metadataStatus || 'local', ...(old?.lastPlayedAt ? { lastPlayedAt: old.lastPlayedAt } : {}), _localCover: chooseCover(files, rjId), _coverOverride: old?._coverOverride, _remoteCover: old?._remoteCover, _remoteCoverUrl: old?._remoteCoverUrl, _coverVersion: old?._coverVersion, _folderIconSig: old?._folderIconSig, _metadataNotFoundKey: old?._metadataNotFoundKey, _titleOverride: old?._titleOverride, _rjOverride: old?._rjOverride };
         works.push(work);
         allEntries.set(id, files);
+        const fp = computeWorkFingerprint(files);
+        if (fp) freshFingerprints.set(id, fp);
       }
     }
-    works.sort((a, b) => collator.compare(a.title, b.title));
     // 扫描大目录时仍可收藏/播放，发布新索引前保留这段时间内的用户更新。
     const liveWorks = new Map(this.state.works.map(work => [work.id, work]));
     const preservedFields = ['favorite', 'lastPlayedAt', 'metadataStatus', '_coverOverride', '_remoteCover', '_remoteCoverUrl', '_coverVersion', '_folderIconSig', '_metadataNotFoundKey', '_titleOverride', '_rjOverride'];
@@ -1118,6 +1275,20 @@ class LibraryStore {
         if (live.metadataStatus === 'synced') for (const field of ['circle', 'makerId', 'seriesId', 'seriesName', 'releaseDate', 'ageCategory', 'cvs', 'tags', 'description']) if (field in live) work[field] = live[field];
       }
     }
+    if (!this.readOnly) {
+      await this._reconcileRelocatedWorks({
+        previous,
+        liveWorks,
+        previousEntries,
+        works,
+        allEntries,
+        freshFingerprints,
+        failedRootIds,
+        ignoredIds,
+        fpCache,
+      });
+    }
+    works.sort((a, b) => collator.compare(a.title, b.title));
     this.state.works = works;
     this.state.warnings = [...new Set(warnings)];
     this.entries = allEntries;
@@ -1528,6 +1699,398 @@ class LibraryStore {
     }
     if (clearedNotFound) await this.persist();
     return { cleared: true };
+  }
+
+  async _loadFingerprintCache() {
+    if (this.fingerprintCache) return this.fingerprintCache;
+    try {
+      const parsed = JSON.parse(await fsp.readFile(this.fingerprintCacheFile, 'utf8'));
+      this.fingerprintCache = sanitizeFingerprintCache(parsed);
+    } catch {
+      this.fingerprintCache = emptyFingerprintCache();
+    }
+    return this.fingerprintCache;
+  }
+
+  async _persistFingerprintCache() {
+    if (this.readOnly || !this.fingerprintCache) return;
+    const playlistRefs = new Set();
+    for (const playlist of this.state.playlists) {
+      for (const wid of playlist.workIds) playlistRefs.add(wid.toLowerCase());
+    }
+    const vanishedEntries = Object.entries(this.fingerprintCache.vanished);
+    if (vanishedEntries.length > MAX_VANISHED_FINGERPRINTS) {
+      vanishedEntries.sort((a, b) => {
+        const aRef = playlistRefs.has(a[0].toLowerCase()) ? 1 : 0;
+        const bRef = playlistRefs.has(b[0].toLowerCase()) ? 1 : 0;
+        if (aRef !== bRef) return bRef - aRef;
+        return Date.parse(b[1]?.vanishedAt || 0) - Date.parse(a[1]?.vanishedAt || 0);
+      });
+      this.fingerprintCache.vanished = Object.fromEntries(vanishedEntries.slice(0, MAX_VANISHED_FINGERPRINTS));
+    }
+    const content = JSON.stringify(this.fingerprintCache);
+    const write = async () => {
+      await fsp.mkdir(this.dataDir, { recursive: true });
+      const temporary = `${this.fingerprintCacheFile}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fsp.writeFile(temporary, content, 'utf8');
+        await atomicReplaceFile(temporary, this.fingerprintCacheFile);
+      } finally {
+        await fsp.rm(temporary, { force: true }).catch(() => {});
+      }
+    };
+    this.fpCacheWriteQueue = this.fpCacheWriteQueue.catch(() => {}).then(write);
+    return this.fpCacheWriteQueue;
+  }
+
+  async _removeFromFingerprintCache(idCollection) {
+    if (this.readOnly) return;
+    const fpCache = await this._loadFingerprintCache();
+    let changed = false;
+    for (const rawId of idCollection) {
+      const id = String(rawId || '').toLowerCase();
+      if (!id) continue;
+      if (id in fpCache.active) { delete fpCache.active[id]; changed = true; }
+      if (id in fpCache.vanished) { delete fpCache.vanished[id]; changed = true; }
+    }
+    if (changed) await this._persistFingerprintCache();
+  }
+
+  async clearFingerprintCache() {
+    if (this.readOnly) throw new Error('只读音声库不允许写入。');
+    const clear = async () => {
+      this._pendingFingerprintCache = null;
+      this.fingerprintCache = emptyFingerprintCache();
+      const removeFile = async () => {
+        await fsp.rm(this.fingerprintCacheFile, { force: true }).catch(() => {});
+      };
+      this.fpCacheWriteQueue = this.fpCacheWriteQueue.catch(() => {}).then(removeFile);
+      await this.fpCacheWriteQueue;
+      return { cleared: true };
+    };
+    this.scanQueue = this.scanQueue.catch(() => {}).then(clear);
+    return this.scanQueue;
+  }
+
+  async _coverFileExists(fileName) {
+    if (!fileName || typeof fileName !== 'string' || path.basename(fileName) !== fileName || !IMAGE.has(path.extname(fileName).toLowerCase())) {
+      return false;
+    }
+    const target = await safePath(path.join(this.dataDir, 'covers'), fileName).catch(() => null);
+    if (!target) return false;
+    const stat = await fsp.lstat(target).catch(() => null);
+    return Boolean(stat && stat.isFile() && !stat.isSymbolicLink() && stat.size > 0);
+  }
+
+  async _applyRelocationSnapshot(target, snapshot) {
+    if (!target || !snapshot) return;
+    if (snapshot.addedAt) target.addedAt = snapshot.addedAt;
+    target.favorite = Boolean(snapshot.favorite);
+    if (snapshot.lastPlayedAt) target.lastPlayedAt = snapshot.lastPlayedAt;
+    target.metadataStatus = ['local', 'synced', 'error'].includes(snapshot.metadataStatus) ? snapshot.metadataStatus : 'local';
+    if (snapshot._rjOverride) {
+      target.rjId = snapshot.rjId;
+      target._rjOverride = true;
+    } else if (!target.rjId && snapshot.rjId) {
+      target.rjId = snapshot.rjId;
+    }
+    if (snapshot._titleOverride) {
+      if (snapshot.title) target.title = snapshot.title;
+      target._titleOverride = true;
+    } else if (snapshot.metadataStatus === 'synced' && snapshot.title) {
+      target.title = snapshot.title;
+    }
+    if (snapshot.metadataStatus === 'synced') {
+      target.circle = snapshot.circle || target.circle || '';
+      target.makerId = snapshot.makerId || '';
+      target.seriesId = snapshot.seriesId || '';
+      target.seriesName = snapshot.seriesName || '';
+      target.releaseDate = snapshot.releaseDate || '';
+      target.ageCategory = snapshot.ageCategory || '';
+      target.cvs = Array.isArray(snapshot.cvs) && snapshot.cvs.length ? [...snapshot.cvs] : target.cvs;
+      target.tags = Array.isArray(snapshot.tags) ? [...snapshot.tags] : [];
+      target.description = snapshot.description || '';
+    } else {
+      if (!target.circle && snapshot.circle) target.circle = snapshot.circle;
+      if ((!Array.isArray(target.cvs) || !target.cvs.length) && Array.isArray(snapshot.cvs) && snapshot.cvs.length) {
+        target.cvs = [...snapshot.cvs];
+      }
+      if ((!Array.isArray(target.tags) || !target.tags.length) && Array.isArray(snapshot.tags) && snapshot.tags.length) {
+        target.tags = [...snapshot.tags];
+      }
+      if (!target.description && snapshot.description) target.description = snapshot.description;
+    }
+    if (snapshot._coverOverride && await this._coverFileExists(snapshot._coverOverride)) {
+      target._coverOverride = snapshot._coverOverride;
+      target._coverVersion = snapshot._coverVersion || Date.now();
+    }
+    if (snapshot._remoteCover && await this._coverFileExists(snapshot._remoteCover)) {
+      target._remoteCover = snapshot._remoteCover;
+      target._remoteCoverUrl = snapshot._remoteCoverUrl || '';
+      target._coverVersion = snapshot._coverVersion || target._coverVersion || Date.now();
+    }
+    if (snapshot._metadataNotFoundKey) {
+      target._metadataNotFoundKey = snapshot._metadataNotFoundKey;
+    }
+  }
+
+  _applyRelocationMapToPlaylists(playlists, relocatedMap, nowIso) {
+    if (!Array.isArray(playlists) || !relocatedMap || !relocatedMap.size) return;
+    for (const playlist of playlists) {
+      if (!Array.isArray(playlist?.workIds)) continue;
+      if (!playlist.workIds.some(wid => typeof wid === 'string' && relocatedMap.has(wid.toLowerCase()))) continue;
+      const nextIds = [];
+      const seen = new Set();
+      for (const wid of playlist.workIds) {
+        if (typeof wid !== 'string') continue;
+        const mapped = relocatedMap.get(wid.toLowerCase()) || wid;
+        const key = mapped.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          nextIds.push(mapped);
+        }
+      }
+      playlist.workIds = nextIds;
+      playlist.updatedAt = nowIso;
+    }
+  }
+
+  _rewriteMovedWorkReferences(oldId, newId, newEntries, nowIso, relocatedMap = null) {
+    if (!oldId || !newId || oldId === newId) return;
+    const oldLower = oldId.toLowerCase();
+    if (relocatedMap) relocatedMap.set(oldLower, newId);
+    this._applyRelocationMapToPlaylists(this.state.playlists, new Map([[oldLower, newId]]), nowIso);
+    if (typeof this.state.settings.playback?.workId === 'string' && this.state.settings.playback.workId.toLowerCase() === oldLower) {
+      const trackPath = this.state.settings.playback.trackPath;
+      if (Array.isArray(newEntries) && newEntries.some(entry => entry.type === 'audio' && entry.path === trackPath)) {
+        this.state.settings.playback = { ...this.state.settings.playback, workId: newId };
+      }
+    }
+  }
+
+  async _reconcileRelocatedWorks({
+    previous,
+    liveWorks,
+    previousEntries,
+    works,
+    allEntries,
+    freshFingerprints,
+    failedRootIds,
+    ignoredIds,
+    fpCache,
+  }) {
+    const nowIso = new Date().toISOString();
+    const scannedIds = new Set(works.map(work => work.id));
+    const unmatchedNew = [];
+    // 若作品曾经离开后又回到原路径，直接从 vanished 缓存恢复其资料与收藏，无需走跨路径比对。
+    for (const work of works) {
+      if (previous.has(work.id)) continue;
+      const lowerId = work.id.toLowerCase();
+      const exactVanished = fpCache.vanished[lowerId];
+      if (exactVanished && exactVanished.snapshot) {
+        await this._applyRelocationSnapshot(work, exactVanished.snapshot);
+        delete fpCache.vanished[lowerId];
+      } else {
+        unmatchedNew.push(work);
+      }
+    }
+    const disappeared = [];
+    for (const old of previous.values()) {
+      if (scannedIds.has(old.id)) continue;
+      if (failedRootIds.has(old.rootId)) continue;
+      if (ignoredIds.has(old.id.toLowerCase())) continue;
+      const liveOld = liveWorks.get(old.id) || old;
+      const storedFp = fpCache.active[old.id.toLowerCase()] || null;
+      const computedFp = storedFp || computeWorkFingerprint(previousEntries.get(old.id));
+      const rjRaw = typeof liveOld.rjId === 'string' ? normalizeWorkCode(liveOld.rjId) : '';
+      const rjId = rjRaw && WORKNO_RE.test(rjRaw) ? rjRaw : (storedFp?.rjId || null);
+      disappeared.push({
+        id: old.id.toLowerCase(),
+        rjId,
+        contentSig: computedFp?.contentSig || '',
+        basenameSig: computedFp?.basenameSig || '',
+        mediaCount: computedFp?.mediaCount || 0,
+        totalBytes: computedFp?.totalBytes || 0,
+        snapshot: buildRelocationSnapshot(liveOld),
+        fromCurrentScan: true,
+      });
+    }
+
+    const vanishedCandidates = [];
+    const disappearedIdSet = new Set(disappeared.map(item => item.id));
+    for (const [vid, record] of Object.entries(fpCache.vanished)) {
+      const normId = vid.toLowerCase();
+      if (scannedIds.has(normId) || disappearedIdSet.has(normId) || ignoredIds.has(normId)) continue;
+      vanishedCandidates.push({
+        id: normId,
+        rjId: record.rjId || record.snapshot?.rjId || null,
+        contentSig: record.contentSig || '',
+        basenameSig: record.basenameSig || '',
+        mediaCount: record.mediaCount || 0,
+        totalBytes: record.totalBytes || 0,
+        snapshot: record.snapshot,
+        fromCurrentScan: false,
+      });
+    }
+
+    const matchedCandidateIds = new Set();
+    const matchedNewIds = new Set();
+    const relocations = [];
+
+    const matchByKey = (pool, keyOfCandidate, keyOfNew, occupiedKeys = null) => {
+      const candByKey = new Map();
+      for (const cand of pool) {
+        if (matchedCandidateIds.has(cand.id)) continue;
+        const key = keyOfCandidate(cand);
+        if (!key || (occupiedKeys && occupiedKeys.has(key))) continue;
+        if (!candByKey.has(key)) candByKey.set(key, []);
+        candByKey.get(key).push(cand);
+      }
+      const newByKey = new Map();
+      for (const work of unmatchedNew) {
+        if (matchedNewIds.has(work.id)) continue;
+        const key = keyOfNew(work);
+        if (!key || (occupiedKeys && occupiedKeys.has(key))) continue;
+        if (!newByKey.has(key)) newByKey.set(key, []);
+        newByKey.get(key).push(work);
+      }
+      for (const [key, cands] of candByKey) {
+        const news = newByKey.get(key);
+        if (cands.length === 1 && news && news.length === 1) {
+          matchedCandidateIds.add(cands[0].id);
+          matchedNewIds.add(news[0].id);
+          relocations.push({ candidate: cands[0], target: news[0] });
+        }
+      }
+    };
+
+    if (unmatchedNew.length > 0 && (disappeared.length > 0 || vanishedCandidates.length > 0)) {
+      const contentKeyOfNew = work => freshFingerprints.get(work.id)?.contentSig || '';
+      const basenameKeyOfNew = work => freshFingerprints.get(work.id)?.basenameSig || '';
+      const rjKeyOfNew = work => {
+        const raw = typeof work.rjId === 'string' ? normalizeWorkCode(work.rjId) : '';
+        return raw && WORKNO_RE.test(raw) ? raw : '';
+      };
+
+      // 第一优先级：精确音视频相对路径+体积指纹（先匹配本次刚失踪的，再匹配历史失踪档案）。
+      matchByKey(disappeared, c => c.contentSig, contentKeyOfNew);
+      matchByKey(vanishedCandidates, c => c.contentSig, contentKeyOfNew);
+
+      // 第二优先级：音视频纯文件名+体积指纹（兼容子目录结构微调）。
+      matchByKey(disappeared, c => c.basenameSig, basenameKeyOfNew);
+      matchByKey(vanishedCandidates, c => c.basenameSig, basenameKeyOfNew);
+
+      // 第三优先级：唯一 RJ/BJ/VJ 编号兜底（要求当前库内无其他同编号作品冲突）。
+      const occupiedRjIds = new Set();
+      for (const work of works) {
+        if (!previous.has(work.id)) continue;
+        const raw = typeof work.rjId === 'string' ? normalizeWorkCode(work.rjId) : '';
+        if (raw && WORKNO_RE.test(raw)) occupiedRjIds.add(raw);
+      }
+      matchByKey(disappeared, c => (c.rjId && WORKNO_RE.test(c.rjId) ? c.rjId : ''), rjKeyOfNew, occupiedRjIds);
+      matchByKey(vanishedCandidates, c => (c.rjId && WORKNO_RE.test(c.rjId) ? c.rjId : ''), rjKeyOfNew, occupiedRjIds);
+    }
+
+    const relocatedMap = new Map();
+    for (const { candidate, target } of relocations) {
+      await this._applyRelocationSnapshot(target, candidate.snapshot);
+      this._rewriteMovedWorkReferences(candidate.id, target.id, allEntries.get(target.id), nowIso, relocatedMap);
+      delete fpCache.vanished[candidate.id];
+    }
+
+    // 针对升级前已移动并留下悬空播放列表 ID 的历史记录：利用 covers/<oldId>-<rjId>-dlsite.* 做一次性唯一修复。
+    const activeWorkIdSet = new Set(works.map(work => work.id.toLowerCase()));
+    const orphanIds = new Set();
+    for (const playlist of this.state.playlists) {
+      for (const wid of playlist.workIds) {
+        const lower = wid.toLowerCase();
+        if (!activeWorkIdSet.has(lower) && !disappearedIdSet.has(lower) && !(lower in fpCache.vanished)) {
+          orphanIds.add(lower);
+        }
+      }
+    }
+    if (orphanIds.size > 0) {
+      const coverFiles = await fsp.readdir(path.join(this.dataDir, 'covers')).catch(() => []);
+      const rjByOrphan = new Map();
+      const ambiguousOrphans = new Set();
+      for (const name of coverFiles) {
+        const match = LEGACY_COVER_FILE_RE.exec(name);
+        if (!match) continue;
+        const oid = match[1].toLowerCase();
+        if (!orphanIds.has(oid)) continue;
+        const code = normalizeWorkCode(match[2]);
+        if (!WORKNO_RE.test(code)) continue;
+        const prevCode = rjByOrphan.get(oid);
+        if (prevCode && prevCode !== code) ambiguousOrphans.add(oid);
+        else rjByOrphan.set(oid, code);
+      }
+      const worksByRj = new Map();
+      for (const work of works) {
+        const code = typeof work.rjId === 'string' ? normalizeWorkCode(work.rjId) : '';
+        if (!WORKNO_RE.test(code)) continue;
+        if (!worksByRj.has(code)) worksByRj.set(code, []);
+        worksByRj.get(code).push(work);
+      }
+      const orphanCountByRj = new Map();
+      for (const [oid, code] of rjByOrphan) {
+        if (ambiguousOrphans.has(oid)) continue;
+        orphanCountByRj.set(code, (orphanCountByRj.get(code) || 0) + 1);
+      }
+      for (const [oid, code] of rjByOrphan) {
+        if (ambiguousOrphans.has(oid) || orphanCountByRj.get(code) !== 1) continue;
+        const candidates = worksByRj.get(code);
+        if (candidates && candidates.length === 1) {
+          this._rewriteMovedWorkReferences(oid, candidates[0].id, allEntries.get(candidates[0].id), nowIso, relocatedMap);
+        }
+      }
+    }
+
+    // 将本次失踪且尚未匹配的作品写入 vanished 缓存，支持跨步移动后的后续认领。
+    for (const item of disappeared) {
+      if (matchedCandidateIds.has(item.id)) continue;
+      if (!item.contentSig && !item.basenameSig && !item.rjId) continue;
+      if (!item.snapshot) continue;
+      fpCache.vanished[item.id] = {
+        id: item.id,
+        rjId: item.rjId,
+        contentSig: item.contentSig,
+        basenameSig: item.basenameSig,
+        mediaCount: item.mediaCount,
+        totalBytes: item.totalBytes,
+        vanishedAt: nowIso,
+        snapshot: item.snapshot,
+      };
+    }
+
+    // 刷新 active 指纹表（离线根目录保留原有指纹不清空）。
+    const nextActive = {};
+    for (const work of works) {
+      const lowerId = work.id.toLowerCase();
+      delete fpCache.vanished[lowerId];
+      const fp = freshFingerprints.get(work.id);
+      const rjRaw = typeof work.rjId === 'string' ? normalizeWorkCode(work.rjId) : '';
+      const rjId = rjRaw && WORKNO_RE.test(rjRaw) ? rjRaw : null;
+      if (fp) {
+        nextActive[lowerId] = {
+          id: lowerId,
+          rjId,
+          contentSig: fp.contentSig,
+          basenameSig: fp.basenameSig,
+          mediaCount: fp.mediaCount,
+          totalBytes: fp.totalBytes,
+          updatedAt: nowIso,
+        };
+      } else if (fpCache.active[lowerId]) {
+        nextActive[lowerId] = { ...fpCache.active[lowerId], rjId };
+      }
+    }
+    fpCache.active = nextActive;
+    // 待 persist() 成功落盘 library.json 后再原子写入指纹缓存，防止主库写盘失败造成指纹丢失。
+    this._pendingFingerprintCache = fpCache;
+    if (relocatedMap.size > 0) {
+      if (!this._pendingPlaylistRemap) this._pendingPlaylistRemap = new Map();
+      for (const [oldLower, newId] of relocatedMap) this._pendingPlaylistRemap.set(oldLower, newId);
+    }
   }
 
   async _logMetadataError({ action = 'syncMetadata', workId = '', rjId = '', locale = '', url = '', error = null, attempts = null } = {}) {
@@ -2433,6 +2996,16 @@ class LibraryStore {
         if (this.state.settings.playback?.workId === previousId) {
           this.state.settings.playback.workId = newId;
         }
+        const fpCache = await this._loadFingerprintCache();
+        const prevLower = previousId.toLowerCase();
+        const nextLower = newId.toLowerCase();
+        if (fpCache.active[prevLower]) {
+          fpCache.active[nextLower] = { ...fpCache.active[prevLower], id: nextLower, updatedAt: new Date().toISOString() };
+          delete fpCache.active[prevLower];
+        }
+        delete fpCache.vanished[prevLower];
+        delete fpCache.vanished[nextLower];
+        await this._persistFingerprintCache().catch(() => {});
       }
       // 磁盘目录已实际变更，先更新 scanId 并持久化新索引再写入文件夹图标，防止后续图标解码失败造成状态撕裂。
       this.state.scanId = crypto.randomUUID();

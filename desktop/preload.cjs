@@ -49,6 +49,7 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   resolveDuplicate: invoke('resolveDuplicate'),
   pickMoveRoot: invoke('pickMoveRoot'),
   clearMetadataCache: invoke('clearMetadataCache'),
+  clearFingerprintCache: invoke('clearFingerprintCache'),
   openVideo: invoke('openVideo'),
   onBatchSyncProgress: callback => {
     if (typeof callback !== 'function') throw new TypeError('批量匹配回调无效。');

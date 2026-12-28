@@ -175,11 +175,16 @@ test('LAN /v1/playlists 接口鉴权、来源拦截、CRUD 与只读边界', asy
   assert.equal(addSingle.status, 200);
   assert.deepEqual(JSON.parse(addSingle.body).playlists[0].workIds, [workId]);
 
-  // GET /v1/library 同步可见
+  // GET /v1/library 同步可见，并下发脱敏母文件夹列表（不含磁盘路径）与作品 rootId
   const libRes = await request(status, '/v1/library', { token });
   assert.equal(libRes.status, 200);
   const libPayload = JSON.parse(libRes.body);
   assert.deepEqual(libPayload.playlists[0].workIds, [workId]);
+  assert.equal(Array.isArray(libPayload.roots), true);
+  assert.equal(libPayload.roots.length, 1);
+  assert.equal(libPayload.roots[0].name, path.basename(root));
+  assert.equal('path' in libPayload.roots[0], false);
+  assert.equal(libPayload.works[0].rootId, libPayload.roots[0].id);
 
   // 删除
   const delRes = await request(status, `/v1/playlists/${playlistId}`, { method: 'DELETE', token });
@@ -256,4 +261,42 @@ test('跨实例写盘互斥：桌面 persist 保留手机端并发新建的播�
   }
   assert.equal(daemon.getLibrary().playlists.length, 2);
   void prevReadFile;
+});
+
+test('桌面重扫发生作品迁移认领时，persist 保留手机端并发新建/编辑的播放列表并同步重映射搬迁 ID', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-relocate-merge-'));
+  t.after(async () => {
+    assert.equal(path.dirname(path.resolve(dir)), path.resolve(os.tmpdir()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const rootA = path.join(dir, 'rootA');
+  const rootB = path.join(dir, 'rootB');
+  const dataDir = path.join(dir, 'data');
+  await fs.mkdir(path.join(rootA, '搬迁作品'), { recursive: true });
+  await fs.mkdir(rootB, { recursive: true });
+  await fs.writeFile(path.join(rootA, '搬迁作品', '01.wav'), 'unique-relocate-merge-audio');
+
+  let notified = 0;
+  const desktop = new LibraryStore(dataDir, { onExternalPlaylists: () => { notified += 1; } });
+  await desktop.init();
+  await desktop.addRoot(rootA);
+  await desktop.addRoot(rootB);
+  const oldWorkId = desktop.getLibrary().works[0].id;
+
+  // 模拟手机端在桌面扫描期间通过只读 daemon 新建播放列表并加入旧作品 ID
+  const daemon = new LibraryStore(dataDir, { readOnly: true });
+  await daemon.init();
+  const created = await daemon.playlistMutate({ type: 'create', name: '手机端新建' });
+  const mobilePlId = created.playlists[0].id;
+  await daemon.playlistMutate({ type: 'addWorks', id: mobilePlId, workIds: [oldWorkId] });
+
+  // 桌面此时内存里还没有 mobilePlId；外部移动文件夹后触发 rescan
+  await fs.rename(path.join(rootA, '搬迁作品'), path.join(rootB, '搬迁后的目录'));
+  const lib = await desktop.rescan();
+  const newWorkId = lib.works[0].id;
+  assert.notEqual(newWorkId, oldWorkId);
+  assert.equal(lib.playlists.length, 1);
+  assert.equal(lib.playlists[0].name, '手机端新建');
+  assert.deepEqual(lib.playlists[0].workIds, [newWorkId]);
+  assert.ok(notified >= 1);
 });

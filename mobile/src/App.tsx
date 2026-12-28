@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUp, Calendar, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
-  Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, FolderOpen, FolderPlus, Hash, Heart,
+  Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, Hash, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
   ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
   RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
@@ -31,6 +31,7 @@ import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../../s
 import { version as appVersion } from '../package.json';
 
 type Shelf = 'all' | 'recent' | 'favorites' | string;
+const ROOT_SHELF_PREFIX = 'root:';
 type Screen = 'library' | 'work' | 'player' | 'connection' | 'settings' | 'sources';
 type ThemeId = 'dark-pink' | 'night-blue' | 'ink-green' | 'light-pink' | 'mist-blue' | 'warm-cream';
 type GridColumns = 1 | 2 | 3;
@@ -519,6 +520,7 @@ function App() {
   const playbackQueueSeqRef = useRef(0);
   const lyricsSeqRef = useRef(0);
   const [clearingCache, setClearingCache] = useState(false);
+  const [clearingFingerprintCache, setClearingFingerprintCache] = useState(false);
 
   // Local multi-select & batch sync
   const [selectMode, setSelectMode] = useState(false);
@@ -1057,7 +1059,16 @@ function App() {
   }, [librarySource, pairing, screen, refreshSource]);
 
   useEffect(() => {
-    if (library && shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !library.playlists.some(list => list.id === shelf)) {
+    if (!library) return;
+    if (shelf.startsWith(ROOT_SHELF_PREFIX)) {
+      const rid = shelf.slice(ROOT_SHELF_PREFIX.length);
+      if (!(library.roots ?? []).some(root => root.id === rid)) {
+        setShelf('all');
+        setSortMode('added');
+      }
+      return;
+    }
+    if (shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !library.playlists.some(list => list.id === shelf)) {
       setShelf('all');
       if (sortMode === 'playlist') setSortMode('added');
     }
@@ -1632,7 +1643,7 @@ function App() {
     setLibraryFilter(null);
     resetLibraryScroll();
     setPlaylistDrawerOpen(false);
-    setSortMode(next !== 'all' && next !== 'recent' && next !== 'favorites' ? 'playlist' : next === 'recent' ? 'recent' : 'added');
+    setSortMode(next !== 'all' && next !== 'recent' && next !== 'favorites' && !next.startsWith(ROOT_SHELF_PREFIX) ? 'playlist' : next === 'recent' ? 'recent' : 'added');
   };
 
   const openSettings = (from: 'library' | 'connection') => {
@@ -2405,8 +2416,22 @@ function App() {
     );
   });
 
+  const currentRoot = useMemo(() => {
+    if (!shelf.startsWith(ROOT_SHELF_PREFIX)) return null;
+    const rid = shelf.slice(ROOT_SHELF_PREFIX.length);
+    return (library?.roots ?? []).find(root => root.id === rid) ?? null;
+  }, [library, shelf]);
+
+  const rootCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of library?.works ?? []) {
+      if (item.rootId) counts.set(item.rootId, (counts.get(item.rootId) ?? 0) + 1);
+    }
+    return counts;
+  }, [library]);
+
   const currentPlaylist = useMemo(() => (
-    shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites'
+    shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !shelf.startsWith(ROOT_SHELF_PREFIX)
       ? library?.playlists.find(list => list.id === shelf) ?? null
       : null
   ), [library, shelf]);
@@ -2420,6 +2445,8 @@ function App() {
         .sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
     } else if (shelf === 'favorites') {
       base = (library?.works ?? []).filter(item => item.favorite);
+    } else if (currentRoot) {
+      base = (library?.works ?? []).filter(item => item.rootId === currentRoot.id);
     } else if (currentPlaylist) {
       const orderMap = new Map(currentPlaylist.workIds.map((id, idx) => [id, idx]));
       base = (library?.works ?? [])
@@ -2470,7 +2497,7 @@ function App() {
       return matched.slice().sort(compareBase);
     }
     return matched;
-  }, [library, shelf, currentPlaylist, query, libraryFilter, formatFilter, sortMode]);
+  }, [library, shelf, currentRoot, currentPlaylist, query, libraryFilter, formatFilter, sortMode]);
 
   const featuredRecentWork = useMemo(() => {
     if (shelf !== 'all' || query.trim() || libraryFilter || formatFilter !== 'all' || selectMode) return null;
@@ -2507,7 +2534,7 @@ function App() {
   }, [activePlaybackSource, localLibrary, lanLibrary, library, playback.workId, work]);
 
   const filterPrefix = libraryFilter?.kind === 'circle' ? '社团' : libraryFilter?.kind === 'cv' ? '声优' : '标签';
-  const title = shelf === 'all' ? '音声库' : shelf === 'recent' ? '最近收听' : shelf === 'favorites' ? '收藏' : currentPlaylist?.name ?? '播放列表';
+  const title = shelf === 'all' ? '音声库' : shelf === 'recent' ? '最近收听' : shelf === 'favorites' ? '收藏' : currentRoot?.name ?? currentPlaylist?.name ?? '播放列表';
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
   const shuffleEnabled = Boolean(playback.shuffle);
   const modeLabel = playback.video
@@ -2941,7 +2968,7 @@ function App() {
               <Disc3 size={39} strokeWidth={1.2} />
               <h2>{libraryFilter || query || formatFilter !== 'all' ? '没有找到相关作品' : shelf === 'all' ? '音声库还没有作品' : '这里还没有作品'}</h2>
               {!libraryFilter && !query && formatFilter === 'all' && (
-                <p>{librarySource === 'local' ? '点击上方文件夹图标添加手机内的音声目录。' : shelf === 'all' ? '请在电脑端添加文件夹。' : '长按作品封面或进入详情页整理播放列表。'}</p>
+                <p>{currentRoot ? '该母文件夹中暂无作品。' : librarySource === 'local' ? '点击上方文件夹图标添加手机内的音声目录。' : shelf === 'all' ? '请在电脑端添加文件夹。' : '长按作品封面或进入详情页整理播放列表。'}</p>
               )}
               {librarySource === 'local' && shelf === 'all' && !hasLocalRoots && (
                 <button type="button" className="icon-pill-action" aria-label="添加本地文件夹" onClick={() => void pickLocalFolder()}>
@@ -3238,6 +3265,26 @@ function App() {
                   }}
                 >
                   {clearingCache ? <LoaderCircle size={17} className="spin" /> : <Trash2 size={17} />}
+                </button>
+              </div>
+              <div className="setting-row">
+                <span>作品移动指纹缓存</span>
+                <button
+                  type="button"
+                  className="icon-chip-btn"
+                  aria-label="清理指纹缓存"
+                  title="清理指纹缓存"
+                  disabled={clearingFingerprintCache}
+                  onClick={() => {
+                    if (clearingFingerprintCache) return;
+                    setClearingFingerprintCache(true);
+                    void native.localClearFingerprintCache()
+                      .then(() => { setError(''); showToast('已清理作品移动指纹缓存'); })
+                      .catch(failure => setError(errorMessage(failure)))
+                      .finally(() => setClearingFingerprintCache(false));
+                  }}
+                >
+                  {clearingFingerprintCache ? <LoaderCircle size={17} className="spin" /> : <Trash2 size={17} />}
                 </button>
               </div>
             </section>
@@ -3963,6 +4010,24 @@ function App() {
               )}
 
               <h3>我的播放列表</h3>
+              {(library?.roots ?? []).length > 0 && (
+                <>
+                  {(library?.roots ?? []).map(root => {
+                    const rootShelf = `${ROOT_SHELF_PREFIX}${root.id}`;
+                    const count = rootCounts.get(root.id) ?? root.workCount ?? 0;
+                    return (
+                      <button
+                        key={rootShelf}
+                        className={`playlist-item playlist-root-item ${shelf === rootShelf ? 'selected' : ''}`}
+                        onClick={() => selectShelf(rootShelf)}
+                      >
+                        <Folder size={19} /><span>{root.name}</span><small>{count}</small>{shelf === rootShelf && <Check size={17} />}
+                      </button>
+                    );
+                  })}
+                  <div className="drawer-playlist-divider" />
+                </>
+              )}
               <div className="drawer-playlist-create">
                 <input type="text" value={newPlaylistName} onChange={e => setNewPlaylistName(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') void createDrawerPlaylist(); }} placeholder="新建列表" maxLength={64} />
                 <button type="button" aria-label="创建播放列表" disabled={busy || !newPlaylistName.trim()} onClick={() => void createDrawerPlaylist()}><Plus size={17} /></button>

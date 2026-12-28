@@ -26,7 +26,7 @@ const PAIR_LIFETIME_MS = 5 * 60 * 1000;
 const DEFAULT_PORT = 38271;
 const DISCOVERY_PORT = 38272;
 const CERT_RENEW_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-const PUBLIC_WORK_FIELDS = ['id', 'title', 'rjId', 'circle', 'makerId', 'seriesId', 'seriesName', 'releaseDate', 'ageCategory', 'cvs', 'tags', 'trackNames', 'description', 'audioCount', 'videoCount', 'formats', 'addedAt', 'modifiedAt', 'favorite', 'lastPlayedAt', 'metadataStatus'];
+const PUBLIC_WORK_FIELDS = ['id', 'rootId', 'title', 'rjId', 'circle', 'makerId', 'seriesId', 'seriesName', 'releaseDate', 'ageCategory', 'cvs', 'tags', 'trackNames', 'description', 'audioCount', 'videoCount', 'formats', 'addedAt', 'modifiedAt', 'favorite', 'lastPlayedAt', 'metadataStatus'];
 
 function privateIPv4(host) {
   if (net.isIP(host) !== 4) return false;
@@ -644,13 +644,15 @@ class LanServer {
     const state = this.library.getLibrary();
     const works = state.works.map(work => ({ ...Object.fromEntries(PUBLIC_WORK_FIELDS.filter(key => key in work).map(key => [key, work[key]])), coverUrl: work.coverUrl ? `/v1/works/${work.id}/cover` : null }));
     const playlists = state.playlists.map(({ id, name, workIds, createdAt, updatedAt }) => ({ id, name, workIds, createdAt, updatedAt }));
-    const revisionHash = crypto.createHash('sha256').update(JSON.stringify({ works, playlists }));
+    // 仅下发脱敏后的母文件夹标识与显示名，绝不暴露电脑端本地磁盘路径。
+    const roots = (state.roots || []).map(({ id, name }) => ({ id, name }));
+    const revisionHash = crypto.createHash('sha256').update(JSON.stringify({ works, playlists, roots }));
     for (const [id, entries] of this.library.entries) {
       revisionHash.update(id);
       for (const entry of entries) revisionHash.update(`${entry.path}\0${entry.type}\0${entry.size}\n`);
     }
     const revision = revisionHash.digest('hex').slice(0, 24);
-    const payload = { revision, works, playlists };
+    const payload = { revision, works, playlists, roots };
     if (Number.isInteger(version)) {
       this.libraryPayloadCache = { version, entriesRef, payload };
     }

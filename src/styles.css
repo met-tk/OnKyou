@@ -46,8 +46,11 @@ small { font-size: 11px; }
 .sidebar-divider { height: 1px; background: var(--line); margin: 23px 14px 18px; }
 .sidebar-label-row { display: flex; align-items: center; justify-content: space-between; padding-right: 8px; margin-bottom: 4px; }
 .sidebar-label-row .icon-button { width: 25px; height: 25px; }
-.playlist-shortcuts { max-height: 225px; flex-shrink: 0; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
+.playlist-shortcuts { flex: 1 1 auto; min-height: 78px; overflow-y: auto; overflow-x: hidden; padding-right: 2px; }
 .playlist-shortcuts .nav-item { gap: 10px; min-height: 39px; padding-top: 7px; padding-bottom: 7px; font-size: 12px; }
+.playlist-shortcuts .playlist-root-item svg { color: var(--muted); }
+.playlist-shortcuts .playlist-root-item.selected svg { color: var(--accent); }
+.playlist-shortcuts-divider { height: 1px; background: var(--line); margin: 6px 14px; opacity: .7; }
 .playlist-shortcuts .playlist-shortcut-name { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin-left: 0; color: inherit; font-size: inherit; }
 .playlist-shortcuts .nav-item > span:last-child { margin-left: 0; }
 .playlist-shortcuts p { color: var(--muted); font-size: 10px; line-height: 1.6; padding: 2px 14px 0; }

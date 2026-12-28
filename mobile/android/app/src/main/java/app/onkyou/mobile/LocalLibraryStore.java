@@ -90,18 +90,37 @@ final class LocalLibraryStore {
     private static final long MAX_COVER_UPLOAD_BYTES = 12 * 1024 * 1024L;
     private static final long MAX_THUMB_CACHE_BYTES = 128 * 1024 * 1024L;
     private static final int THUMB_MAX_DIM = 768;
+    private static final int FINGERPRINT_CACHE_VERSION = 1;
+    private static final int MAX_VANISHED_FINGERPRINTS = 5000;
+
+    static final class WorkFingerprint {
+        final String contentSig;
+        final String basenameSig;
+        final int mediaCount;
+        final long totalBytes;
+
+        WorkFingerprint(String contentSig, String basenameSig, int mediaCount, long totalBytes) {
+            this.contentSig = contentSig;
+            this.basenameSig = basenameSig;
+            this.mediaCount = mediaCount;
+            this.totalBytes = totalBytes;
+        }
+    }
 
     private static LocalLibraryStore instance;
     private final Context context;
     private final DlsiteMetadataClient dlsite;
     private final File stateFile;
+    private final File fingerprintCacheFile;
     private final File coverDir;
     private final File thumbCacheDir;
     private final Object stateLock = new Object();
     private final Object scanLock = new Object();
     private final Object thumbLock = new Object();
     private final Set<String> inflightThumbKeys = new HashSet<>();
+    private int inflightCoverWrites = 0;
     private JSONObject state;
+    private JSONObject fingerprintCache;
 
     static synchronized LocalLibraryStore getInstance(Context context) {
         if (instance == null) {
@@ -114,6 +133,7 @@ final class LocalLibraryStore {
         this.context = context.getApplicationContext();
         this.dlsite = new DlsiteMetadataClient(this.context);
         this.stateFile = new File(this.context.getFilesDir(), "onkyou_local_library.json");
+        this.fingerprintCacheFile = new File(this.context.getFilesDir(), "onkyou_fingerprint_cache.json");
         this.coverDir = new File(this.context.getFilesDir(), "local_covers");
         this.thumbCacheDir = new File(this.context.getCacheDir(), "onkyou-local-thumbs");
         loadState();
@@ -123,6 +143,10 @@ final class LocalLibraryStore {
         this.context = null;
         this.dlsite = dlsite;
         this.stateFile = stateFile;
+        File parent = stateFile != null ? stateFile.getParentFile() : null;
+        this.fingerprintCacheFile = parent != null
+                ? new File(parent, "onkyou_fingerprint_cache.json")
+                : new File("onkyou_fingerprint_cache.json");
         this.coverDir = coverDir;
         this.thumbCacheDir = thumbCacheDir;
         loadState();
@@ -167,6 +191,19 @@ final class LocalLibraryStore {
 
     void clearMetadataCache() {
         dlsite.clearCache();
+    }
+
+    void clearFingerprintCache() {
+        synchronized (scanLock) {
+            synchronized (stateLock) {
+                Set<String> releasedVanishedCovers = collectVanishedCoverNamesLocked(loadFingerprintCacheLocked());
+                fingerprintCache = emptyFingerprintCache();
+                if (fingerprintCacheFile != null && fingerprintCacheFile.exists()) {
+                    fingerprintCacheFile.delete();
+                }
+                sweepUnreferencedCoversLocked(releasedVanishedCovers);
+            }
+        }
     }
 
     JSONObject addRootUri(Uri treeUri) throws Exception {
@@ -268,11 +305,16 @@ final class LocalLibraryStore {
             state.put("roots", nextRoots);
             state.put("works", nextWorks);
             state.put("ignoredWorks", nextIgnored);
-            pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
+            Set<String> removedRootWorkIds = new HashSet<>();
+            for (JSONObject rw : removedWorks) {
+                if (rw != null && !rw.optString("id", "").isEmpty()) removedRootWorkIds.add(rw.optString("id"));
+            }
+            removeIdsFromFingerprintCacheLocked(removedRootWorkIds);
+            pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks, true);
             bumpRevisionLocked();
             saveStateLocked();
             // 仅在状态成功落盘后释放持久授权，避免写盘失败导致目录记录仍在但失去权限。
-            if (removedTreeUri != null) {
+            if (removedTreeUri != null && context != null) {
                 try {
                     context.getContentResolver().releasePersistableUriPermission(
                             Uri.parse(removedTreeUri),
@@ -352,7 +394,8 @@ final class LocalLibraryStore {
             }
             state.put("works", nextWorks);
             state.put("ignoredWorks", ignored);
-            pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
+            removeIdsFromFingerprintCacheLocked(removeSet);
+            pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks, true);
             bumpRevisionLocked();
             saveStateLocked();
             return buildPublicLibraryLocked();
@@ -584,7 +627,8 @@ final class LocalLibraryStore {
                 }
                 state.put("works", nextWorks);
                 state.put("ignoredWorks", nextIgnored);
-                pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks);
+                removeIdsFromFingerprintCacheLocked(deletedSet);
+                pruneOrphanWorksAndCoversLocked(validWorkIds, removedWorks, true);
                 bumpRevisionLocked();
                 saveStateLocked();
             }
@@ -633,96 +677,121 @@ final class LocalLibraryStore {
 
         String nowIso = isoNow();
         synchronized (stateLock) {
-            Map<String, JSONObject> existingById = new HashMap<>();
-            JSONArray existingWorks = state.optJSONArray("works");
-            if (existingWorks != null) {
-                for (int i = 0; i < existingWorks.length(); i++) {
-                    JSONObject w = existingWorks.optJSONObject(i);
-                    if (w != null) existingById.put(w.optString("id"), w);
-                }
-            }
-
-            List<JSONObject> nextWorksList = new ArrayList<>();
-            Set<String> seenIds = new HashSet<>();
-            Set<String> ignoredIds = new HashSet<>();
-            Map<String, JSONObject> ignoredById = new HashMap<>();
-            JSONArray ignoredArr = ensureIgnoredWorksLocked();
-            for (int i = 0; i < ignoredArr.length(); i++) {
-                JSONObject item = ignoredArr.optJSONObject(i);
-                if (item != null) {
-                    String iid = item.optString("id", "");
-                    if (!iid.isEmpty()) {
-                        ignoredIds.add(iid);
-                        ignoredById.put(iid, item);
-                    }
-                }
-            }
-            JSONArray roots = state.optJSONArray("roots");
-            if (roots != null) {
-                for (int i = 0; i < roots.length(); i++) {
-                    JSONObject root = roots.optJSONObject(i);
-                    if (root == null) continue;
-                    String rootId = root.optString("id");
-                    boolean wasScanned = scannedByRoot.containsKey(rootId) || rootErrors.containsKey(rootId);
-                    String err = rootErrors.get(rootId);
-                    if (!wasScanned || (err != null && !err.isEmpty())) {
-                        if (wasScanned && err != null && !err.isEmpty()) {
-                            root.put("error", err);
-                        }
-                        // Preserve works from offline or concurrently added roots so favorites & metadata are not lost.
-                        if (existingWorks != null) {
-                            for (int j = 0; j < existingWorks.length(); j++) {
-                                JSONObject old = existingWorks.optJSONObject(j);
-                                if (old != null && rootId.equals(old.optString("rootId")) && !ignoredIds.contains(old.optString("id")) && seenIds.add(old.optString("id"))) {
-                                    nextWorksList.add(old);
-                                }
-                            }
-                        }
-                    } else {
-                        root.put("error", "");
-                        root.put("lastScannedAt", nowIso);
-                        List<JSONObject> fresh = scannedByRoot.get(rootId);
-                        int count = 0;
-                        if (fresh != null) {
-                            for (JSONObject scannedWork : fresh) {
-                                String id = scannedWork.optString("id");
-                                if (ignoredIds.contains(id)) {
-                                    // 静默补齐已隐藏作品（含旧版本老记录）的封面与详情快照，不放回主库。
-                                    JSONObject existingIgnored = ignoredById.get(id);
-                                    if (existingIgnored != null) {
-                                        refreshIgnoredSnapshotLocked(existingIgnored, scannedWork);
-                                    }
-                                    continue;
-                                }
-                                if (!seenIds.add(id)) continue;
-                                JSONObject old = existingById.get(id);
-                                JSONObject merged = mergeScannedWork(scannedWork, old);
-                                nextWorksList.add(merged);
-                                count++;
-                            }
-                        }
-                        root.put("workCount", count);
-                    }
-                }
-            }
-
-            JSONArray nextWorks = new JSONArray();
-            for (JSONObject w : nextWorksList) nextWorks.put(w);
-            List<JSONObject> removedWorks = new ArrayList<>();
-            if (existingWorks != null) {
-                for (int i = 0; i < existingWorks.length(); i++) {
-                    JSONObject old = existingWorks.optJSONObject(i);
-                    if (old != null && !seenIds.contains(old.optString("id"))) {
-                        removedWorks.add(old);
-                    }
-                }
-            }
-            state.put("works", nextWorks);
-            pruneOrphanWorksAndCoversLocked(seenIds, removedWorks);
-            bumpRevisionLocked();
-            saveStateLocked();
-            return buildPublicLibraryLocked();
+            return applyScannedResultsLocked(scannedByRoot, rootErrors, nowIso);
         }
+    }
+
+    JSONObject applyScannedResultsLocked(
+            Map<String, List<JSONObject>> scannedByRoot,
+            Map<String, String> rootErrors,
+            String nowIso
+    ) throws Exception {
+        JSONObject fpCache = loadFingerprintCacheLocked();
+        Map<String, JSONObject> existingById = new HashMap<>();
+        JSONArray existingWorks = state.optJSONArray("works");
+        if (existingWorks != null) {
+            for (int i = 0; i < existingWorks.length(); i++) {
+                JSONObject w = existingWorks.optJSONObject(i);
+                if (w != null) existingById.put(w.optString("id"), w);
+            }
+        }
+
+        List<JSONObject> nextWorksList = new ArrayList<>();
+        Set<String> seenIds = new HashSet<>();
+        Set<String> failedRootIds = new HashSet<>();
+        Set<String> ignoredIds = new HashSet<>();
+        Map<String, JSONObject> ignoredById = new HashMap<>();
+        JSONArray ignoredArr = ensureIgnoredWorksLocked();
+        for (int i = 0; i < ignoredArr.length(); i++) {
+            JSONObject item = ignoredArr.optJSONObject(i);
+            if (item != null) {
+                String iid = item.optString("id", "");
+                if (!iid.isEmpty()) {
+                    ignoredIds.add(iid);
+                    ignoredById.put(iid, item);
+                }
+            }
+        }
+        Map<String, WorkFingerprint> freshFingerprints = new HashMap<>();
+        JSONArray roots = state.optJSONArray("roots");
+        if (roots != null) {
+            for (int i = 0; i < roots.length(); i++) {
+                JSONObject root = roots.optJSONObject(i);
+                if (root == null) continue;
+                String rootId = root.optString("id");
+                boolean wasScanned = scannedByRoot.containsKey(rootId) || rootErrors.containsKey(rootId);
+                String err = rootErrors.get(rootId);
+                if (!wasScanned || (err != null && !err.isEmpty())) {
+                    failedRootIds.add(rootId);
+                    if (wasScanned && err != null && !err.isEmpty()) {
+                        root.put("error", err);
+                    }
+                    // Preserve works from offline or concurrently added roots so favorites & metadata are not lost.
+                    if (existingWorks != null) {
+                        for (int j = 0; j < existingWorks.length(); j++) {
+                            JSONObject old = existingWorks.optJSONObject(j);
+                            if (old != null && rootId.equals(old.optString("rootId")) && !ignoredIds.contains(old.optString("id")) && seenIds.add(old.optString("id"))) {
+                                nextWorksList.add(old);
+                            }
+                        }
+                    }
+                } else {
+                    root.put("error", "");
+                    root.put("lastScannedAt", nowIso);
+                    List<JSONObject> fresh = scannedByRoot.get(rootId);
+                    int count = 0;
+                    if (fresh != null) {
+                        for (JSONObject scannedWork : fresh) {
+                            String id = scannedWork.optString("id");
+                            if (ignoredIds.contains(id)) {
+                                // 静默补齐已隐藏作品（含旧版本老记录）的封面与详情快照，不放回主库。
+                                JSONObject existingIgnored = ignoredById.get(id);
+                                if (existingIgnored != null) {
+                                    refreshIgnoredSnapshotLocked(existingIgnored, scannedWork);
+                                }
+                                continue;
+                            }
+                            if (!seenIds.add(id)) continue;
+                            WorkFingerprint fp = computeWorkFingerprint(scannedWork);
+                            if (fp != null) freshFingerprints.put(id, fp);
+                            JSONObject old = existingById.get(id);
+                            JSONObject merged = mergeScannedWork(scannedWork, old);
+                            nextWorksList.add(merged);
+                            count++;
+                        }
+                    }
+                    root.put("workCount", count);
+                }
+            }
+        }
+
+        boolean shouldSaveFpCache = reconcileRelocatedWorksLocked(existingById, nextWorksList, freshFingerprints, failedRootIds, ignoredIds, fpCache, nowIso);
+
+        JSONArray nextWorks = new JSONArray();
+        for (JSONObject w : nextWorksList) nextWorks.put(w);
+        List<JSONObject> removedWorks = new ArrayList<>();
+        if (existingWorks != null) {
+            for (int i = 0; i < existingWorks.length(); i++) {
+                JSONObject old = existingWorks.optJSONObject(i);
+                if (old != null && !seenIds.contains(old.optString("id"))) {
+                    removedWorks.add(old);
+                }
+            }
+        }
+        state.put("works", nextWorks);
+        pruneOrphanWorksAndCoversLocked(seenIds, removedWorks, false);
+        bumpRevisionLocked();
+        try {
+            saveStateLocked();
+        } catch (Exception err) {
+            // 主库写盘失败时丢弃内存中的未提交指纹变更，避免覆盖磁盘上的旧指纹缓存。
+            fingerprintCache = null;
+            throw err;
+        }
+        if (shouldSaveFpCache) {
+            saveFingerprintCacheLocked();
+        }
+        return buildPublicLibraryLocked();
     }
 
     JSONArray getEntries(String workId) throws Exception {
@@ -1025,23 +1094,31 @@ final class LocalLibraryStore {
         if (!coverDir.mkdirs() && !coverDir.isDirectory()) throw new IOException("无法创建封面目录");
         String fileName = "custom_" + workId + "_" + System.currentTimeMillis() + "." + ext;
         File dest = new File(coverDir, fileName);
-        writeBytesAtomic(dest, bytes);
-
-        String oldCoverFile = null;
         synchronized (stateLock) {
-            JSONObject work = findWorkLocked(workId);
-            if (work == null) {
-                dest.delete();
-                throw new IllegalArgumentException("未找到作品");
+            inflightCoverWrites++;
+        }
+        try {
+            writeBytesAtomic(dest, bytes);
+            String oldCoverFile = null;
+            synchronized (stateLock) {
+                JSONObject work = findWorkLocked(workId);
+                if (work == null) {
+                    dest.delete();
+                    throw new IllegalArgumentException("未找到作品");
+                }
+                oldCoverFile = work.optString("coverCacheFile", "");
+                work.put("coverCacheFile", fileName);
+                bumpRevisionLocked();
+                saveStateLocked();
+                if (!oldCoverFile.isEmpty() && !oldCoverFile.equals(fileName)) {
+                    deleteSafeCoverFile(oldCoverFile);
+                }
+                return sanitizeWork(work);
             }
-            oldCoverFile = work.optString("coverCacheFile", "");
-            work.put("coverCacheFile", fileName);
-            bumpRevisionLocked();
-            saveStateLocked();
-            if (!oldCoverFile.isEmpty() && !oldCoverFile.equals(fileName)) {
-                new File(coverDir, new File(oldCoverFile).getName()).delete();
+        } finally {
+            synchronized (stateLock) {
+                inflightCoverWrites = Math.max(0, inflightCoverWrites - 1);
             }
-            return sanitizeWork(work);
         }
     }
 
@@ -1328,70 +1405,83 @@ final class LocalLibraryStore {
         String downloadedCoverFile = null;
         String coverUrl = DlsiteMetadataClient.optCleanString(info, "coverUrl");
         boolean hasCustomCoverSnapshot;
+        boolean coverWriteTracked = false;
         synchronized (stateLock) {
             JSONObject w = findWorkLocked(workId);
             hasCustomCoverSnapshot = w != null && DlsiteMetadataClient.optCleanString(w, "coverCacheFile").startsWith("custom_");
-        }
-        if (!coverUrl.isEmpty() && !hasCustomCoverSnapshot) {
-            try {
-                downloadedCoverFile = dlsite.downloadCover(coverUrl, coverDir, "dl_" + workId + "_" + code);
-            } catch (Exception ignored) {
-                // Non-fatal: keep metadata even if cover download fails.
+            if (!coverUrl.isEmpty() && !hasCustomCoverSnapshot) {
+                inflightCoverWrites++;
+                coverWriteTracked = true;
             }
         }
+        try {
+            if (coverWriteTracked) {
+                try {
+                    downloadedCoverFile = dlsite.downloadCover(coverUrl, coverDir, "dl_" + workId + "_" + code);
+                } catch (Exception ignored) {
+                    // Non-fatal: keep metadata even if cover download fails.
+                }
+            }
 
-        synchronized (stateLock) {
-            JSONObject work = findWorkLocked(workId);
-            if (work == null) {
-                deleteSafeCoverFile(downloadedCoverFile);
-                throw new IllegalArgumentException("未找到作品");
-            }
-            // Concurrent user edit guard: if user changed manualRjId while network call ran, discard stale metadata.
-            String latestManualRj = DlsiteMetadataClient.optCleanString(work, "manualRjId");
-            if (!latestManualRj.equals(snapshotManualRj)) {
-                deleteSafeCoverFile(downloadedCoverFile);
+            synchronized (stateLock) {
+                JSONObject work = findWorkLocked(workId);
+                if (work == null) {
+                    deleteSafeCoverFile(downloadedCoverFile);
+                    throw new IllegalArgumentException("未找到作品");
+                }
+                // Concurrent user edit guard: if user changed manualRjId while network call ran, discard stale metadata.
+                String latestManualRj = DlsiteMetadataClient.optCleanString(work, "manualRjId");
+                if (!latestManualRj.equals(snapshotManualRj)) {
+                    deleteSafeCoverFile(downloadedCoverFile);
+                    return sanitizeWork(work);
+                }
+                String existingCover = DlsiteMetadataClient.optCleanString(work, "coverCacheFile");
+                boolean keepCustomCover = existingCover.startsWith("custom_");
+
+                work.put("rjId", code);
+                String latestManualTitle = DlsiteMetadataClient.optCleanString(work, "manualTitle");
+                if (latestManualTitle.isEmpty() && latestManualTitle.equals(snapshotManualTitle)) {
+                    String infoTitle = DlsiteMetadataClient.optCleanString(info, "title");
+                    if (!infoTitle.isEmpty()) work.put("title", infoTitle);
+                }
+                String infoCircle = DlsiteMetadataClient.optCleanString(info, "circle");
+                if (!infoCircle.isEmpty()) work.put("circle", infoCircle);
+                String infoMakerId = DlsiteMetadataClient.optCleanString(info, "makerId");
+                if (!infoMakerId.isEmpty()) work.put("makerId", infoMakerId);
+                String infoSeriesId = DlsiteMetadataClient.optCleanString(info, "seriesId");
+                if (!infoSeriesId.isEmpty()) work.put("seriesId", infoSeriesId);
+                String infoSeriesName = DlsiteMetadataClient.optCleanString(info, "seriesName");
+                if (!infoSeriesName.isEmpty()) work.put("seriesName", infoSeriesName);
+                String infoReleaseDate = DlsiteMetadataClient.optCleanString(info, "releaseDate");
+                if (!infoReleaseDate.isEmpty()) work.put("releaseDate", infoReleaseDate);
+                String infoAgeCategory = DlsiteMetadataClient.optCleanString(info, "ageCategory");
+                if (!infoAgeCategory.isEmpty()) work.put("ageCategory", infoAgeCategory);
+                String infoDescription = DlsiteMetadataClient.optCleanString(info, "description");
+                if (!infoDescription.isEmpty()) work.put("description", infoDescription);
+                JSONArray cvs = info.optJSONArray("cvs");
+                if (cvs != null && cvs.length() > 0) work.put("cvs", cvs);
+                JSONArray tags = info.optJSONArray("tags");
+                if (tags != null && tags.length() > 0) work.put("tags", tags);
+                if (!keepCustomCover && downloadedCoverFile != null && !downloadedCoverFile.isEmpty()) {
+                    if (!existingCover.isEmpty() && !existingCover.equals(downloadedCoverFile)) {
+                        deleteSafeCoverFile(existingCover);
+                    }
+                    work.put("coverCacheFile", downloadedCoverFile);
+                } else if (keepCustomCover && downloadedCoverFile != null && !downloadedCoverFile.isEmpty()) {
+                    deleteSafeCoverFile(downloadedCoverFile);
+                }
+                work.put("metadataStatus", "synced");
+                work.put("metadataError", "");
+                bumpRevisionLocked();
+                saveStateLocked();
                 return sanitizeWork(work);
             }
-            String existingCover = DlsiteMetadataClient.optCleanString(work, "coverCacheFile");
-            boolean keepCustomCover = existingCover.startsWith("custom_");
-
-            work.put("rjId", code);
-            String latestManualTitle = DlsiteMetadataClient.optCleanString(work, "manualTitle");
-            if (latestManualTitle.isEmpty() && latestManualTitle.equals(snapshotManualTitle)) {
-                String infoTitle = DlsiteMetadataClient.optCleanString(info, "title");
-                if (!infoTitle.isEmpty()) work.put("title", infoTitle);
-            }
-            String infoCircle = DlsiteMetadataClient.optCleanString(info, "circle");
-            if (!infoCircle.isEmpty()) work.put("circle", infoCircle);
-            String infoMakerId = DlsiteMetadataClient.optCleanString(info, "makerId");
-            if (!infoMakerId.isEmpty()) work.put("makerId", infoMakerId);
-            String infoSeriesId = DlsiteMetadataClient.optCleanString(info, "seriesId");
-            if (!infoSeriesId.isEmpty()) work.put("seriesId", infoSeriesId);
-            String infoSeriesName = DlsiteMetadataClient.optCleanString(info, "seriesName");
-            if (!infoSeriesName.isEmpty()) work.put("seriesName", infoSeriesName);
-            String infoReleaseDate = DlsiteMetadataClient.optCleanString(info, "releaseDate");
-            if (!infoReleaseDate.isEmpty()) work.put("releaseDate", infoReleaseDate);
-            String infoAgeCategory = DlsiteMetadataClient.optCleanString(info, "ageCategory");
-            if (!infoAgeCategory.isEmpty()) work.put("ageCategory", infoAgeCategory);
-            String infoDescription = DlsiteMetadataClient.optCleanString(info, "description");
-            if (!infoDescription.isEmpty()) work.put("description", infoDescription);
-            JSONArray cvs = info.optJSONArray("cvs");
-            if (cvs != null && cvs.length() > 0) work.put("cvs", cvs);
-            JSONArray tags = info.optJSONArray("tags");
-            if (tags != null && tags.length() > 0) work.put("tags", tags);
-            if (!keepCustomCover && downloadedCoverFile != null && !downloadedCoverFile.isEmpty()) {
-                if (!existingCover.isEmpty() && !existingCover.equals(downloadedCoverFile)) {
-                    deleteSafeCoverFile(existingCover);
+        } finally {
+            if (coverWriteTracked) {
+                synchronized (stateLock) {
+                    inflightCoverWrites = Math.max(0, inflightCoverWrites - 1);
                 }
-                work.put("coverCacheFile", downloadedCoverFile);
-            } else if (keepCustomCover && downloadedCoverFile != null && !downloadedCoverFile.isEmpty()) {
-                deleteSafeCoverFile(downloadedCoverFile);
             }
-            work.put("metadataStatus", "synced");
-            work.put("metadataError", "");
-            bumpRevisionLocked();
-            saveStateLocked();
-            return sanitizeWork(work);
         }
     }
 
@@ -1808,35 +1898,47 @@ final class LocalLibraryStore {
         return mergeScannedWork(scanned, old, coverDir);
     }
 
+    private static boolean isValidCoverCacheFile(File coverDir, String fileName) {
+        if (coverDir == null || fileName == null) return false;
+        String trimmed = fileName.trim();
+        if (trimmed.isEmpty() || ".".equals(trimmed) || "..".equals(trimmed)
+                || trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains("\0")) {
+            return false;
+        }
+        try {
+            File target = new File(coverDir, trimmed);
+            String dirPrefix = coverDir.getCanonicalPath() + File.separator;
+            return target.isFile() && target.length() > 0 && target.getCanonicalPath().startsWith(dirPrefix);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     static JSONObject mergeScannedWork(JSONObject scanned, JSONObject old, File coverDir) throws Exception {
         if (old == null) return scanned;
         JSONObject merged = new JSONObject(scanned.toString());
-        merged.put("addedAt", old.optString("addedAt", scanned.optString("addedAt")));
+        String oldAddedAt = DlsiteMetadataClient.optCleanString(old, "addedAt");
+        merged.put("addedAt", oldAddedAt.isEmpty() ? DlsiteMetadataClient.optCleanString(scanned, "addedAt") : oldAddedAt);
         merged.put("favorite", old.optBoolean("favorite", false));
         merged.put("lastPlayedAt", old.isNull("lastPlayedAt") ? JSONObject.NULL : old.opt("lastPlayedAt"));
 
-        String manualTitle = old.optString("manualTitle", "");
-        String manualRjId = old.optString("manualRjId", "");
+        String manualTitle = DlsiteMetadataClient.optCleanString(old, "manualTitle");
+        String manualRjId = DlsiteMetadataClient.optCleanString(old, "manualRjId");
         merged.put("manualTitle", manualTitle);
         merged.put("manualRjId", manualRjId);
 
-        String oldRj = old.isNull("rjId") ? "" : old.optString("rjId", "");
-        String scannedRj = scanned.isNull("rjId") ? "" : scanned.optString("rjId", "");
+        String oldRj = DlsiteMetadataClient.optCleanString(old, "rjId");
+        String scannedRj = DlsiteMetadataClient.optCleanString(scanned, "rjId");
         if (manualRjId.isEmpty() && isTruncatedLegacyWorkCode(oldRj, scannedRj)) {
             merged.put("rjId", scannedRj.trim().toUpperCase(Locale.ROOT));
             if (!manualTitle.isEmpty()) merged.put("title", manualTitle);
             merged.put("metadataStatus", "local");
             merged.put("metadataError", "");
-            String coverCacheFile = old.optString("coverCacheFile", "");
-            if (coverCacheFile.startsWith("custom_") && coverDir != null
-                    && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
+            String coverCacheFile = DlsiteMetadataClient.optCleanString(old, "coverCacheFile");
+            if (coverCacheFile.startsWith("custom_") && isValidCoverCacheFile(coverDir, coverCacheFile)) {
                 merged.put("coverCacheFile", coverCacheFile);
-            } else if (coverCacheFile.startsWith("dl_") && coverDir != null) {
-                File target = new File(coverDir, new File(coverCacheFile).getName());
-                String dirPrefix = coverDir.getCanonicalPath() + File.separator;
-                if (target.getName().startsWith("dl_") && target.getCanonicalPath().startsWith(dirPrefix)) {
-                    target.delete();
-                }
+            } else if (coverCacheFile.startsWith("dl_") && isValidCoverCacheFile(coverDir, coverCacheFile)) {
+                new File(coverDir, coverCacheFile).delete();
             }
             return merged;
         }
@@ -1844,34 +1946,43 @@ final class LocalLibraryStore {
         if (!manualRjId.isEmpty()) merged.put("rjId", manualRjId);
         else if (!oldRj.isEmpty()) merged.put("rjId", oldRj);
 
-        String status = old.optString("metadataStatus", "local");
+        String status = DlsiteMetadataClient.optCleanString(old, "metadataStatus");
+        if (status.isEmpty()) status = "local";
         if (manualRjId.isEmpty() && oldRj.isEmpty() && !scannedRj.isEmpty()
                 && ("failed".equals(status) || "missing".equals(status))) {
             merged.put("metadataStatus", "local");
             merged.put("metadataError", "");
         } else {
             merged.put("metadataStatus", status);
-            merged.put("metadataError", old.optString("metadataError", ""));
+            merged.put("metadataError", DlsiteMetadataClient.optCleanString(old, "metadataError"));
         }
         if ("synced".equals(status) || !manualTitle.isEmpty()) {
-            merged.put("title", !manualTitle.isEmpty() ? manualTitle : old.optString("title", scanned.optString("title")));
+            String oldTitle = DlsiteMetadataClient.optCleanString(old, "title");
+            merged.put("title", !manualTitle.isEmpty() ? manualTitle : (!oldTitle.isEmpty() ? oldTitle : scanned.optString("title")));
         }
-        if ("synced".equals(status) || !old.optString("circle", "").isEmpty()) {
-            if (!old.optString("circle", "").isEmpty()) merged.put("circle", old.optString("circle"));
+        String oldCircle = DlsiteMetadataClient.optCleanString(old, "circle");
+        if ("synced".equals(status) || !oldCircle.isEmpty()) {
+            if (!oldCircle.isEmpty()) merged.put("circle", oldCircle);
         }
         JSONArray oldCvs = old.optJSONArray("cvs");
         if (oldCvs != null && oldCvs.length() > 0) merged.put("cvs", oldCvs);
         JSONArray oldTags = old.optJSONArray("tags");
         if (oldTags != null && oldTags.length() > 0) merged.put("tags", oldTags);
-        if (!old.optString("description", "").isEmpty()) merged.put("description", old.optString("description"));
-        if (!old.optString("makerId", "").isEmpty()) merged.put("makerId", old.optString("makerId"));
-        if (!old.optString("seriesId", "").isEmpty()) merged.put("seriesId", old.optString("seriesId"));
-        if (!old.optString("seriesName", "").isEmpty()) merged.put("seriesName", old.optString("seriesName"));
-        if (!old.optString("releaseDate", "").isEmpty()) merged.put("releaseDate", old.optString("releaseDate"));
-        if (!old.optString("ageCategory", "").isEmpty()) merged.put("ageCategory", old.optString("ageCategory"));
+        String oldDesc = DlsiteMetadataClient.optCleanString(old, "description");
+        if (!oldDesc.isEmpty()) merged.put("description", oldDesc);
+        String oldMakerId = DlsiteMetadataClient.optCleanString(old, "makerId");
+        if (!oldMakerId.isEmpty()) merged.put("makerId", oldMakerId);
+        String oldSeriesId = DlsiteMetadataClient.optCleanString(old, "seriesId");
+        if (!oldSeriesId.isEmpty()) merged.put("seriesId", oldSeriesId);
+        String oldSeriesName = DlsiteMetadataClient.optCleanString(old, "seriesName");
+        if (!oldSeriesName.isEmpty()) merged.put("seriesName", oldSeriesName);
+        String oldReleaseDate = DlsiteMetadataClient.optCleanString(old, "releaseDate");
+        if (!oldReleaseDate.isEmpty()) merged.put("releaseDate", oldReleaseDate);
+        String oldAgeCat = DlsiteMetadataClient.optCleanString(old, "ageCategory");
+        if (!oldAgeCat.isEmpty()) merged.put("ageCategory", oldAgeCat);
 
-        String coverCacheFile = old.optString("coverCacheFile", "");
-        if (!coverCacheFile.isEmpty() && coverDir != null && new File(coverDir, new File(coverCacheFile).getName()).exists()) {
+        String coverCacheFile = DlsiteMetadataClient.optCleanString(old, "coverCacheFile");
+        if (isValidCoverCacheFile(coverDir, coverCacheFile)) {
             merged.put("coverCacheFile", coverCacheFile);
         }
         return merged;
@@ -2045,7 +2156,7 @@ final class LocalLibraryStore {
                 if (r == null) continue;
                 JSONObject copy = new JSONObject(r.toString());
                 String treeStr = copy.optString("treeUri", "");
-                copy.put("canWrite", !treeStr.isEmpty() && hasWritePermission(Uri.parse(treeStr)));
+                copy.put("canWrite", context != null && !treeStr.isEmpty() && hasWritePermission(Uri.parse(treeStr)));
                 publicRoots.put(copy);
             }
         }
@@ -2290,23 +2401,553 @@ final class LocalLibraryStore {
         return clean;
     }
 
-    private void pruneOrphanWorksAndCoversLocked(Set<String> validWorkIds, List<JSONObject> removedWorks) {
-        Set<String> retainedCovers = new HashSet<>();
+    private static final class RelocationCandidate {
+        final String id;
+        final String rjId;
+        final String contentSig;
+        final String basenameSig;
+        final int mediaCount;
+        final long totalBytes;
+        final JSONObject snapshot;
+
+        RelocationCandidate(String id, String rjId, String contentSig, String basenameSig,
+                            int mediaCount, long totalBytes, JSONObject snapshot) {
+            this.id = id;
+            this.rjId = rjId;
+            this.contentSig = contentSig == null ? "" : contentSig;
+            this.basenameSig = basenameSig == null ? "" : basenameSig;
+            this.mediaCount = mediaCount;
+            this.totalBytes = totalBytes;
+            this.snapshot = snapshot;
+        }
+    }
+
+    static WorkFingerprint computeWorkFingerprint(JSONObject work) {
+        if (work == null) return null;
+        JSONArray entries = work.optJSONArray("entries");
+        if (entries == null || entries.length() == 0) return null;
+        List<String> pathItems = new ArrayList<>();
+        List<String> baseItems = new ArrayList<>();
+        long totalBytes = 0L;
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e == null) continue;
+            String type = e.optString("type", "");
+            if (!"audio".equals(type) && !"video".equals(type)) continue;
+            String relPath = e.optString("path", "");
+            long size = Math.max(0L, e.optLong("size", 0L));
+            totalBytes += size;
+            pathItems.add(relPath.toLowerCase(Locale.ROOT) + "\0" + size);
+            baseItems.add(baseNameOfPath(relPath).toLowerCase(Locale.ROOT) + "\0" + size);
+        }
+        if (pathItems.isEmpty()) return null;
+        Collections.sort(pathItems);
+        Collections.sort(baseItems);
+        try {
+            String contentSig = sha256Hex(joinLines(pathItems)).substring(0, 32);
+            String basenameSig = sha256Hex(joinLines(baseItems)).substring(0, 32);
+            return new WorkFingerprint(contentSig, basenameSig, pathItems.size(), totalBytes);
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static String joinLines(List<String> items) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(items.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static JSONObject emptyFingerprintCache() {
+        try {
+            return new JSONObject()
+                    .put("version", FINGERPRINT_CACHE_VERSION)
+                    .put("active", new JSONObject())
+                    .put("vanished", new JSONObject());
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private static JSONObject sanitizeFingerprintCacheObject(JSONObject parsed) {
+        JSONObject clean = emptyFingerprintCache();
+        if (parsed == null) return clean;
+        JSONObject cleanActive = clean.optJSONObject("active");
+        JSONObject rawActive = parsed.optJSONObject("active");
+        if (rawActive != null && cleanActive != null) {
+            Iterator<String> it = rawActive.keys();
+            while (it.hasNext()) {
+                String id = it.next();
+                JSONObject item = rawActive.optJSONObject(id);
+                if (id == null || id.isEmpty() || item == null) continue;
+                String contentSig = DlsiteMetadataClient.optCleanString(item, "contentSig");
+                String basenameSig = DlsiteMetadataClient.optCleanString(item, "basenameSig");
+                String rjId = DlsiteMetadataClient.optCleanString(item, "rjId");
+                if (contentSig.isEmpty() && basenameSig.isEmpty() && rjId.isEmpty()) continue;
+                try {
+                    cleanActive.put(id, new JSONObject()
+                            .put("id", id)
+                            .put("rjId", rjId)
+                            .put("contentSig", contentSig)
+                            .put("basenameSig", basenameSig)
+                            .put("mediaCount", Math.max(0, item.optInt("mediaCount", 0)))
+                            .put("totalBytes", Math.max(0L, item.optLong("totalBytes", 0L)))
+                            .put("updatedAt", DlsiteMetadataClient.optCleanString(item, "updatedAt")));
+                } catch (Exception ignored) {}
+            }
+        }
+        JSONObject cleanVanished = clean.optJSONObject("vanished");
+        JSONObject rawVanished = parsed.optJSONObject("vanished");
+        if (rawVanished != null && cleanVanished != null) {
+            Iterator<String> it = rawVanished.keys();
+            while (it.hasNext()) {
+                String id = it.next();
+                JSONObject item = rawVanished.optJSONObject(id);
+                JSONObject snap = item != null ? item.optJSONObject("snapshot") : null;
+                if (id == null || id.isEmpty() || item == null || snap == null) continue;
+                String contentSig = DlsiteMetadataClient.optCleanString(item, "contentSig");
+                String basenameSig = DlsiteMetadataClient.optCleanString(item, "basenameSig");
+                String rjId = DlsiteMetadataClient.optCleanString(item, "rjId");
+                if (contentSig.isEmpty() && basenameSig.isEmpty() && rjId.isEmpty()) continue;
+                try {
+                    cleanVanished.put(id, new JSONObject()
+                            .put("id", id)
+                            .put("rjId", rjId)
+                            .put("contentSig", contentSig)
+                            .put("basenameSig", basenameSig)
+                            .put("mediaCount", Math.max(0, item.optInt("mediaCount", 0)))
+                            .put("totalBytes", Math.max(0L, item.optLong("totalBytes", 0L)))
+                            .put("vanishedAt", DlsiteMetadataClient.optCleanString(item, "vanishedAt"))
+                            .put("snapshot", buildRelocationSnapshot(snap)));
+                } catch (Exception ignored) {}
+            }
+        }
+        return clean;
+    }
+
+    private JSONObject loadFingerprintCacheLocked() {
+        if (fingerprintCache != null) return fingerprintCache;
+        if (fingerprintCacheFile == null || !fingerprintCacheFile.exists() || fingerprintCacheFile.length() == 0) {
+            fingerprintCache = emptyFingerprintCache();
+            return fingerprintCache;
+        }
+        try {
+            byte[] raw = readFileBytes(fingerprintCacheFile, 32 * 1024 * 1024L);
+            JSONObject parsed = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            fingerprintCache = sanitizeFingerprintCacheObject(parsed);
+        } catch (Exception ignored) {
+            fingerprintCache = emptyFingerprintCache();
+        }
+        return fingerprintCache;
+    }
+
+    private void saveFingerprintCacheLocked() {
+        if (fingerprintCache == null || fingerprintCacheFile == null) return;
+        try {
+            JSONObject vanished = fingerprintCache.optJSONObject("vanished");
+            if (vanished != null && vanished.length() > MAX_VANISHED_FINGERPRINTS) {
+                Set<String> playlistRefs = new HashSet<>();
+                JSONArray playlists = state.optJSONArray("playlists");
+                if (playlists != null) {
+                    for (int i = 0; i < playlists.length(); i++) {
+                        JSONObject p = playlists.optJSONObject(i);
+                        JSONArray ids = p != null ? p.optJSONArray("workIds") : null;
+                        if (ids == null) continue;
+                        for (int j = 0; j < ids.length(); j++) {
+                            String wid = ids.optString(j, "");
+                            if (!wid.isEmpty()) playlistRefs.add(wid);
+                        }
+                    }
+                }
+                List<String> keys = new ArrayList<>();
+                Iterator<String> it = vanished.keys();
+                while (it.hasNext()) keys.add(it.next());
+                keys.sort((a, b) -> {
+                    int ra = playlistRefs.contains(a) ? 1 : 0;
+                    int rb = playlistRefs.contains(b) ? 1 : 0;
+                    if (ra != rb) return Integer.compare(rb, ra);
+                    JSONObject oa = vanished.optJSONObject(a);
+                    JSONObject ob = vanished.optJSONObject(b);
+                    String ta = oa != null ? oa.optString("vanishedAt", "") : "";
+                    String tb = ob != null ? ob.optString("vanishedAt", "") : "";
+                    return tb.compareTo(ta);
+                });
+                JSONObject trimmed = new JSONObject();
+                for (int i = 0; i < Math.min(MAX_VANISHED_FINGERPRINTS, keys.size()); i++) {
+                    String k = keys.get(i);
+                    trimmed.put(k, vanished.opt(k));
+                }
+                fingerprintCache.put("vanished", trimmed);
+            }
+            writeBytesAtomic(fingerprintCacheFile, fingerprintCache.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {}
+    }
+
+    private static JSONObject buildRelocationSnapshot(JSONObject work) throws Exception {
+        JSONObject snap = new JSONObject();
+        snap.put("addedAt", DlsiteMetadataClient.optCleanString(work, "addedAt"));
+        snap.put("favorite", work.optBoolean("favorite", false));
+        snap.put("lastPlayedAt", work.isNull("lastPlayedAt") ? JSONObject.NULL : work.opt("lastPlayedAt"));
+        snap.put("title", DlsiteMetadataClient.optCleanString(work, "title"));
+        snap.put("manualTitle", DlsiteMetadataClient.optCleanString(work, "manualTitle"));
+        String rj = DlsiteMetadataClient.optCleanString(work, "rjId");
+        snap.put("rjId", rj.isEmpty() ? JSONObject.NULL : rj);
+        snap.put("manualRjId", DlsiteMetadataClient.optCleanString(work, "manualRjId"));
+        snap.put("circle", DlsiteMetadataClient.optCleanString(work, "circle"));
+        snap.put("cvs", work.optJSONArray("cvs") != null ? cleanStringArray(work.optJSONArray("cvs")) : new JSONArray());
+        snap.put("tags", work.optJSONArray("tags") != null ? cleanStringArray(work.optJSONArray("tags")) : new JSONArray());
+        snap.put("description", DlsiteMetadataClient.optCleanString(work, "description"));
+        snap.put("makerId", DlsiteMetadataClient.optCleanString(work, "makerId"));
+        snap.put("seriesId", DlsiteMetadataClient.optCleanString(work, "seriesId"));
+        snap.put("seriesName", DlsiteMetadataClient.optCleanString(work, "seriesName"));
+        snap.put("releaseDate", DlsiteMetadataClient.optCleanString(work, "releaseDate"));
+        snap.put("ageCategory", DlsiteMetadataClient.optCleanString(work, "ageCategory"));
+        String st = DlsiteMetadataClient.optCleanString(work, "metadataStatus");
+        snap.put("metadataStatus", st.isEmpty() ? "local" : st);
+        snap.put("metadataError", DlsiteMetadataClient.optCleanString(work, "metadataError"));
+        String coverName = DlsiteMetadataClient.optCleanString(work, "coverCacheFile");
+        if (coverName.contains("/") || coverName.contains("\\") || ".".equals(coverName) || "..".equals(coverName)) {
+            coverName = "";
+        }
+        snap.put("coverCacheFile", coverName);
+        return snap;
+    }
+
+    private static String normalizedStrictRj(JSONObject work) {
+        if (work == null || work.isNull("rjId")) return "";
+        String raw = work.optString("rjId", "").trim();
+        String norm = DlsiteMetadataClient.normalizeWorkCode(raw);
+        return norm != null && DlsiteMetadataClient.isStrictWorkCode(norm) ? norm : "";
+    }
+
+    private void removeIdsFromFingerprintCacheLocked(Set<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        JSONObject fpCache = loadFingerprintCacheLocked();
+        JSONObject active = fpCache.optJSONObject("active");
+        JSONObject vanished = fpCache.optJSONObject("vanished");
+        boolean changed = false;
+        for (String id : ids) {
+            if (id == null || id.isEmpty()) continue;
+            if (active != null && active.has(id)) { active.remove(id); changed = true; }
+            if (vanished != null && vanished.has(id)) { vanished.remove(id); changed = true; }
+        }
+        if (changed) saveFingerprintCacheLocked();
+    }
+
+    private void rewritePlaylistWorkIdLocked(String oldId, String newId) {
+        if (oldId == null || newId == null || oldId.isEmpty() || newId.isEmpty() || oldId.equals(newId)) return;
+        JSONArray playlists = state.optJSONArray("playlists");
+        if (playlists == null) return;
+        for (int i = 0; i < playlists.length(); i++) {
+            JSONObject p = playlists.optJSONObject(i);
+            if (p == null) continue;
+            JSONArray workIds = p.optJSONArray("workIds");
+            if (workIds == null) continue;
+            boolean hasOld = false;
+            for (int j = 0; j < workIds.length(); j++) {
+                if (oldId.equals(workIds.optString(j, ""))) {
+                    hasOld = true;
+                    break;
+                }
+            }
+            if (!hasOld) continue;
+            JSONArray next = new JSONArray();
+            Set<String> seen = new HashSet<>();
+            for (int j = 0; j < workIds.length(); j++) {
+                String wid = workIds.optString(j, "");
+                if (wid.isEmpty()) continue;
+                String mapped = oldId.equals(wid) ? newId : wid;
+                if (seen.add(mapped)) next.put(mapped);
+            }
+            try { p.put("workIds", next); } catch (Exception ignored) {}
+        }
+    }
+
+    private interface CandidateKeyFn {
+        String key(RelocationCandidate c);
+    }
+
+    private interface NewWorkKeyFn {
+        String key(JSONObject work);
+    }
+
+    private void matchRelocationsByKey(
+            List<RelocationCandidate> pool,
+            List<Integer> unmatchedIndices,
+            List<JSONObject> nextWorksList,
+            Set<String> matchedCandidateIds,
+            Set<String> matchedNewIds,
+            Set<String> occupiedKeys,
+            CandidateKeyFn candKeyFn,
+            NewWorkKeyFn newKeyFn,
+            List<Map.Entry<RelocationCandidate, Integer>> outMatches
+    ) {
+        Map<String, List<RelocationCandidate>> candByKey = new HashMap<>();
+        for (RelocationCandidate c : pool) {
+            if (matchedCandidateIds.contains(c.id)) continue;
+            String k = candKeyFn.key(c);
+            if (k == null || k.isEmpty() || (occupiedKeys != null && occupiedKeys.contains(k))) continue;
+            candByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(c);
+        }
+        Map<String, List<Integer>> newByKey = new HashMap<>();
+        for (int idx : unmatchedIndices) {
+            JSONObject w = nextWorksList.get(idx);
+            String wid = w.optString("id");
+            if (matchedNewIds.contains(wid)) continue;
+            String k = newKeyFn.key(w);
+            if (k == null || k.isEmpty() || (occupiedKeys != null && occupiedKeys.contains(k))) continue;
+            newByKey.computeIfAbsent(k, ignored -> new ArrayList<>()).add(idx);
+        }
+        for (Map.Entry<String, List<RelocationCandidate>> entry : candByKey.entrySet()) {
+            List<RelocationCandidate> cands = entry.getValue();
+            List<Integer> news = newByKey.get(entry.getKey());
+            if (cands.size() == 1 && news != null && news.size() == 1) {
+                RelocationCandidate cand = cands.get(0);
+                int newIdx = news.get(0);
+                matchedCandidateIds.add(cand.id);
+                matchedNewIds.add(nextWorksList.get(newIdx).optString("id"));
+                outMatches.add(new java.util.AbstractMap.SimpleEntry<>(cand, newIdx));
+            }
+        }
+    }
+
+    private boolean reconcileRelocatedWorksLocked(
+            Map<String, JSONObject> existingById,
+            List<JSONObject> nextWorksList,
+            Map<String, WorkFingerprint> freshFingerprints,
+            Set<String> failedRootIds,
+            Set<String> ignoredIds,
+            JSONObject fpCache,
+            String nowIso
+    ) throws Exception {
+        JSONObject activeObj = fpCache.optJSONObject("active");
+        if (activeObj == null) { activeObj = new JSONObject(); fpCache.put("active", activeObj); }
+        JSONObject vanishedObj = fpCache.optJSONObject("vanished");
+        if (vanishedObj == null) { vanishedObj = new JSONObject(); fpCache.put("vanished", vanishedObj); }
+
+        Set<String> scannedIds = new HashSet<>();
+        for (JSONObject w : nextWorksList) scannedIds.add(w.optString("id"));
+
+        List<Integer> unmatchedNewIndices = new ArrayList<>();
+        for (int i = 0; i < nextWorksList.size(); i++) {
+            JSONObject w = nextWorksList.get(i);
+            String wid = w.optString("id");
+            if (existingById.containsKey(wid)) continue;
+            JSONObject exactVanished = vanishedObj.optJSONObject(wid);
+            JSONObject exactSnap = exactVanished != null ? exactVanished.optJSONObject("snapshot") : null;
+            if (exactSnap != null) {
+                nextWorksList.set(i, mergeScannedWork(w, exactSnap));
+                vanishedObj.remove(wid);
+            } else {
+                unmatchedNewIndices.add(i);
+            }
+        }
+
+        List<RelocationCandidate> disappeared = new ArrayList<>();
+        Set<String> disappearedIdSet = new HashSet<>();
+        for (Map.Entry<String, JSONObject> entry : existingById.entrySet()) {
+            String oldId = entry.getKey();
+            JSONObject old = entry.getValue();
+            if (scannedIds.contains(oldId) || ignoredIds.contains(oldId)) continue;
+            if (failedRootIds.contains(old.optString("rootId", ""))) continue;
+            WorkFingerprint fp = computeWorkFingerprint(old);
+            JSONObject stored = activeObj.optJSONObject(oldId);
+            String contentSig = fp != null ? fp.contentSig : (stored != null ? stored.optString("contentSig", "") : "");
+            String basenameSig = fp != null ? fp.basenameSig : (stored != null ? stored.optString("basenameSig", "") : "");
+            int mediaCount = fp != null ? fp.mediaCount : (stored != null ? stored.optInt("mediaCount", 0) : 0);
+            long totalBytes = fp != null ? fp.totalBytes : (stored != null ? stored.optLong("totalBytes", 0L) : 0L);
+            String rjId = normalizedStrictRj(old);
+            if (rjId.isEmpty() && stored != null) rjId = stored.optString("rjId", "");
+            disappeared.add(new RelocationCandidate(
+                    oldId, rjId, contentSig, basenameSig, mediaCount, totalBytes, buildRelocationSnapshot(old)));
+            disappearedIdSet.add(oldId);
+        }
+
+        List<RelocationCandidate> vanishedCandidates = new ArrayList<>();
+        Iterator<String> vKeys = vanishedObj.keys();
+        while (vKeys.hasNext()) {
+            String vid = vKeys.next();
+            if (scannedIds.contains(vid) || disappearedIdSet.contains(vid) || ignoredIds.contains(vid)) continue;
+            JSONObject rec = vanishedObj.optJSONObject(vid);
+            JSONObject snap = rec != null ? rec.optJSONObject("snapshot") : null;
+            if (rec == null || snap == null) continue;
+            String rj = rec.optString("rjId", "");
+            if (rj.isEmpty()) rj = normalizedStrictRj(snap);
+            vanishedCandidates.add(new RelocationCandidate(
+                    vid,
+                    rj,
+                    rec.optString("contentSig", ""),
+                    rec.optString("basenameSig", ""),
+                    rec.optInt("mediaCount", 0),
+                    rec.optLong("totalBytes", 0L),
+                    snap));
+        }
+
+        Set<String> matchedCandidateIds = new HashSet<>();
+        Set<String> matchedNewIds = new HashSet<>();
+        List<Map.Entry<RelocationCandidate, Integer>> matches = new ArrayList<>();
+
+        if (!unmatchedNewIndices.isEmpty() && (!disappeared.isEmpty() || !vanishedCandidates.isEmpty())) {
+            NewWorkKeyFn contentKeyFn = w -> {
+                WorkFingerprint fp = freshFingerprints.get(w.optString("id"));
+                return fp != null ? fp.contentSig : "";
+            };
+            NewWorkKeyFn basenameKeyFn = w -> {
+                WorkFingerprint fp = freshFingerprints.get(w.optString("id"));
+                return fp != null ? fp.basenameSig : "";
+            };
+            NewWorkKeyFn rjKeyFn = LocalLibraryStore::normalizedStrictRj;
+
+            matchRelocationsByKey(disappeared, unmatchedNewIndices, nextWorksList, matchedCandidateIds, matchedNewIds, null, c -> c.contentSig, contentKeyFn, matches);
+            matchRelocationsByKey(vanishedCandidates, unmatchedNewIndices, nextWorksList, matchedCandidateIds, matchedNewIds, null, c -> c.contentSig, contentKeyFn, matches);
+            matchRelocationsByKey(disappeared, unmatchedNewIndices, nextWorksList, matchedCandidateIds, matchedNewIds, null, c -> c.basenameSig, basenameKeyFn, matches);
+            matchRelocationsByKey(vanishedCandidates, unmatchedNewIndices, nextWorksList, matchedCandidateIds, matchedNewIds, null, c -> c.basenameSig, basenameKeyFn, matches);
+
+            Set<String> occupiedRjIds = new HashSet<>();
+            for (JSONObject w : nextWorksList) {
+                if (!existingById.containsKey(w.optString("id"))) continue;
+                String rj = normalizedStrictRj(w);
+                if (!rj.isEmpty()) occupiedRjIds.add(rj);
+            }
+            matchRelocationsByKey(disappeared, unmatchedNewIndices, nextWorksList, matchedCandidateIds, matchedNewIds, occupiedRjIds, c -> c.rjId, rjKeyFn, matches);
+            matchRelocationsByKey(vanishedCandidates, unmatchedNewIndices, nextWorksList, matchedCandidateIds, matchedNewIds, occupiedRjIds, c -> c.rjId, rjKeyFn, matches);
+        }
+
+        for (Map.Entry<RelocationCandidate, Integer> match : matches) {
+            RelocationCandidate cand = match.getKey();
+            int idx = match.getValue();
+            JSONObject target = nextWorksList.get(idx);
+            JSONObject merged = mergeScannedWork(target, cand.snapshot);
+            nextWorksList.set(idx, merged);
+            rewritePlaylistWorkIdLocked(cand.id, merged.optString("id"));
+            vanishedObj.remove(cand.id);
+        }
+
+        for (RelocationCandidate item : disappeared) {
+            if (matchedCandidateIds.contains(item.id)) continue;
+            if (item.contentSig.isEmpty() && item.basenameSig.isEmpty() && item.rjId.isEmpty()) continue;
+            vanishedObj.put(item.id, new JSONObject()
+                    .put("id", item.id)
+                    .put("rjId", item.rjId)
+                    .put("contentSig", item.contentSig)
+                    .put("basenameSig", item.basenameSig)
+                    .put("mediaCount", item.mediaCount)
+                    .put("totalBytes", item.totalBytes)
+                    .put("vanishedAt", nowIso)
+                    .put("snapshot", item.snapshot));
+        }
+
+        JSONObject nextActive = new JSONObject();
+        for (JSONObject w : nextWorksList) {
+            String wid = w.optString("id");
+            vanishedObj.remove(wid);
+            WorkFingerprint fp = freshFingerprints.get(wid);
+            String rj = normalizedStrictRj(w);
+            if (fp != null) {
+                nextActive.put(wid, new JSONObject()
+                        .put("id", wid)
+                        .put("rjId", rj)
+                        .put("contentSig", fp.contentSig)
+                        .put("basenameSig", fp.basenameSig)
+                        .put("mediaCount", fp.mediaCount)
+                        .put("totalBytes", fp.totalBytes)
+                        .put("updatedAt", nowIso));
+            } else if (activeObj.has(wid)) {
+                JSONObject prev = activeObj.optJSONObject(wid);
+                if (prev != null) {
+                    prev.put("rjId", rj);
+                    nextActive.put(wid, prev);
+                }
+            }
+        }
+        fpCache.put("active", nextActive);
+        fpCache.put("vanished", vanishedObj);
+        return true;
+    }
+
+    private static Set<String> collectVanishedCoverNamesLocked(JSONObject fpCache) {
+        Set<String> names = new HashSet<>();
+        JSONObject vanished = fpCache != null ? fpCache.optJSONObject("vanished") : null;
+        if (vanished == null) return names;
+        Iterator<String> it = vanished.keys();
+        while (it.hasNext()) {
+            JSONObject rec = vanished.optJSONObject(it.next());
+            JSONObject snap = rec != null ? rec.optJSONObject("snapshot") : null;
+            String name = DlsiteMetadataClient.optCleanString(snap, "coverCacheFile");
+            if (!name.isEmpty()) names.add(new File(name).getName());
+        }
+        return names;
+    }
+
+    private void sweepUnreferencedCoversLocked(Set<String> explicitCandidateCovers) {
+        if (coverDir == null || !coverDir.isDirectory()) return;
+        Set<String> keep = collectRetainedCoverNamesLocked();
+        if (inflightCoverWrites > 0) {
+            if (explicitCandidateCovers != null) {
+                for (String name : explicitCandidateCovers) {
+                    if (name != null && !name.isEmpty() && !keep.contains(name)) {
+                        deleteSafeCoverFile(name);
+                    }
+                }
+            }
+            return;
+        }
+        File[] files = coverDir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f != null && f.isFile() && !f.getName().endsWith(".tmp") && !keep.contains(f.getName())) {
+                deleteSafeCoverFile(f.getName());
+            }
+        }
+    }
+
+    private Set<String> collectRetainedCoverNamesLocked() {
+        Set<String> retained = new HashSet<>();
+        JSONArray works = state.optJSONArray("works");
+        if (works != null) {
+            for (int i = 0; i < works.length(); i++) {
+                JSONObject w = works.optJSONObject(i);
+                String name = DlsiteMetadataClient.optCleanString(w, "coverCacheFile");
+                if (!name.isEmpty()) retained.add(new File(name).getName());
+            }
+        }
         JSONArray ignoredArr = state.optJSONArray("ignoredWorks");
         if (ignoredArr != null) {
             for (int i = 0; i < ignoredArr.length(); i++) {
                 JSONObject item = ignoredArr.optJSONObject(i);
-                if (item == null) continue;
-                String retained = DlsiteMetadataClient.optCleanString(item, "coverCacheFile");
-                if (!retained.isEmpty()) retainedCovers.add(retained);
+                String name = DlsiteMetadataClient.optCleanString(item, "coverCacheFile");
+                if (!name.isEmpty()) retained.add(new File(name).getName());
             }
         }
+        JSONObject fpCache = loadFingerprintCacheLocked();
+        JSONObject vanished = fpCache.optJSONObject("vanished");
+        if (vanished != null) {
+            Iterator<String> it = vanished.keys();
+            while (it.hasNext()) {
+                JSONObject rec = vanished.optJSONObject(it.next());
+                JSONObject snap = rec != null ? rec.optJSONObject("snapshot") : null;
+                String name = DlsiteMetadataClient.optCleanString(snap, "coverCacheFile");
+                if (!name.isEmpty()) retained.add(new File(name).getName());
+            }
+        }
+        return retained;
+    }
+
+    private void pruneOrphanWorksAndCoversLocked(Set<String> validWorkIds, List<JSONObject> removedWorks, boolean prunePlaylists) {
+        Set<String> retainedCovers = collectRetainedCoverNamesLocked();
         if (removedWorks != null) {
             for (JSONObject removed : removedWorks) {
                 String coverFile = DlsiteMetadataClient.optCleanString(removed, "coverCacheFile");
-                if (!coverFile.isEmpty() && !retainedCovers.contains(coverFile)) deleteSafeCoverFile(coverFile);
+                if (!coverFile.isEmpty() && !retainedCovers.contains(new File(coverFile).getName())) {
+                    deleteSafeCoverFile(coverFile);
+                }
             }
         }
+        if (!prunePlaylists) return;
+        JSONObject vanishedMap = loadFingerprintCacheLocked().optJSONObject("vanished");
         JSONArray playlists = state.optJSONArray("playlists");
         if (playlists == null) return;
         for (int i = 0; i < playlists.length(); i++) {
@@ -2317,7 +2958,9 @@ final class LocalLibraryStore {
             JSONArray kept = new JSONArray();
             for (int j = 0; j < workIds.length(); j++) {
                 String wid = workIds.optString(j, "");
-                if (!wid.isEmpty() && validWorkIds.contains(wid)) kept.put(wid);
+                if (!wid.isEmpty() && (validWorkIds.contains(wid) || (vanishedMap != null && vanishedMap.has(wid)))) {
+                    kept.put(wid);
+                }
             }
             if (kept.length() != workIds.length()) {
                 try { p.put("workIds", kept); } catch (Exception ignored) {}

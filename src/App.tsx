@@ -24,8 +24,8 @@ import ThemePicker from './ThemePicker';
 import { timeLabel, usePlayer, type Player } from './usePlayer';
 import { version } from '../package.json';
 
-type View = 'all' | 'recent' | 'favorites' | 'playlist' | 'sources' | 'mobile' | 'settings';
-type Page = { view: View; selected: string | null; playlistId: string | null; tag?: string | null };
+type View = 'all' | 'recent' | 'favorites' | 'playlist' | 'root' | 'sources' | 'mobile' | 'settings';
+type Page = { view: View; selected: string | null; playlistId: string | null; rootId?: string | null; tag?: string | null };
 type DetailView = { tab: 'audio' | 'video' | 'files' | 'images' | 'about' | 'subtitles'; folder?: string | null };
 type PlaylistDialogState = { mode: 'pick' | 'create' | 'rename' | 'delete'; workId?: string; workIds?: string[]; playlistId?: string };
 const sizeLabel = (bytes: number) => bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(0)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -151,7 +151,7 @@ function Transport({ player }: { player: Player }) {
 export default function App() {
   const api: LibraryAPI | null = window.onkyou ?? null;
   const [library, setLibrary] = useState<Library>(emptyLibrary), [loading, setLoading] = useState(true);
-  const [view, setView] = useState<View>('all'), [selected, setSelected] = useState<string | null>(null), [playlistId, setPlaylistId] = useState<string | null>(null);
+  const [view, setView] = useState<View>('all'), [selected, setSelected] = useState<string | null>(null), [playlistId, setPlaylistId] = useState<string | null>(null), [activeRootId, setActiveRootId] = useState<string | null>(null);
   const [playlistDialog, setPlaylistDialog] = useState<PlaylistDialogState | null>(null);
   const [query, setQuery] = useState(''), [format, setFormat] = useState('all'), [sort, setSort] = useState('added'), [layout, setLayout] = useState('grid'), [tagFilter, setTagFilter] = useState<string | null>(null);
   const [batchFailures, setBatchFailures] = useState<string[]>([]);
@@ -183,7 +183,7 @@ export default function App() {
   const libraryZoomRef = useRef(1);
   const subtitleListCache = useRef<Map<string, TrackSubtitleOption[]>>(new Map());
   const subtitleContentCache = useRef<Map<string, SubtitleContent>>(new Map());
-  const historyRef = useRef<Page[]>([{ view: 'all', selected: null, playlistId: null }]), historyIndexRef = useRef(0);
+  const historyRef = useRef<Page[]>([{ view: 'all', selected: null, playlistId: null, rootId: null }]), historyIndexRef = useRef(0);
   const lastSideNavigation = useRef<{ direction: 'back' | 'forward'; at: number } | null>(null);
   const autoPromptedVersionRef = useRef('');
   const autoCheckUpdates = library.settings.autoCheckUpdates !== false;
@@ -315,10 +315,10 @@ export default function App() {
   }, [view, refreshBgSync]);
   const updateWork = useCallback((work: Work) => setLibrary(current => ({ ...current, works: current.works.map(w => w.id === work.id ? work : w) })), []);
   const player = usePlayer(api, updateWork, notify);
-  const applyPage = useCallback((page: Page) => { setView(page.view); setSelected(page.selected); setPlaylistId(page.playlistId); setTagFilter(page.tag || null); setDetailView(null); setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set()); }, []);
+  const applyPage = useCallback((page: Page) => { setView(page.view); setSelected(page.selected); setPlaylistId(page.playlistId); setActiveRootId(page.rootId || null); setTagFilter(page.tag || null); setDetailView(null); setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set()); }, []);
   const openPage = useCallback((page: Page) => {
     const current = historyRef.current[historyIndexRef.current];
-    if (current.view === page.view && current.selected === page.selected && current.playlistId === page.playlistId && (current.tag || null) === (page.tag || null)) return;
+    if (current.view === page.view && current.selected === page.selected && current.playlistId === page.playlistId && (current.rootId || null) === (page.rootId || null) && (current.tag || null) === (page.tag || null)) return;
     historyRef.current = [...historyRef.current.slice(0, historyIndexRef.current + 1), page];
     historyIndexRef.current = historyRef.current.length - 1;
     applyPage(page);
@@ -387,7 +387,7 @@ export default function App() {
   for (const group of duplicateReport.groups) duplicateCountByRj.set(group.rjId, group.works.length);
   const activeDuplicateCount = duplicateReport.groups.length;
   const totalDuplicateGroups = activeDuplicateCount + duplicateReport.ignoredGroups.length;
-  const inLibraryCollection = !loading && !selected && !playlistDialog && organizeWorkIds === undefined && !duplicateModal.open && ['all', 'recent', 'favorites', 'playlist'].includes(view);
+  const inLibraryCollection = !loading && !selected && !playlistDialog && organizeWorkIds === undefined && !duplicateModal.open && ['all', 'recent', 'favorites', 'playlist', 'root'].includes(view);
   useEffect(() => {
     const onWheel = (event: WheelEvent) => {
       if (!inLibraryCollection || !event.ctrlKey || event.deltaY === 0) return;
@@ -404,9 +404,14 @@ export default function App() {
   }), [api]);
   useEffect(() => {
     if (view === 'playlist' && playlistId && !library.playlists.some(item => item.id === playlistId)) {
-      openPage({ view: 'all', selected: null, playlistId: null });
+      openPage({ view: 'all', selected: null, playlistId: null, rootId: null });
     }
   }, [library.playlists, view, playlistId, openPage]);
+  useEffect(() => {
+    if (view === 'root' && activeRootId && !library.roots.some(item => item.id === activeRootId)) {
+      openPage({ view: 'all', selected: null, playlistId: null, rootId: null });
+    }
+  }, [library.roots, view, activeRootId, openPage]);
   const modalOpen = Boolean(playlistDialog) || organizeWorkIds !== undefined || duplicateModal.open || updateDialogOpen || hiddenModalOpen || deleteWorksOpen;
   useEffect(() => api?.onNavigate(direction => { if (!modalOpen) goSideHistory(direction); }), [api, goSideHistory, modalOpen]);
   useEffect(() => {
@@ -519,7 +524,7 @@ export default function App() {
     recordRecentSearch(term);
     setSearchOpen(false);
     setSearchActiveIndex(-1);
-    if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null });
+    if (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null, rootId: null });
   };
   useEffect(() => {
     if (!searchOpen) return;
@@ -532,15 +537,18 @@ export default function App() {
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [searchOpen]);
-  const navigate = (nextView: View, nextPlaylistId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : nextView === 'recent' ? 'recent' : 'added'); };
+  const navigate = (nextView: View, nextPlaylistId: string | null = null, nextRootId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId, rootId: nextRootId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : nextView === 'recent' ? 'recent' : 'added'); };
   const openWork = (workId: string) => {
     if (query.trim()) recordRecentSearch(query);
     setSearchOpen(false);
-    openPage({ view, selected: workId, playlistId, tag: tagFilter });
+    openPage({ view, selected: workId, playlistId, rootId: activeRootId, tag: tagFilter });
   };
-  const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, tag }); };
+  const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tag }); };
   const activeWork = library.works.find(work => work.id === selected);
   const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
+  const activeRoot = library.roots.find(root => root.id === activeRootId);
+  const rootCounts = new Map<string, number>();
+  for (const work of library.works) rootCounts.set(work.rootId, (rootCounts.get(work.rootId) || 0) + 1);
   const indexedPlaylistCount = activePlaylist?.workIds.filter(id => library.works.some(work => work.id === id)).length || 0;
   const missingPlaylistCount = view === 'playlist' && activePlaylist ? activePlaylist.workIds.length - indexedPlaylistCount : 0;
   const allPlaylistWorksMissing = missingPlaylistCount > 0 && indexedPlaylistCount === 0;
@@ -560,6 +568,7 @@ export default function App() {
   const filtered = library.works.reduce<Array<{ work: Work; score: number }>>((acc, work) => {
     if (view === 'favorites' && !work.favorite || view === 'recent' && !work.lastPlayedAt) return acc;
     if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return acc;
+    if (view === 'root' && work.rootId !== activeRootId) return acc;
     if (format !== 'all' && !work.formats.includes(format)) return acc;
     if (tagFilter && !work.tags.includes(tagFilter)) return acc;
     if (searchTokens.length > 0) {
@@ -572,7 +581,7 @@ export default function App() {
     return acc;
   }, []).sort((a, b) => (searchTokens.length > 0 ? b.score - a.score : 0) || compareWorks(a.work, b.work)).map(item => item.work);
   const selectedWorks = library.works.filter(work => selectedIds.has(work.id));
-  useEffect(() => { setSelectedIds(new Set()); setDeleteWorksOpen(false); }, [view, playlistId, tagFilter, query, format]);
+  useEffect(() => { setSelectedIds(new Set()); setDeleteWorksOpen(false); }, [view, playlistId, activeRootId, tagFilter, query, format]);
   useEffect(() => { if (!multiSelect || !selectedIds.size) setDeleteWorksOpen(false); }, [multiSelect, selectedIds.size]);
   const currentWork = library.works.find(work => work.id === player.work?.id) || player.work;
   const currentTrack = player.queue[player.index] || null;
@@ -815,6 +824,8 @@ export default function App() {
       <div className="sidebar-divider" />
       <div className="sidebar-label sidebar-label-row">我的播放列表<IconButton label="新建播放列表" onClick={() => setPlaylistDialog({ mode: 'create' })} disabled={!api}><Plus size={17} /></IconButton></div>
       <nav className="playlist-shortcuts" aria-label="播放列表">
+        {library.roots.map(root => <button key={`root:${root.id}`} title={`${root.name} · ${root.path}`} className={`nav-item playlist-root-item${view === 'root' && activeRootId === root.id && !selected ? ' selected' : ''}`} onClick={() => navigate('root', null, root.id)}><Folder size={18} /><span className="playlist-shortcut-name">{root.name}</span><span className="playlist-drop-hint">{rootCounts.get(root.id) || 0}</span></button>)}
+        {library.roots.length > 0 && library.playlists.length > 0 && <div className="playlist-shortcuts-divider" />}
         {library.playlists.map(playlist => <button key={playlist.id} title={playlist.name} className={`nav-item${view === 'playlist' && playlistId === playlist.id && !selected ? ' selected' : ''}${dropTargetId === playlist.id ? ' drop-target' : ''}${dropTargetId === playlist.id && draggedWorkId && playlist.workIds.includes(draggedWorkId) ? ' drop-included' : ''}`} onClick={() => navigate('playlist', playlist.id)} onDragOver={event => { if (!draggedWorkId || busy) return; event.preventDefault(); event.dataTransfer.dropEffect = 'copy'; setDropTargetId(playlist.id); }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node)) setDropTargetId(null); }} onDrop={event => { event.preventDefault(); dropWorkOnPlaylist(playlist.id, event.dataTransfer.getData('application/x-onkyou-work')); }}><ListMusic size={18} /><span className="playlist-shortcut-name">{playlist.name}</span><span className="playlist-drop-hint">{dropTargetId === playlist.id && draggedWorkId ? playlist.workIds.includes(draggedWorkId) ? '已加入' : '加入' : playlist.workIds.length}</span></button>)}
       </nav>
       <div className="sidebar-bottom">
@@ -826,7 +837,7 @@ export default function App() {
       </div>
     </aside>
     <main className="main">
-      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={searchOpen && searchSuggestions.length > 0} aria-controls="desktop-recent-searches" placeholder="搜索标签、作品、音轨…" value={query} onFocus={() => { setSearchOpen(true); setSearchActiveIndex(-1); }} onChange={e => { setQuery(e.target.value); setSearchOpen(true); setSearchActiveIndex(-1); if (selected || !['all', 'favorites', 'recent', 'playlist'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null }); }} onKeyDown={e => {
+      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : view === 'root' ? activeRoot?.name || '本地文件夹' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={searchOpen && searchSuggestions.length > 0} aria-controls="desktop-recent-searches" placeholder="搜索标签、作品、音轨…" value={query} onFocus={() => { setSearchOpen(true); setSearchActiveIndex(-1); }} onChange={e => { setQuery(e.target.value); setSearchOpen(true); setSearchActiveIndex(-1); if (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null, rootId: null }); }} onKeyDown={e => {
         if (e.key === 'ArrowDown' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev + 1) % searchSuggestions.length); }
         else if (e.key === 'ArrowUp' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev <= 0 ? searchSuggestions.length - 1 : prev - 1)); }
         else if (e.key === 'Enter') {
@@ -850,10 +861,10 @@ export default function App() {
             onCheck={() => void manualCheckUpdate()}
             onView={() => setUpdateDialogOpen(true)}
           />}
-          <h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p><kbd>Space</kbd> 播放 / 暂停　<kbd>A</kbd> / <kbd>D</kbd> 后退 / 前进 5 秒　<kbd>←</kbd> / <kbd>→</kbd> 后退 / 前进 15 秒　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> / <kbd>Alt →</kbd> 浏览历史　<kbd>Esc</kbd> 关闭字幕、队列或预览。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
+          <h2>关于音境</h2><div className="about-copy"><p className="about-version-line"><span>音境 おんきょう · OnKyou</span><span className="small-badge">v{version}</span><a className="creator-link" href={CREATOR_URL} onClick={event => { event.preventDefault(); if (api) void api.openCreatorProfile().catch(err => notify(err)); else window.open(CREATOR_URL, '_blank', 'noopener,noreferrer'); }}>AI-driven by Taketo</a></p><p>文件夹中的 RJ / BJ / VJ 编号会自动识别，支持 RJ / BJ / VJ 作品资料匹配及本地文件夹模板命名、整理与文件夹封面图标生成。在线接口可能因地区、网络或站点变更不可用；你始终可以使用本地封面与音频。</p><p><kbd>Space</kbd> 播放 / 暂停　<kbd>A</kbd> / <kbd>D</kbd> 后退 / 前进 5 秒　<kbd>←</kbd> / <kbd>→</kbd> 后退 / 前进 15 秒　<kbd>Ctrl K</kbd> 搜索　<kbd>Ctrl 滚轮</kbd> 缩放布局　<kbd>Ctrl 0</kbd> 重置缩放　<kbd>Ctrl Shift D</kbd> 桌面歌词　<kbd>Ctrl Shift L</kbd> 锁定桌面歌词　<kbd>Alt ←</kbd> / <kbd>Alt →</kbd> 浏览历史　<kbd>Esc</kbd> 关闭字幕、队列或预览。鼠标侧键也可前进、后退。</p></div></section> : view !== 'playlist' && view !== 'root' && !library.works.length && !query ? <section className="welcome"><div className="welcome-art"><div className="record"><div className="record-label"><Headphones size={37} strokeWidth={1.3} /></div></div><span className="record-sleeve">音境</span></div><h1>还没有添加音声文件夹</h1><div className="welcome-actions"><button className="button button-primary" onClick={addFolder} disabled={!!busy}><FolderPlus size={18} />添加第一个文件夹</button></div></section> : <section className="library-page">
           <div className="section-heading">
             <div>
-              <h1>{view === 'playlist' ? activePlaylist?.name || '播放列表' : { all: '我的音声库', recent: '最近收听', favorites: '我的收藏', sources: '', mobile: '', settings: '' }[view]}</h1>
+              <h1>{view === 'playlist' ? activePlaylist?.name || '播放列表' : view === 'root' ? activeRoot?.name || '本地文件夹' : { all: '我的音声库', recent: '最近收听', favorites: '我的收藏', sources: '', mobile: '', settings: '' }[view]}</h1>
 
             </div>
             {view === 'playlist' && activePlaylist ? <div className="playlist-heading-actions">
@@ -942,7 +953,7 @@ export default function App() {
             {checkPlaylistSources}
           </div> : !filtered.length ? <div className="inline-empty">
             <Search size={34} />
-            <h2>{tagFilter ? '没有带此标签的作品' : query || format !== 'all' ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>
+            <h2>{tagFilter ? '没有带此标签的作品' : query || format !== 'all' ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'root' ? '该文件夹暂无作品' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>
             {!tagFilter && !query && format === 'all' && view === 'playlist' && <p>可将作品拖入左侧播放列表。</p>}
             {view === 'playlist' && <IconButton label="浏览全部作品" onClick={() => navigate('all')}><LibraryIcon size={18} /></IconButton>}
             {(query || format !== 'all') && <IconButton label="清除筛选" onClick={() => { setQuery(''); setFormat('all'); }}><X size={18} /></IconButton>}

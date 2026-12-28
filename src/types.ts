@@ -346,6 +346,7 @@ export interface LibraryAPI {
   onBatchOrganizeProgress?(callback: (progress: BatchOrganizeProgress) => void): () => void;
   pickMoveRoot?(): Promise<string | null>;
   clearMetadataCache?(): Promise<{ cleared: boolean }>;
+  clearFingerprintCache?(): Promise<{ cleared: boolean }>;
   openVideo(workId: string, relativePath: string): Promise<void>;
   pickCover(id: string): Promise<Work | null>;
   saveSettings(patch: Partial<Settings>): Promise<Settings>;

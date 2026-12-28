@@ -1599,6 +1599,17 @@ public final class OnKyouMobilePlugin extends Plugin {
         });
     }
 
+    @PluginMethod public void localClearFingerprintCache(PluginCall call) {
+        io.execute(() -> {
+            try {
+                localStore.clearFingerprintCache();
+                call.resolve();
+            } catch (Exception err) {
+                call.reject(err.getMessage() != null ? err.getMessage() : "清理指纹缓存失败");
+            }
+        });
+    }
+
     @PluginMethod public void localGetSettings(PluginCall call) {
         io.execute(() -> {
             try { call.resolve(toJsObject(localStore.getSettings())); }
