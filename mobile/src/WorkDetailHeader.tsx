@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { ArrowLeft, ChevronDown, Disc3, ImagePlus } from 'lucide-react';
-import { getImage, type LibrarySource, type MobileWork } from './api';
+import { evictCachedImage, getCachedImage, getImage, type LibrarySource, type MobileWork } from './api';
 
 export type WorkDetailMode = 'classic' | 'collapse' | 'compact';
 
@@ -73,7 +73,8 @@ function WorkDetailHeader({
   descriptionSlot,
   editorSlot,
 }: WorkDetailHeaderProps) {
-  const [coverSrc, setCoverSrc] = useState<string | null>(null);
+  const [coverSrc, setCoverSrc] = useState<string | null>(() => getCachedImage(work.coverUrl, revision));
+  const loadedCoverPathRef = useRef<string | null>(work.coverUrl);
 
   const subbarRef = useRef<HTMLElement>(null);
   const subbarTitleRef = useRef<HTMLSpanElement>(null);
@@ -107,14 +108,26 @@ function WorkDetailHeader({
 
   useEffect(() => {
     let active = true;
-    setCoverSrc(null);
-    if (work.coverUrl) {
-      getImage(work.coverUrl, revision)
-        .then(url => {
-          if (active) setCoverSrc(url);
-        })
-        .catch(() => {});
+    if (!work.coverUrl) {
+      loadedCoverPathRef.current = null;
+      setCoverSrc(null);
+      return;
     }
+    const cached = getCachedImage(work.coverUrl, revision);
+    if (cached) {
+      loadedCoverPathRef.current = work.coverUrl;
+      setCoverSrc(cached);
+      return;
+    }
+    if (loadedCoverPathRef.current !== work.coverUrl) {
+      loadedCoverPathRef.current = work.coverUrl;
+      setCoverSrc(null);
+    }
+    getImage(work.coverUrl, revision)
+      .then(url => {
+        if (active) setCoverSrc(url);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -367,12 +380,20 @@ function WorkDetailHeader({
     measure();
   }, [mode, measure, clearCollapseState, layoutDeps, screenRef]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (mode !== 'collapse') return;
     const onScroll = () => applyScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    applyScroll();
+    return () => {
+      window.removeEventListener('scroll', onScroll);
+    };
+  }, [mode, applyScroll]);
+
+  useEffect(() => {
+    if (mode !== 'collapse') return;
     const onResize = () => measure();
 
-    window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onResize);
 
     let observer: ResizeObserver | null = null;
@@ -396,7 +417,6 @@ function WorkDetailHeader({
     else motionQuery.addListener(onLegacyMotionChange);
 
     return () => {
-      window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
       observer?.disconnect();
       if (motionQuery.removeEventListener) motionQuery.removeEventListener('change', onMotionChange);
@@ -433,7 +453,7 @@ function WorkDetailHeader({
 
   const renderCoverImage = (alt: string, iconSize: number, strokeWidth: number) => (
     coverSrc
-      ? <img src={coverSrc} alt={alt} />
+      ? <img src={coverSrc} alt={alt} onError={() => { evictCachedImage(work.coverUrl, revision); setCoverSrc(null); }} />
       : <div className="cover-fallback"><Disc3 size={iconSize} strokeWidth={strokeWidth} /></div>
   );
 

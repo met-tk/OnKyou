@@ -127,6 +127,16 @@ test('字幕自动匹配优先同目录同名与双语后缀，兼容平行目�
   const forTrack1 = matchSubtitles(entries, 'WAV/tr01_开场.wav');
   assert.equal(forTrack1[0].path, '字幕/01.lrc');
   assert.equal(forTrack1[0].matched, true);
+
+  const videoEntries = [
+    { path: 'Video/clip01.mp4', name: 'clip01.mp4', parent: 'Video', type: 'video', extension: '.mp4' },
+    { path: 'Video/clip01.mp4.srt', name: 'clip01.mp4.srt', parent: 'Video', type: 'text', extension: '.srt' },
+    { path: 'Video/clip01.zh.lrc', name: 'clip01.zh.lrc', parent: 'Video', type: 'text', extension: '.lrc' },
+  ];
+  const forVideo = matchSubtitles(videoEntries, 'Video/clip01.mp4');
+  assert.equal(forVideo.length, 2);
+  assert.equal(forVideo[0].matched, true);
+  assert.equal(forVideo[1].matched, true);
 });
 
 test('畸形未闭合定界符与大量同时间戳字幕行在线性时间内完成解析', () => {

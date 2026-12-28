@@ -3,6 +3,7 @@ import type { RemotePowerStatus, RemoteShutdownPhase } from './api';
 
 interface SleepSheetProps {
   open: boolean;
+  isVideo?: boolean;
   sleepMode: 'off' | 'timer' | 'track';
   sleepRemainingMs: number;
   customMinutes: string;
@@ -35,6 +36,7 @@ export function formatSleepClock(ms: number): string {
 
 function SleepSheet({
   open,
+  isVideo = false,
   sleepMode,
   sleepRemainingMs,
   customMinutes,
@@ -82,6 +84,7 @@ function SleepSheet({
   }
 
   const sleepSuffix = shutdownPc ? '并关闭电脑' : '';
+  const itemUnit = isVideo ? '当前视频' : '当前音轨';
 
   return (
     <div className="sheet-layer">
@@ -102,7 +105,7 @@ function SleepSheet({
             {sleepMode === 'timer'
               ? `将在 ${formatSleepClock(sleepRemainingMs)} 后暂停${sleepSuffix}`
               : sleepMode === 'track'
-                ? `将在当前音轨播完后暂停${sleepSuffix}`
+                ? `将在${itemUnit}播完后暂停${sleepSuffix}`
                 : '当前未开启定时'}
           </div>
 
@@ -193,7 +196,7 @@ function SleepSheet({
               aria-pressed={sleepMode === 'track'}
               onClick={() => onSelect('track')}
             >
-              <span>播完当前音轨后暂停</span>
+              <span>播完{itemUnit}后暂停</span>
               {sleepMode === 'track' && <Check size={16} />}
             </button>
           </div>

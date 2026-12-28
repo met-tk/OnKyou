@@ -35,6 +35,7 @@ final class SubtitleEngine {
             "(?i)(?:^|[^a-z0-9])(?:disc|disk|cd|vol|part)[\\s._\\-]*\\d{1,3}(?=[^0-9]|$)");
     private static final Pattern TRACK_NUM_RE = Pattern.compile("(?:^|[^0-9])0*(\\d{1,3})(?=[^0-9]|$)");
     private static final Pattern NON_ALNUM_CJK_RE = Pattern.compile("[\\p{Z}\\s\\p{P}\\p{S}]+");
+    private static final Pattern MEDIA_EXT_RE = Pattern.compile("(?i)\\.(?:mp3|wav|flac|m4a|ogg|opus|aac|wma|mp4|m4v|mkv|webm|mov|avi|ts|mts|m2t|m2ts)$");
     private static final Pattern PARALLEL_SUB_DIR_RE = Pattern.compile("(?i)(?:^|/)(?:lrc|sub|subs|subtitle|subtitles|lyric|lyrics|字幕|歌词|歌詞)$");
 
     private SubtitleEngine() {}
@@ -498,7 +499,7 @@ final class SubtitleEngine {
             String subParent = sub.optString("parent", "");
             String subExt = sub.optString("extension", "");
             String subPath = sub.optString("path", "");
-            String subStem = stripLangSuffix(baseName(subName));
+            String subStem = stripLangSuffix(MEDIA_EXT_RE.matcher(baseName(subName)).replaceFirst(""));
             String subNorm = normalizeStem(subStem);
             Integer subNum = extractTrackNumber(subStem);
 

@@ -848,7 +848,7 @@ class LanServer {
       try {
         const indexed = this.getWorkEntryIndex(workId);
         const track = indexed?.byId.get(parts[4]);
-        if (!track || track.type !== 'audio') { json(res, 404, { error: '音轨不存在。' }); return; }
+        if (!track || (track.type !== 'audio' && track.type !== 'video')) { json(res, 404, { error: '音轨不存在。' }); return; }
         const matched = await this.library.getTrackSubtitles(workId, track.path);
         const subtitles = matched.map(item => {
           const id = entryId(workId, item.path);

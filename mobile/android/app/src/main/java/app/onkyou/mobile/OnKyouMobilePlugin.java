@@ -484,7 +484,11 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void openVideo(PluginCall call) {
         String path = call.getString("path", "");
         String title = call.getString("title", "视频");
+        String artist = call.getString("artist", "");
+        String requestedCoverPath = call.getString("coverPath", "");
+        String revision = call.getString("revision", "0");
         String extension = call.getString("extension", "");
+        boolean listenOnly = Boolean.TRUE.equals(call.getBoolean("listenOnly", false));
         final VideoSource source;
         try {
             source = VideoSource.fromRequest(path, call.getString("source", ""),
@@ -496,15 +500,51 @@ public final class OnKyouMobilePlugin extends Plugin {
         long request = playEpoch.incrementAndGet();
         io.execute(() -> {
             try {
-                MediaItem.Builder item = new MediaItem.Builder().setMediaId(source.mediaId())
-                        .setMediaMetadata(new MediaMetadata.Builder()
-                                .setTitle(title.substring(0, Math.min(title.length(), 200)))
-                                .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO).build());
-                if ("local".equals(source.source)) {
+                boolean isLocal = "local".equals(source.source);
+                String validCoverPath = "";
+                Uri artwork = null;
+                if (!requestedCoverPath.isEmpty()) {
+                    try {
+                        if (isLocal && requestedCoverPath.startsWith("local://cover/")) {
+                            artwork = Uri.fromFile(localStore.getImageFile(requestedCoverPath, true));
+                            validCoverPath = requestedCoverPath;
+                        } else if (!isLocal && LanClient.validPath(requestedCoverPath) && requestedCoverPath.endsWith("/cover")) {
+                            validCoverPath = requestedCoverPath;
+                            File cachedCover = findCachedImage(requestedCoverPath, revision);
+                            if (cachedCover != null) {
+                                artwork = Uri.fromFile(cachedCover);
+                            } else {
+                                final String warmPath = requestedCoverPath;
+                                final String warmRev = revision;
+                                try {
+                                    imageIo.execute(() -> {
+                                        try { cacheImage(warmPath, warmRev); } catch (Exception ignored) { }
+                                    });
+                                } catch (RuntimeException ignored) { }
+                            }
+                        }
+                    } catch (Exception ignored) { /* Video playback must work without artwork. */ }
+                }
+
+                MediaMetadata.Builder metadata = new MediaMetadata.Builder()
+                        .setTitle(title.substring(0, Math.min(title.length(), 200)))
+                        .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO);
+                if (artist != null && !artist.isEmpty()) {
+                    metadata.setArtist(artist.substring(0, Math.min(artist.length(), 200)));
+                }
+
+                MediaItem.Builder item = new MediaItem.Builder().setMediaId(source.mediaId());
+                if (isLocal) {
                     LocalLibraryStore.MediaResolution video = localStore.resolveVideo(source.workId, source.entryId);
                     Uri uri = video.uri;
                     if (!"content".equals(uri.getScheme()) && !"file".equals(uri.getScheme())) {
                         throw new IllegalArgumentException("本地视频地址无效");
+                    }
+                    if (artwork == null && video.coverToken != null) {
+                        try {
+                            artwork = Uri.fromFile(localStore.getImageFile(video.coverToken, true));
+                            validCoverPath = video.coverToken;
+                        } catch (Exception ignored) { }
                     }
                     item.setUri(uri);
                     if (video.mimeType != null) item.setMimeType(video.mimeType);
@@ -516,12 +556,23 @@ public final class OnKyouMobilePlugin extends Plugin {
                         item.setMimeType(mimeType);
                     }
                 }
+                if (artwork != null) metadata.setArtworkUri(artwork);
+                item.setMediaMetadata(metadata.build());
+                final String finalCoverPath = validCoverPath;
+                SharedPreferences prefs = getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE);
+
                 withController(call, media -> {
                     if (request != playEpoch.get()) { call.resolve(); return; }
                     PlaybackService service = PlaybackService.current();
                     if (service == null) { call.reject("播放器未连接"); return; }
-                    service.openVideo(item.build());
-                    showVideo(call, service);
+                    prefs.edit().putString("videoCoverPath", finalCoverPath).apply();
+                    service.openVideo(item.build(), listenOnly);
+                    if (listenOnly) {
+                        call.resolve();
+                        emitPlayback(false, false);
+                    } else {
+                        showVideo(call, service);
+                    }
                 });
             } catch (Exception failure) { call.reject(failure.getMessage()); }
         });
@@ -565,8 +616,11 @@ public final class OnKyouMobilePlugin extends Plugin {
                         call.reject("无效的播放模式"); return;
                     }
                     media.setRepeatMode(value.intValue());
-                    getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE).edit()
-                            .putInt("repeatMode", value.intValue()).apply();
+                    PlaybackService repeatService = PlaybackService.current();
+                    if (repeatService == null || repeatService.videoId() == null) {
+                        getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                .putInt("repeatMode", value.intValue()).apply();
+                    }
                     break;
                 case "shuffle":
                     if (value == null || !Double.isFinite(value)) {
@@ -574,8 +628,11 @@ public final class OnKyouMobilePlugin extends Plugin {
                     }
                     boolean enabled = value.intValue() != 0;
                     media.setShuffleModeEnabled(enabled);
-                    getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE).edit()
-                            .putBoolean("shuffleMode", enabled).apply();
+                    PlaybackService shuffleService = PlaybackService.current();
+                    if (shuffleService == null || shuffleService.videoId() == null) {
+                        getContext().getSharedPreferences(PlaybackService.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                                .putBoolean("shuffleMode", enabled).apply();
+                    }
                     break;
                 case "jump":
                     if (value == null || !Double.isFinite(value) || value < 0 || value >= media.getMediaItemCount() || value % 1 != 0) {
@@ -1771,6 +1828,11 @@ public final class OnKyouMobilePlugin extends Plugin {
                     : "播放中断。请确认电脑仍在运行、手机连接同一 Wi-Fi，然后重试。";
         }
 
+        PlaybackService service = PlaybackService.current();
+        String videoCoverPath = prefs.getString("videoCoverPath", "");
+        String resolvedCoverPath = video == null
+                ? prefs.getString("coverPath", null)
+                : (videoCoverPath != null && !videoCoverPath.isEmpty() ? videoCoverPath : null);
         JSObject out = new JSObject()
                 .put("workId", ids.length == 2 ? ids[0] : JSONObject.NULL)
                 .put("entryId", ids.length == 2 ? ids[1] : JSONObject.NULL)
@@ -1778,7 +1840,8 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("title", item == null || item.mediaMetadata.title == null ? "" : item.mediaMetadata.title.toString())
                 .put("artist", item == null || item.mediaMetadata.artist == null ? "" : item.mediaMetadata.artist.toString())
                 .put("video", video != null)
-                .put("coverPath", video == null ? prefs.getString("coverPath", null) : JSONObject.NULL)
+                .put("videoListening", video != null && service != null && service.isVideoListening())
+                .put("coverPath", resolvedCoverPath == null ? JSONObject.NULL : resolvedCoverPath)
                 .put("playing", video == null ? media.isPlaying() : media.getPlayWhenReady()
                         && media.getPlaybackState() != Player.STATE_ENDED && media.getPlayerError() == null)
                 .put("error", errorMsg == null ? JSONObject.NULL : errorMsg)

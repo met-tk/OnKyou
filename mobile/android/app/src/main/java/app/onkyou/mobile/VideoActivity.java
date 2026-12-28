@@ -433,6 +433,12 @@ public final class VideoActivity extends Activity {
     @Override public void onPictureInPictureModeChanged(boolean small, Configuration config) {
         super.onPictureInPictureModeChanged(small, config);
         if (small) wasInPip = true;
+        if (!small && !isFinishing()) {
+            PlaybackService service = PlaybackService.current();
+            if (service != null && videoId != null && service.isVideoListening()) {
+                service.setListening(videoId, false);
+            }
+        }
         if (controller != null) refresh();
         if (!small && !isFinishing()) playerView.showController();
     }

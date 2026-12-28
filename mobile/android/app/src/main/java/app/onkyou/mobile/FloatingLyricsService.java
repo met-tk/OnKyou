@@ -1068,7 +1068,7 @@ public final class FloatingLyricsService extends Service {
             return;
         }
         MediaItem item = mediaController.getCurrentMediaItem();
-        if (item == null || item.mediaId.isEmpty() || VideoSource.fromMediaId(item.mediaId) != null) {
+        if (item == null || item.mediaId.isEmpty()) {
             if (currentWorkId != null) subtitleLoadEpoch.incrementAndGet();
             currentWorkId = null;
             currentEntryId = null;
@@ -1078,11 +1078,21 @@ public final class FloatingLyricsService extends Service {
             refreshLyricsDisplay();
             return;
         }
-        String[] parts = item.mediaId.split(":", 2);
-        String nextWorkId = parts.length == 2 ? parts[0] : "";
-        String nextEntryId = parts.length == 2 ? parts[1] : "";
+        VideoSource video = VideoSource.fromMediaId(item.mediaId);
+        String nextWorkId;
+        String nextEntryId;
+        String source;
+        if (video != null) {
+            nextWorkId = video.workId;
+            nextEntryId = video.entryId;
+            source = video.source;
+        } else {
+            String[] parts = item.mediaId.split(":", 2);
+            nextWorkId = parts.length == 2 ? parts[0] : "";
+            nextEntryId = parts.length == 2 ? parts[1] : "";
+            source = getSharedPreferences(PlaybackService.PREFS_NAME, MODE_PRIVATE).getString("playSource", "local");
+        }
         String title = item.mediaMetadata.title == null ? "" : item.mediaMetadata.title.toString();
-        String source = getSharedPreferences(PlaybackService.PREFS_NAME, MODE_PRIVATE).getString("playSource", "local");
         boolean trackChanged = !nextWorkId.equals(currentWorkId) || !nextEntryId.equals(currentEntryId) || !source.equals(currentSource);
         currentWorkId = nextWorkId;
         currentEntryId = nextEntryId;

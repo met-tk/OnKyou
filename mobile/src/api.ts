@@ -118,6 +118,7 @@ export interface PlaybackState {
   workId: string | null;
   entryId: string | null;
   video?: boolean;
+  videoListening?: boolean;
   source?: LibrarySource;
   title: string;
   artist: string;
@@ -251,7 +252,7 @@ interface NativeApi {
   request(options: { path: string; ifNoneMatch?: string }): Promise<{ data?: unknown; notModified?: boolean }>;
   image(options: { path: string; revision: string }): Promise<{ fileUri: string }>;
   play(options: { tracks: QueueTrack[]; index: number; revision: string; positionMs?: number; source?: LibrarySource }): Promise<void>;
-  openVideo(options: { path: string; title: string; source?: LibrarySource; workId?: string; entryId?: string; extension?: string }): Promise<void>;
+  openVideo(options: { path: string; title: string; artist?: string; coverPath?: string | null; revision?: string; source?: LibrarySource; workId?: string; entryId?: string; extension?: string; listenOnly?: boolean }): Promise<void>;
   openCreatorProfile(): Promise<void>;
   openExternalUrl(options: { url: string }): Promise<void>;
   minimize(): Promise<void>;
@@ -319,13 +320,72 @@ export async function getJson<T>(path: string): Promise<T> {
   return (await native.request({ path })).data as T;
 }
 
-export async function getImage(path: string | null, revision: string | number): Promise<string | null> {
-  if (!path) return null;
-  if (validLocalPath(path)) {
-    return Capacitor.convertFileSrc((await native.localImage({ path })).fileUri);
+const IMAGE_CACHE_LIMIT = 360;
+const imageUrlCache = new Map<string, string>();
+const imageInFlight = new Map<string, Promise<string | null>>();
+let imageCacheEpoch = 0;
+
+function imageCacheKey(path: string, revision: string | number): string {
+  return `${path}|${String(revision)}`;
+}
+
+function storeCachedImage(key: string, url: string) {
+  if (imageUrlCache.has(key)) imageUrlCache.delete(key);
+  imageUrlCache.set(key, url);
+  while (imageUrlCache.size > IMAGE_CACHE_LIMIT) {
+    const oldest = imageUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    imageUrlCache.delete(oldest);
   }
-  if (!validApiPath(path)) return null;
-  return Capacitor.convertFileSrc((await native.image({ path, revision: String(revision) })).fileUri);
+}
+
+export function clearImageCache() {
+  imageCacheEpoch += 1;
+  imageUrlCache.clear();
+  imageInFlight.clear();
+}
+
+export function evictCachedImage(path: string | null, revision: string | number = 0) {
+  if (!path) return;
+  imageUrlCache.delete(imageCacheKey(path, revision));
+}
+
+export function getCachedImage(path: string | null, revision: string | number = 0): string | null {
+  if (!path) return null;
+  const key = imageCacheKey(path, revision);
+  const hit = imageUrlCache.get(key);
+  if (hit !== undefined) {
+    imageUrlCache.delete(key);
+    imageUrlCache.set(key, hit);
+    return hit;
+  }
+  return null;
+}
+
+export async function getImage(path: string | null, revision: string | number = 0): Promise<string | null> {
+  if (!path) return null;
+  const cached = getCachedImage(path, revision);
+  if (cached) return cached;
+  const isLocal = validLocalPath(path);
+  if (!isLocal && !validApiPath(path)) return null;
+  const key = imageCacheKey(path, revision);
+  const pending = imageInFlight.get(key);
+  if (pending) return pending;
+  const epoch = imageCacheEpoch;
+  const request = (isLocal
+    ? native.localImage({ path })
+    : native.image({ path, revision: String(revision) })
+  )
+    .then(({ fileUri }) => {
+      const converted = Capacitor.convertFileSrc(fileUri);
+      if (epoch === imageCacheEpoch) storeCachedImage(key, converted);
+      return converted;
+    })
+    .finally(() => {
+      if (imageInFlight.get(key) === request) imageInFlight.delete(key);
+    });
+  imageInFlight.set(key, request);
+  return request;
 }
 
 export async function fetchLibrary(source: LibrarySource): Promise<LibraryResponse> {

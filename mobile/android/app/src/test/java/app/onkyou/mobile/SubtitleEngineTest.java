@@ -106,5 +106,12 @@ public class SubtitleEngineTest {
         JSONObject sub = entry("s10", "雨夜 治愈!第一幕（繁體）【双语】.lrc", "audio", ".lrc");
         JSONArray res = SubtitleEngine.matchSubtitles("w1", track, Collections.singletonList(sub));
         assertTrue("全角标点与多层全角语言后缀应准确匹配", res.getJSONObject(0).getBoolean("matched"));
+
+        JSONObject videoTrack = entry("v1", "特典映像01.mp4", "video", ".mp4");
+        JSONObject videoDoubleExtSub = entry("vs1", "特典映像01.mp4.srt", "video", ".srt");
+        JSONObject videoLangSub = entry("vs2", "特典映像01.zh.lrc", "video", ".lrc");
+        JSONArray videoRes = SubtitleEngine.matchSubtitles("w1", videoTrack, Arrays.asList(videoDoubleExtSub, videoLangSub));
+        assertTrue("视频双扩展名外挂字幕应精确匹配", videoRes.getJSONObject(0).getBoolean("matched"));
+        assertTrue("视频语言后缀外挂字幕应精确匹配", videoRes.getJSONObject(1).getBoolean("matched"));
     }
 }

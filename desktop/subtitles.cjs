@@ -3,7 +3,7 @@
 const path = require('node:path');
 
 const SUBTITLE = new Set(['.lrc', '.vtt', '.srt', '.ass', '.ssa']);
-const AUDIO_EXT_RE = /\.(?:mp3|wav|flac|m4a|ogg|opus|aac|wma)$/i;
+const AUDIO_EXT_RE = /\.(?:mp3|wav|flac|m4a|ogg|opus|aac|wma|mp4|m4v|mkv|webm|mov|avi|ts|mts|m2t|m2ts)$/i;
 const LANG_SUFFIX_RE = /(?:[._\-\s]+|\s*[\[(【（]\s*)(?:zh(?:[-_](?:cn|tw|hk|hans|hant))?|chs|cht|sc|tc|cn|tw|ja|jp|jpn|en|eng|ko|kor|中文|简体|繁体|繁體|日文|日语|日本語|中字|双语|雙語|双语字幕|字幕|歌词|歌詞)(?:\s*[\])】）])?$/i;
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
 

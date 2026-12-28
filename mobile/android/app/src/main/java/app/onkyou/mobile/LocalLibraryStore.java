@@ -833,7 +833,8 @@ final class LocalLibraryStore {
                 throw new IllegalArgumentException("未找到视频文件");
             }
             String mime = VideoFormats.mimeType(entry.optString("extension", ""));
-            return new MediaResolution(Uri.parse(entry.getString("_uri")), mime, null);
+            String coverToken = hasCoverLocked(work) ? ("local://cover/" + workId) : null;
+            return new MediaResolution(Uri.parse(entry.getString("_uri")), mime, coverToken);
         }
     }
 

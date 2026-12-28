@@ -636,6 +636,10 @@ public final class PlaybackService extends MediaSessionService {
         return videoSurfaceAttached && videoId() != null;
     }
 
+    boolean isVideoListening() {
+        return videoListening && videoId() != null;
+    }
+
     private MediaSource createVideoMediaSource(MediaItem item, VideoCompatibility.DemuxStage demux) {
         if (smooth.enabled()) {
             Uri original = item.localConfiguration.uri;
@@ -958,11 +962,36 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     void openVideo(MediaItem item) {
+        openVideo(item, false);
+    }
+
+    void openVideo(MediaItem item, boolean listenOnly) {
         if (serviceDestroyed || player == null || mediaSession == null || item == null) return;
+        boolean effectiveListenOnly = listenOnly && !videoSurfaceAttached;
         if (item.mediaId.equals(videoId())) {
             activeVideoItem = item;
+            if (effectiveListenOnly) {
+                setListening(item.mediaId, true);
+                if (player.getPlaybackState() == Player.STATE_ENDED) {
+                    player.seekTo(0);
+                    pendingVideoStart = false;
+                    player.prepare();
+                    player.play();
+                } else if (player.getPlayerError() != null) {
+                    retryVideo(item.mediaId);
+                } else {
+                    pendingVideoStart = false;
+                    if (player.getPlaybackState() == Player.STATE_IDLE) {
+                        player.prepare();
+                    }
+                    player.play();
+                }
+                return;
+            }
             if (videoSurfaceAttached) {
                 setListening(item.mediaId, false);
+            } else {
+                mediaSession.setSessionActivity(sessionActivity(VideoActivity.class));
             }
             if (player.getPlaybackState() == Player.STATE_ENDED) {
                 player.seekTo(0);
@@ -985,6 +1014,10 @@ public final class PlaybackService extends MediaSessionService {
             return;
         }
         persistPosition();
+        boolean wasVideoListening = videoId() != null && videoListening;
+        int preservedRepeat = player.getRepeatMode();
+        boolean preservedShuffle = player.getShuffleModeEnabled();
+        PlaybackParameters preservedParams = player.getPlaybackParameters();
         if (suspendedAudio == null) suspendedAudio = new AudioQueue(player);
         player.pause();
         player.stop();
@@ -993,27 +1026,34 @@ public final class PlaybackService extends MediaSessionService {
         videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
         videoHasBeenReady = false;
         applyDecoderModeForPlan(videoPlan);
-        player.setRepeatMode(Player.REPEAT_MODE_OFF);
-        player.setShuffleModeEnabled(false);
-        player.setPlaybackParameters(PlaybackParameters.DEFAULT);
+        if (listenOnly && (wasVideoListening || videoSurfaceAttached)) {
+            player.setRepeatMode(preservedRepeat);
+            player.setShuffleModeEnabled(preservedShuffle);
+            player.setPlaybackParameters(preservedParams);
+        } else {
+            player.setRepeatMode(Player.REPEAT_MODE_OFF);
+            player.setShuffleModeEnabled(false);
+            player.setPlaybackParameters(PlaybackParameters.DEFAULT);
+        }
+        boolean disableVideoTrack = effectiveListenOnly;
         if (trackSelector != null) {
             trackSelector.setParameters(trackSelector.buildUponParameters()
                     .clearOverrides()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false));
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disableVideoTrack));
         } else {
             player.setTrackSelectionParameters(suspendedAudio.trackSelection.buildUpon()
                     .clearOverrides()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, disableVideoTrack)
                     .build());
         }
         activeVideoItem = item;
-        videoListening = false;
+        videoListening = effectiveListenOnly;
         long position = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getLong("position:" + item.mediaId, 0);
         player.setMediaSource(createVideoMediaSource(item, videoPlan.demux), position);
-        mediaSession.setSessionActivity(sessionActivity(VideoActivity.class));
+        mediaSession.setSessionActivity(sessionActivity(effectiveListenOnly ? MainActivity.class : VideoActivity.class));
         // Wait for VideoActivity to attach its SurfaceView before starting MediaCodec decoding,
         // avoiding PlaceholderSurface -> SurfaceView orientation switch failures on OEM hardware decoders.
-        if (videoSurfaceAttached) {
+        if (effectiveListenOnly || videoSurfaceAttached) {
             pendingVideoStart = false;
             player.prepare();
             player.play();
@@ -1076,6 +1116,9 @@ public final class PlaybackService extends MediaSessionService {
         if (player == null || id == null || !id.equals(videoId())) return;
         videoListening = listen;
         updateFrameChecks();
+        if (mediaSession != null) {
+            mediaSession.setSessionActivity(sessionActivity(listen ? MainActivity.class : VideoActivity.class));
+        }
         if (trackSelector != null) {
             trackSelector.setParameters(trackSelector.buildUponParameters()
                     .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen));

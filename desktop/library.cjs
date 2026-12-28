@@ -1204,7 +1204,7 @@ class LibraryStore {
   }
 
   async getTrackSubtitles(id, trackPath) {
-    await this.registeredPath(id, trackPath, ['audio']);
+    await this.registeredPath(id, trackPath, ['audio', 'video']);
     const entries = await this.getEntries(id);
     return matchSubtitles(entries, trackPath);
   }
