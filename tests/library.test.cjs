@@ -217,6 +217,37 @@ test('常见视频容器（m4v / mkv / webm / mov）会被识别为视频并返�
   }
 });
 
+test('重启后索引 AVI 和高清传输流，排除 TypeScript 源码及播放列表', async t => {
+  const { directory, root, write, store } = await fixture(t);
+  await write('RJ456789/old.mp4', '0123456789');
+  const [old] = (await store.addRoot(root)).works;
+  await write('RJ456789/clip.AVI', '0123456789');
+  for (const [ext, start, step] of [['TS', 0, 188], ['mts', 4, 192], ['m2ts', 4, 192], ['m2t', 0, 204]]) {
+    const data = Buffer.alloc(step * 3);
+    for (let i = 0; i < 3; i++) data[start + i * step] = 0x47;
+    await write('RJ456789/clip.' + ext, data);
+  }
+  for (const ext of ['ts', 'mts', 'm3u8', 'mpd', 'url']) {
+    await write('RJ456789/docs.' + ext, 'export const url = "https://example.test/";'.repeat(20));
+  }
+  const reloaded = new LibraryStore(path.join(directory, 'data'));
+  const [work] = (await reloaded.init()).works;
+  assert.equal(work.id, old.id);
+  assert.equal(work.videoCount, 6);
+  assert.deepEqual(work.formats, ['AVI', 'M2T', 'M2TS', 'MP4', 'MTS', 'TS']);
+  for (const entry of await reloaded.getEntries(work.id)) {
+    if (entry.name.startsWith('docs.')) {
+      assert.equal(entry.url, null);
+      await assert.rejects(reloaded.registeredPath(work.id, entry.path, ['video']), /未登记/);
+    } else if (entry.name.startsWith('clip.')) {
+      const response = await reloaded.mediaResponse(new Request(entry.url, { headers: { Range: 'bytes=1-4' } }));
+      assert.equal(response.status, 206);
+      assert.equal(response.headers.get('content-type'), entry.extension === '.avi' ? 'video/x-msvideo' : 'video/mp2t');
+      assert.equal((await response.arrayBuffer()).byteLength, 4);
+    }
+  }
+});
+
 test('批量 DLsite 匹配只接受唯一且名称吻合的候选，已同步作品和模糊候选保持原状', async t => {
   const calls = [];
   const searchCard = (id, title, circle = '音声社') => `<li data-list_item_product_id="${id}"><dd class="work_name"><a>${title}</a></dd><dd class="maker_name"><a>${circle}</a></dd></li>`;

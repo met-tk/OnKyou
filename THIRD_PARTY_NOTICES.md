@@ -13,6 +13,7 @@
 | [Lucide React](https://github.com/lucide-icons/lucide) | 0.468.0 | ISC | 界面图标；`licenses/Lucide.txt` |
 | [node-forge](https://github.com/digitalbazaar/forge) | 1.3.2 | BSD-3-Clause（本项目采用该选项） | 电脑端局域网 TLS 证书生成；`licenses/node-forge.txt` |
 | [QRCode](https://github.com/soldair/node-qrcode) | 1.5.4 | MIT | 本地生成手机配对二维码；`licenses/QRCode.txt` |
+| [FFmpeg 与 ffprobe](https://ffmpeg.org/) | [Gyan 9.1 Essentials x64](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) | GPL-3.0 | Windows 局域网视频探测与转码，许可原文见 `licenses/FFmpeg-GPL-3.0.txt`，构建配置与依赖版本见 `licenses/FFmpeg-build.txt`。 |
 
 Lucide 的许可原文注明：部分内容源于 Cole Bemis 的 Feather（MIT），其他版权归 Lucide Contributors。打包时保留该声明及完整 ISC 文本。
 
@@ -31,6 +32,14 @@ Lucide 的许可原文注明：部分内容源于 Cole Bemis 的 Feather（MIT�
 Inno Setup 编译器使用 [Portapps 的便携压缩包](https://github.com/portapps/innosetup-portable/releases/tag/7.1.0-6)，构建时只解压到项目目录。压缩包 SHA-256 为 `179cb8d1610430e1b339915cc9ba0082d1493b88f20bd3503918ba666d64ac7e`，与发布方 checksums.txt 一致；ISCC.exe 的 Authenticode 签名验证为有效，签名主体 Pyrsys B.V.。音境自身的发行文件未签名。
 
 这些构建工具与测试工具本体不复制进便携程序；上述许可文件作为项目使用记录一并保留。Electron 中的 Chromium、Node.js 及其依赖按运行时随附的许可集合声明。
+
+## Windows 版 FFmpeg
+
+Copyright (c) 2000–2026 the FFmpeg developers. FFmpeg is a trademark of Fabrice Bellard, originator of the FFmpeg project.
+
+This software is based in part on the work of the Independent JPEG Group.
+
+Windows 包内的 `ffmpeg.exe` 与 `ffprobe.exe` 均以独立进程运行，保留发布方原始文件，未修改。可下载 [FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/archive/74e4393595cf2b5857f0da925c4e0dd74ea306e5.tar.gz)，查看 [Gyan 构建信息与外部库清单](https://www.gyan.dev/ffmpeg/builds/#libraries) 和 [x264 源码](https://code.videolan.org/videolan/x264)。获取和校验方法见源码仓库中的 `docs/FFMPEG.md` 或发行包中的 `licenses/FFmpeg.md`。再分发时须保留相应许可并按 GPLv3 提供完整对应源码。
 
 ## 开源项目研究
 

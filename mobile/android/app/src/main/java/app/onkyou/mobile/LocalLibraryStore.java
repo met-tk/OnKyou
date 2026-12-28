@@ -59,8 +59,6 @@ final class LocalLibraryStore {
 
     private static final Set<String> AUDIO_EXTS = new HashSet<>(Arrays.asList(
             ".mp3", ".wav", ".flac", ".aac", ".m4a", ".ogg", ".opus", ".wma"));
-    private static final Set<String> VIDEO_EXTS = new HashSet<>(Arrays.asList(
-            ".mp4", ".m4v", ".webm", ".mkv", ".mov", ".avi"));
     private static final Set<String> IMAGE_EXTS = new HashSet<>(Arrays.asList(
             ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".jfif"));
     private static final Set<String> TEXT_EXTS = new HashSet<>(Arrays.asList(
@@ -834,7 +832,8 @@ final class LocalLibraryStore {
             if (entry == null || !"video".equals(entry.optString("type"))) {
                 throw new IllegalArgumentException("未找到视频文件");
             }
-            return new MediaResolution(Uri.parse(entry.getString("_uri")), entry.optString("_mime", "video/*"), null);
+            String mime = VideoFormats.mimeType(entry.optString("extension", ""));
+            return new MediaResolution(Uri.parse(entry.getString("_uri")), mime, null);
         }
     }
 
@@ -1560,8 +1559,8 @@ final class LocalLibraryStore {
                         }
                     } else {
                         String ext = extensionOf(name);
-                        String type = classifyExtension(ext);
                         Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                        String type = classifyExtension(ext, resolver, docUri);
                         List<ScannedFile> bucket = filesByDir.get(relDir);
                         if (bucket == null) {
                             bucket = new ArrayList<>();
@@ -2537,9 +2536,16 @@ final class LocalLibraryStore {
         }
     }
 
-    private static String classifyExtension(String ext) {
+    private static String classifyExtension(String ext, ContentResolver resolver, Uri uri) {
         if (AUDIO_EXTS.contains(ext)) return "audio";
-        if (VIDEO_EXTS.contains(ext)) return "video";
+        if (".ts".equals(ext) || ".mts".equals(ext)) {
+            try (InputStream input = resolver.openInputStream(uri)) {
+                return VideoFormats.isTransportStream(input) ? "video" : "file";
+            } catch (IOException | SecurityException ignored) {
+                return "file";
+            }
+        }
+        if (VideoFormats.mimeType(ext) != null) return "video";
         if (IMAGE_EXTS.contains(ext)) return "image";
         if (TEXT_EXTS.contains(ext)) return "text";
         return "file";

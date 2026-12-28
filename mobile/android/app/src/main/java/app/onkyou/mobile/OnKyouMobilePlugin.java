@@ -501,11 +501,13 @@ public final class OnKyouMobilePlugin extends Plugin {
                                 .setTitle(title.substring(0, Math.min(title.length(), 200)))
                                 .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO).build());
                 if ("local".equals(source.source)) {
-                    Uri uri = localStore.resolveVideo(source.workId, source.entryId).uri;
+                    LocalLibraryStore.MediaResolution video = localStore.resolveVideo(source.workId, source.entryId);
+                    Uri uri = video.uri;
                     if (!"content".equals(uri.getScheme()) && !"file".equals(uri.getScheme())) {
                         throw new IllegalArgumentException("本地视频地址无效");
                     }
                     item.setUri(uri);
+                    if (video.mimeType != null) item.setMimeType(video.mimeType);
                     localStore.recordWorkPlayed(source.workId);
                 } else {
                     item.setUri(pairedClient().url(path));

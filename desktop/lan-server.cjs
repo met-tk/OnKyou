@@ -13,6 +13,7 @@ const forge = require('node-forge');
 const { mediaUrl, atomicReplaceFile } = require('./library.cjs');
 const { isSubtitleExtension } = require('./subtitles.cjs');
 const { createPowerController } = require('./power.cjs');
+const { VideoTranscoder } = require('./video-transcode.cjs');
 
 const HOSTS_CACHE_TTL_MS = 3_000;
 const LAN_STREAM_HIGH_WATER_MARK = 256 * 1024;
@@ -160,6 +161,7 @@ class LanServer {
     this.library = library;
     this.directory = path.join(dataDir, 'lan');
     this.power = options.powerController || createPowerController();
+    this.videoTranscoder = new VideoTranscoder(options.videoTools);
     this.onLog = typeof options.onLog === 'function' ? options.onLog : null;
     this.server = null;
     this.discoverySocket = null;
@@ -429,6 +431,7 @@ class LanServer {
       server.close(resolve);
       for (const socket of this.sockets) socket.destroy();
     });
+    await this.videoTranscoder.stop();
     this.emitLog('lan.stop');
   }
 
@@ -702,6 +705,53 @@ class LanServer {
     json(res, 405, { error: '不支持的播放列表请求。' });
   }
 
+  async handleSmoothVideo(req, res, workId, videoId, resource) {
+    if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+    const entry = this.getWorkEntryIndex(workId)?.byId.get(videoId);
+    if (entry?.type !== 'video' || typeof this.library.prepareMediaStream !== 'function') {
+      json(res, 404, { error: '视频不存在。' });
+      return;
+    }
+    // Revalidate every segment, including cache hits, against the current library.
+    // A Range applies to the encoded TS, never to the source file.
+    const plan = await this.library.prepareMediaStream(mediaUrl(workId, entry.path), { method: 'GET' });
+    if (res.destroyed) return;
+    if (plan.status !== 200 || !plan.file) { json(res, 404, { error: '视频不可用。' }); return; }
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    res.once('close', cancel);
+    try {
+      const { type, body } = await this.videoTranscoder.render(plan.file, resource, controller.signal);
+      if (res.destroyed) return;
+      const headers = { 'Content-Type': type, 'Cache-Control': 'private, no-store',
+        'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff' };
+      let start = 0, end = body.length - 1;
+      const range = req.headers.range && !req.headers['if-range'] ? req.headers.range : null;
+      if (range) {
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+        if (match) {
+          start = match[1] ? Number(match[1]) : Math.max(0, body.length - Number(match[2]));
+          if (match[1] && match[2]) end = Math.min(end, Number(match[2]));
+        }
+        if (!match || start > end) {
+          res.writeHead(416, { 'Content-Range': 'bytes */' + body.length });
+          res.end();
+          return;
+        }
+        headers['Content-Range'] = `bytes ${start}-${end}/${body.length}`;
+      }
+      headers['Content-Length'] = String(end - start + 1);
+      res.writeHead(range ? 206 : 200, headers);
+      res.end(body.subarray(start, end + 1));
+    } catch (error) {
+      if (res.destroyed || res.headersSent) return;
+      const status = [404, 422, 503, 504].includes(error.status) ? error.status : 422;
+      json(res, status, { error: '视频暂时无法转换。' }, status === 503 ? { 'Retry-After': '1' } : {});
+    } finally {
+      res.off('close', cancel);
+    }
+  }
+
   async handle(req, res) {
     const startedAt = Date.now();
     const remoteIp = normalizeRemoteIp(req.socket?.remoteAddress || '');
@@ -773,6 +823,10 @@ class LanServer {
     }
     if (parts.length < 4 || parts[0] !== 'v1' || parts[1] !== 'works' || !WORK_ID.test(parts[2])) { json(res, 404, { error: '内容不存在。' }); return; }
     const workId = parts[2];
+    if (parts.length === 7 && parts[3] === 'videos' && WORK_ID.test(parts[4]) && parts[5] === 'smooth' && !url.search) {
+      await this.handleSmoothVideo(req, res, workId, parts[4], parts[6]);
+      return;
+    }
     if (parts.length === 4 && parts[3] === 'entries') {
       if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
       try {

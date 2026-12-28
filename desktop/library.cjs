@@ -13,11 +13,16 @@ const { DEFAULT_SHUTDOWN_DELAY_SEC, validShutdownDelaySec, sanitizeShutdownDelay
 const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
 const FOLDER_ICON_SIG_VERSION = 'v1';
 const AUDIO = new Set(['.mp3', '.wav', '.flac', '.m4a', '.ogg', '.opus', '.aac', '.wma']);
-const VIDEO = new Set(['.mp4', '.m4v', '.mkv', '.webm', '.mov']);
+const VIDEO_MIME = {
+  '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mkv': 'video/x-matroska',
+  '.webm': 'video/webm', '.mov': 'video/quicktime', '.avi': 'video/x-msvideo',
+  '.ts': 'video/mp2t', '.mts': 'video/mp2t', '.m2ts': 'video/mp2t', '.m2t': 'video/mp2t',
+};
+const VIDEO = new Set(Object.keys(VIDEO_MIME));
 const IMAGE = new Set(['.jpg', '.jpeg', '.jfif', '.png', '.webp', '.gif', '.bmp', '.avif']);
 const TEXT = new Set(['.txt', '.lrc', '.cue', '.json', '.md', '.vtt', '.srt', '.ass', '.ssa']);
 const IGNORED = new Set(['node_modules', '$recycle.bin', 'system volume information', '__macosx', 'cache', 'temp']);
-const MIME = { '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mkv': 'video/x-matroska', '.webm': 'video/webm', '.mov': 'video/quicktime', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
+const MIME = { ...VIDEO_MIME, '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.aac': 'audio/aac', '.wma': 'audio/x-ms-wma', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.jfif': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.avif': 'image/avif' };
 const THEMES = new Set(['dark-pink', 'dark-blue', 'dark-green', 'light-pink', 'light-blue', 'light-ivory']);
 const DESKTOP_LYRICS_MODES = new Set(['scroll', 'compact']);
 const DESKTOP_LYRICS_ALIGNS = new Set(['center', 'stagger']);
@@ -385,6 +390,24 @@ async function safePath(base, relative = '') {
   return target;
 }
 
+// .ts and .mts also name TypeScript sources. Require three packet sync bytes
+// at the MPEG-TS, AVCHD or Reed-Solomon packet spacing before sharing them.
+async function isTransportStream(file) {
+  const handle = await fsp.open(file, 'r').catch(() => null);
+  if (!handle) return false;
+  try {
+    const header = Buffer.alloc(409);
+    const { bytesRead } = await handle.read(header, 0, header.length, 0);
+    return [[0, 188], [4, 192], [0, 204]].some(([start, step]) =>
+      bytesRead > start + 2 * step && header[start] === 0x47 &&
+      header[start + step] === 0x47 && header[start + 2 * step] === 0x47);
+  } catch {
+    return false;
+  } finally {
+    await handle.close();
+  }
+}
+
 async function walk(base, warnings = [], skipDirectories = []) {
   await safePath(base);
   const entries = [];
@@ -407,7 +430,9 @@ async function walk(base, warnings = [], skipDirectories = []) {
         const stat = await fsp.lstat(absolute).catch(() => null);
         if (!stat || stat.isSymbolicLink()) continue;
         const extension = path.extname(child.name).toLowerCase();
-        entries.push({ path: rel, name: child.name, parent: relative, type: AUDIO.has(extension) ? 'audio' : VIDEO.has(extension) ? 'video' : IMAGE.has(extension) ? 'image' : TEXT.has(extension) ? 'text' : 'file', size: stat.size, extension, url: null });
+        const video = VIDEO.has(extension) &&
+          (extension !== '.ts' && extension !== '.mts' || (stat.size >= 377 && await isTransportStream(absolute)));
+        entries.push({ path: rel, name: child.name, parent: relative, type: AUDIO.has(extension) ? 'audio' : video ? 'video' : IMAGE.has(extension) ? 'image' : TEXT.has(extension) ? 'text' : 'file', size: stat.size, extension, url: null });
       }
     }
   };
@@ -1025,7 +1050,10 @@ class LibraryStore {
       const groups = new Map();
       const rootId = extractId(path.basename(root.path));
       const mediaEntries = entries.filter(entry => entry.type === 'audio' || entry.type === 'video');
-      const formatFoldersOnly = mediaEntries.length > 0 && mediaEntries.every(entry => /^(wav|mp3|flac|m4a|ogg|opus|aac|wma|mp4|m4v|mkv|webm|mov|audio|tracks|video|音声|音源|视频|映像)$/i.test(entry.path.split('/')[0]));
+      const formatFoldersOnly = mediaEntries.length > 0 && mediaEntries.every(entry => {
+        const folder = entry.path.split('/')[0].toLowerCase();
+        return AUDIO.has('.' + folder) || VIDEO.has('.' + folder) || /^(audio|tracks|video|音声|音源|视频|映像)$/.test(folder);
+      });
       const directMedia = formatFoldersOnly || mediaEntries.some(entry => !entry.parent);
       for (const entry of mediaEntries) {
         const absoluteMedia = path.join(root.path, ...entry.path.split('/'));

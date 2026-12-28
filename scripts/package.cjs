@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { prepareFFmpeg, copyFFmpeg } = require('./setup-ffmpeg.cjs');
 
 const root = path.resolve(__dirname, '..');
 const release = path.join(root, 'release');
@@ -28,7 +29,7 @@ const runtime = path.join(root, 'node_modules', 'electron', 'dist');
 const desktopFiles = [
   'main.cjs', 'preload.cjs', 'audio-focus.cjs', 'library.cjs', 'updater.cjs', 'apply-update.ps1',
   'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'power.cjs', 'storage.cjs',
-  'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js',
+  'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js', 'video-transcode.cjs',
 ];
 
 const licenseFiles = [
@@ -76,14 +77,15 @@ async function validateInputs() {
   assert.throws(() => target('other-project'), /拒绝操作/);
   await checkPlainPath(root);
   for (const file of [...desktopFiles, 'AudioFocus.cs']) await fs.access(path.join(root, 'desktop', file));
-  for (const file of ['scripts/build-audio-focus.cjs', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
+  for (const file of ['scripts/build-audio-focus.cjs', 'docs/FFMPEG.md', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
   for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
 }
 
 async function packageApp() {
   await validateInputs();
   if (process.argv.includes('--check')) {
-    console.log('打包脚本自检通过，已检查输出边界、桌面入口、专注模式源码、说明文档与依赖许可证。未创建发布包。');
+    await prepareFFmpeg({ checkOnly: true });
+    console.log('打包脚本自检通过，已检查输出边界、桌面入口、FFmpeg、专注模式源码、说明文档与依赖许可证。未创建发布包。');
     return;
   }
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('此脚本需要 Windows x64 Node.js。');
@@ -96,6 +98,7 @@ async function packageApp() {
     if (await exists(path.join(output, 'data'))) throw new Error(`现有便携版含有用户 data 目录，已停止覆盖。请先把整个 ${folderName} 文件夹移到 release 以外保存。`);
   }
   if (await exists(zip)) await checkPlainPath(zip);
+  await prepareFFmpeg();
   const audioFocusExe = require('./build-audio-focus.cjs')();
   await fs.mkdir(staging);
   let published = false;
@@ -115,6 +118,7 @@ async function packageApp() {
     await fs.copyFile(path.join(root, 'THIRD_PARTY_NOTICES.md'), path.join(stagedApp, 'THIRD_PARTY_NOTICES.md'));
     const licenses = path.join(stagedApp, 'licenses');
     await fs.mkdir(licenses);
+    await copyFFmpeg(appDirectory, licenses);
     for (const [source, destination] of licenseFiles) await fs.copyFile(path.join(root, 'node_modules', source), path.join(licenses, destination));
     await fs.copyFile(path.join(runtime, 'LICENSE'), path.join(licenses, 'Electron-runtime.txt'));
     await fs.copyFile(path.join(runtime, 'LICENSES.chromium.html'), path.join(licenses, 'Chromium.html'));

@@ -48,7 +48,7 @@ public final class VideoActivity extends Activity {
     private VideoGestures gestures;
     private LinearLayout toolbar, errorPanel;
     private TextView title, errorText;
-    private ImageButton listen, pip, autoRotate, rotate, retry;
+    private ImageButton listen, pip, autoRotate, rotate, retry, smooth;
     private ListenableFuture<MediaController> connection;
     private MediaController controller;
     private String videoId, resumeId;
@@ -79,7 +79,12 @@ public final class VideoActivity extends Activity {
         toolbar = new LinearLayout(this) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 // Fit the icons before allocating the remaining width to the title.
-                int buttons = pip.getVisibility() == View.GONE ? 4 : 5;
+                int buttons = 0;
+                for (int i = 0; i < getChildCount(); i++) {
+                    View child = getChildAt(i);
+                    if (child instanceof ImageButton && child.getVisibility() != View.GONE) buttons++;
+                }
+                buttons = Math.max(1, buttons);
                 int available = MeasureSpec.getSize(widthSpec);
                 int side = Math.min(dp(6), Math.max(0, (available - buttons * dp(48)) / 2));
                 setPadding(side, 0, side, 0);
@@ -104,6 +109,15 @@ public final class VideoActivity extends Activity {
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setPadding(dp(4), 0, dp(4), 0);
         toolbar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        smooth = addButton(toolbar, R.drawable.ic_video_smooth, "切换到流畅模式", view -> {
+            PlaybackService service = PlaybackService.current();
+            if (service != null && videoId != null && videoId.equals(service.videoId())) {
+                gestures.cancel();
+                service.toggleSmoothVideo(videoId);
+                refresh();
+            }
+        });
+        smooth.setVisibility(View.GONE);
         listen = addButton(toolbar, R.drawable.ic_video_listen, "后台听视频", view -> listenInBackground());
         pip = addButton(toolbar, R.drawable.ic_video_pip, "小窗播放", view -> enterSmallWindow());
         if (Build.VERSION.SDK_INT < 26 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
@@ -272,23 +286,35 @@ public final class VideoActivity extends Activity {
         PlaybackService service = PlaybackService.current();
         boolean recovering = item != null && service != null && service.isRecoveringVideo(item.mediaId);
         PlaybackException failure = recovering ? null : controller.getPlayerError();
-        if (item == null || !item.mediaId.equals(videoId) || inPip() || failure != null) {
+        boolean failed = failure != null || (item != null && service != null && service.videoTrackUnavailable(item.mediaId));
+        if (item == null || !item.mediaId.equals(videoId) || inPip() || failed) {
             gestures.cancel();
         }
         if (video == null) { finish(); return; }
         videoId = item.mediaId;
         title.setText(item.mediaMetadata.title);
+        boolean lan = "lan".equals(video.source);
+        smooth.setVisibility(lan ? View.VISIBLE : View.GONE);
+        if (lan) {
+            boolean active = service != null && service.isSmoothVideo(videoId);
+            if (smooth.isSelected() != active) {
+                smooth.setSelected(active);
+                smooth.setImageResource(active ? R.drawable.ic_video_smooth_on : R.drawable.ic_video_smooth);
+                label(smooth, active ? "流畅模式已开启，切回原画" : "切换到流畅模式");
+            }
+            enable(smooth, service != null && !recovering);
+        }
         boolean small = inPip();
         boolean ready = controller.getPlaybackState() == Player.STATE_READY;
         enable(listen, ready && controller.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_AUDIO));
         enable(pip, ready && controller.getCurrentTracks().isTypeSelected(C.TRACK_TYPE_VIDEO));
-        playerView.setKeepScreenOn(!small && controller.getPlayWhenReady() && failure == null
+        playerView.setKeepScreenOn(!small && controller.getPlayWhenReady() && !failed
                 && controller.getPlaybackState() != Player.STATE_ENDED);
-        playerView.setUseController(!small && failure == null);
-        errorPanel.setVisibility(!small && failure != null ? View.VISIBLE : View.GONE);
+        playerView.setUseController(!small && !failed);
+        errorPanel.setVisibility(!small && failed ? View.VISIBLE : View.GONE);
         if (small) toolbar.setVisibility(View.GONE);
-        else if (failure != null) {
-            errorText.setText(VideoCompatibility.describeFailure(
+        else if (failed) {
+            errorText.setText(failure == null ? "无法解码视频画面" : VideoCompatibility.describeFailure(
                     failure.errorCode, failure.getErrorCodeName(), video.source));
             retry.setVisibility(View.VISIBLE);
             toolbar.setVisibility(View.VISIBLE);

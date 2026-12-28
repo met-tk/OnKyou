@@ -11,12 +11,14 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.widget.Toast;
 
 import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.PlaybackParameters;
 import androidx.media3.common.Player;
@@ -30,11 +32,13 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.TransferListener;
 import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
+import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlaybackException;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.LoadControl;
 import androidx.media3.exoplayer.Renderer;
+import androidx.media3.exoplayer.hls.HlsMediaSource;
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.exoplayer.source.MediaSource;
@@ -570,6 +574,7 @@ public final class PlaybackService extends MediaSessionService {
     @Nullable private DecoderManager decoderManager;
     private boolean ffmpegAvailable;
     @Nullable private MediaItem activeVideoItem;
+    private VideoSmoothMode smooth = new VideoSmoothMode(null);
     private VideoCompatibility.PlaybackPlan videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
     private boolean videoListening;
     private boolean videoSurfaceAttached;
@@ -626,6 +631,24 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private MediaSource createVideoMediaSource(MediaItem item, VideoCompatibility.DemuxStage demux) {
+        if (smooth.enabled()) {
+            Uri original = item.localConfiguration.uri;
+            Uri playlist = original.buildUpon().appendPath("smooth").appendPath("index.m3u8").build();
+            MediaItem stream = item.buildUpon().setUri(playlist).setMimeType(MimeTypes.APPLICATION_M3U8).build();
+            String prefix = original.getEncodedPath() + "/smooth/";
+            DataSource.Factory segments = () -> new ReconnectingLanDataSource(prefix);
+            return new HlsMediaSource.Factory(segments)
+                    .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy(1) {
+                        @Override public long getRetryDelayMsFor(LoadErrorInfo info) {
+                            if (info.exception instanceof HttpDataSource.InvalidResponseCodeException) {
+                                int code = ((HttpDataSource.InvalidResponseCodeException) info.exception).responseCode;
+                                if (code < 500 || code == 504) return C.TIME_UNSET;
+                            }
+                            return super.getRetryDelayMsFor(info);
+                        }
+                    })
+                    .createMediaSource(stream);
+        }
         if (demux == VideoCompatibility.DemuxStage.FFMPEG_FULL && ffmpegMediaSourceFactory != null) {
             return ffmpegMediaSourceFactory.createMediaSource(item);
         }
@@ -666,6 +689,7 @@ public final class PlaybackService extends MediaSessionService {
 
     private void resetAudioDefaultDecoderState() {
         cancelPendingVideoFallback();
+        resetSmoothMode(null);
         videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
         videoHasBeenReady = false;
         if (decoderManager != null) {
@@ -711,15 +735,97 @@ public final class PlaybackService extends MediaSessionService {
         return null;
     }
 
+    private void resetSmoothMode(@Nullable String id) {
+        handler.removeCallbacks(checkVideoFrames);
+        smooth = new VideoSmoothMode(id);
+    }
+
+    boolean isSmoothVideo(String id) {
+        return id != null && id.equals(videoId()) && smooth.enabled();
+    }
+
+    boolean videoTrackUnavailable(String id) {
+        return id != null && id.equals(videoId()) && !escalatingVideoFallback
+                && player.getPlaybackState() == Player.STATE_READY
+                && hasUnrenderedVideoTrack(player.getCurrentTracks());
+    }
+
+    void toggleSmoothVideo(String id) {
+        if (id == null || !id.equals(videoId()) || !smooth.available() || escalatingVideoFallback
+                || activeVideoItem == null || videoListening) return;
+        if (smooth.enabled()) {
+            scheduleVideoFallback(id, smooth.leave());
+        } else {
+            startSmoothVideo(id, videoPlan);
+        }
+    }
+
+    private void startSmoothVideo(String id, VideoCompatibility.PlaybackPlan returnTo) {
+        smooth.enter(returnTo);
+        scheduleVideoFallback(id, VideoCompatibility.PlaybackPlan.INITIAL);
+        Toast.makeText(this, "切换到流畅模式", Toast.LENGTH_SHORT).show();
+    }
+
+    private void updateFrameChecks() {
+        handler.removeCallbacks(checkVideoFrames);
+        smooth.resetSamples();
+        if (!serviceDestroyed && player != null && player.isPlaying() && smooth.canAutoSwitch()
+                && videoSurfaceAttached && !videoListening && player.getPlaybackParameters().speed <= 1f) {
+            handler.postDelayed(checkVideoFrames, VideoSmoothMode.SAMPLE_MS);
+        }
+    }
+
+    private final Runnable checkVideoFrames = new Runnable() {
+        @Override public void run() {
+            if (serviceDestroyed || player == null || !player.isPlaying() || !smooth.canAutoSwitch()
+                    || escalatingVideoFallback || activeVideoItem == null || !activeVideoItem.mediaId.equals(videoId())) return;
+            DecoderCounters counters = player.getVideoDecoderCounters();
+            if (counters == null) {
+                smooth.resetSamples();
+            } else {
+                counters.ensureUpdated();
+                if (smooth.sample(counters, counters.renderedOutputBufferCount, counters.droppedBufferCount)) {
+                    startSmoothVideo(activeVideoItem.mediaId, videoPlan);
+                    return;
+                }
+            }
+            handler.postDelayed(this, VideoSmoothMode.SAMPLE_MS);
+        }
+    };
+
+    // Try the PC before CPU-heavy video decoding. Audio-only failures keep the current video decoder.
+    private boolean recoverVideo(String id, @Nullable VideoCompatibility.PlaybackPlan next, boolean videoFailure) {
+        if (escalatingVideoFallback) return true;
+        if (smooth.enabled()) {
+            next = smooth.leave();
+            Toast.makeText(this, "流畅模式不可用，已切回原画", Toast.LENGTH_SHORT).show();
+        } else if (videoFailure && !videoListening && smooth.canAutoSwitch()) {
+            startSmoothVideo(id, next != null ? next : videoPlan);
+            return true;
+        }
+        if (next == null) return false;
+        scheduleVideoFallback(id, next);
+        return true;
+    }
+
+    private boolean recoverTracks(String id, Tracks tracks) {
+        boolean videoMissing = hasUnrenderedVideoTrack(tracks);
+        boolean audioMissing = hasUnrenderedAudioTrack(tracks);
+        if (!videoMissing && !audioMissing) return false;
+        boolean retrying = recoverVideo(id, VideoCompatibility.nextPlanForUnrenderedTracks(
+                videoPlan, videoMissing, audioMissing, ffmpegAvailable), videoMissing);
+        if (!retrying && videoMissing) player.pause();
+        return retrying;
+    }
+
     private void scheduleVideoFallback(String expectedVideoId, VideoCompatibility.PlaybackPlan nextPlan) {
         if (serviceDestroyed || player == null || expectedVideoId == null || nextPlan == null || escalatingVideoFallback) {
             return;
         }
-        final boolean autoPlay = player.getPlayWhenReady();
         cancelPendingVideoFallback();
         final long seq = videoFallbackSeq;
         escalatingVideoFallback = true;
-        pendingVideoFallback = () -> applyVideoFallbackPlan(expectedVideoId, nextPlan, seq, autoPlay);
+        pendingVideoFallback = () -> applyVideoFallbackPlan(expectedVideoId, nextPlan, seq, player.getPlayWhenReady());
         handler.post(pendingVideoFallback);
     }
 
@@ -758,10 +864,10 @@ public final class PlaybackService extends MediaSessionService {
         }
         player.setMediaSource(createVideoMediaSource(activeVideoItem, plan.demux), resumePos);
         escalatingVideoFallback = false;
-        if (autoPlay && (wasListening || videoSurfaceAttached)) {
+        if (wasListening || videoSurfaceAttached) {
             pendingVideoStart = false;
+            player.setPlayWhenReady(autoPlay);
             player.prepare();
-            player.play();
         } else {
             pendingVideoStart = autoPlay;
         }
@@ -799,6 +905,7 @@ public final class PlaybackService extends MediaSessionService {
         player.pause();
         player.stop();
         cancelPendingVideoFallback();
+        resetSmoothMode(item.mediaId);
         videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
         videoHasBeenReady = false;
         applyDecoderModeForPlan(videoPlan);
@@ -851,6 +958,7 @@ public final class PlaybackService extends MediaSessionService {
     void onVideoSurfaceDetached(@Nullable String id) {
         if (id == null || id.equals(videoId())) {
             videoSurfaceAttached = false;
+            updateFrameChecks();
         }
     }
 
@@ -883,6 +991,7 @@ public final class PlaybackService extends MediaSessionService {
     void setListening(String id, boolean listen) {
         if (player == null || id == null || !id.equals(videoId())) return;
         videoListening = listen;
+        updateFrameChecks();
         if (trackSelector != null) {
             trackSelector.setParameters(trackSelector.buildUponParameters()
                     .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, listen));
@@ -1126,26 +1235,22 @@ public final class PlaybackService extends MediaSessionService {
                     }
                 }
                 @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
+                    smooth.resetSamples();
                     if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && "track".equals(sleepMode)) {
                         finishTrackSleep();
                     }
+                }
+                @Override public void onIsPlayingChanged(boolean playing) {
+                    updateFrameChecks();
+                }
+                @Override public void onPlaybackParametersChanged(PlaybackParameters parameters) {
+                    updateFrameChecks();
                 }
                 @Override public void onPlaybackStateChanged(int state) {
                     if (state == Player.STATE_READY) {
                         String activeId = videoId();
                         if (activeId != null && activeVideoItem != null && activeId.equals(activeVideoItem.mediaId)) {
-                            if (!escalatingVideoFallback) {
-                                Tracks tracks = player.getCurrentTracks();
-                                VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlanForUnrenderedTracks(
-                                        videoPlan,
-                                        hasUnrenderedVideoTrack(tracks),
-                                        hasUnrenderedAudioTrack(tracks),
-                                        ffmpegAvailable);
-                                if (next != null) {
-                                    scheduleVideoFallback(activeId, next);
-                                    return;
-                                }
-                            }
+                            if (!escalatingVideoFallback && recoverTracks(activeId, player.getCurrentTracks())) return;
                             videoHasBeenReady = true;
                         }
                     } else if (state == Player.STATE_ENDED) {
@@ -1158,14 +1263,7 @@ public final class PlaybackService extends MediaSessionService {
                     String activeId = videoId();
                     if (activeId != null && activeVideoItem != null && activeId.equals(activeVideoItem.mediaId)
                             && !escalatingVideoFallback) {
-                        VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlanForUnrenderedTracks(
-                                videoPlan,
-                                hasUnrenderedVideoTrack(tracks),
-                                hasUnrenderedAudioTrack(tracks),
-                                ffmpegAvailable);
-                        if (next != null) {
-                            scheduleVideoFallback(activeId, next);
-                        }
+                        recoverTracks(activeId, tracks);
                     }
                 }
                 @Override public void onPlayerError(PlaybackException error) {
@@ -1174,9 +1272,11 @@ public final class PlaybackService extends MediaSessionService {
                     VideoCompatibility.PlaybackPlan next = VideoCompatibility.nextPlan(
                             videoPlan, error.errorCode, error.getCause(),
                             extractRendererName(error), extractRendererMimeType(error), ffmpegAvailable);
-                    if (next != null) {
-                        scheduleVideoFallback(activeId, next);
-                    }
+                    boolean tryPc = VideoCompatibility.isFormatOrCodecError(error.errorCode)
+                            && (next == null || next.video != videoPlan.video)
+                            && VideoCompatibility.classifyFailure(error.errorCode, error.getCause(),
+                                    extractRendererName(error), extractRendererMimeType(error)) != VideoCompatibility.TrackScope.AUDIO;
+                    recoverVideo(activeId, next, tryPc);
                 }
             });
             mediaSession = new MediaSession.Builder(this, player)
@@ -1286,6 +1386,10 @@ public final class PlaybackService extends MediaSessionService {
     }
 
     private final class ReconnectingLanDataSource implements DataSource {
+        @Nullable private final String playlistPrefix;
+
+        ReconnectingLanDataSource() { this(null); }
+        ReconnectingLanDataSource(@Nullable String playlistPrefix) { this.playlistPrefix = playlistPrefix; }
         private final List<TransferListener> transferListeners = new ArrayList<>();
         private DataSource delegate;
         private LanClient currentClient;
@@ -1313,6 +1417,9 @@ public final class PlaybackService extends MediaSessionService {
             } catch (IOException networkFailure) {
                 close();
                 if (serviceDestroyed || isCancelledFailure(networkFailure)) throw networkFailure;
+                if (playlistPrefix != null && networkFailure.getCause() instanceof SocketTimeoutException) {
+                    throw networkFailure;
+                }
                 lastNetworkFailure = networkFailure;
             }
             // 先驱逐可能已半开假死的空闲长连接，在原地址快速建新连接重试一次，避免无谓等待 UDP 广播超时。
@@ -1355,16 +1462,17 @@ public final class PlaybackService extends MediaSessionService {
                 throw new IOException("无效的局域网媒体协议");
             }
             String path = uri.getEncodedPath();
-            if (!LanClient.validMediaStreamPath(path)) {
+            if (!LanClient.validMediaStreamPath(path) || uri.getEncodedQuery() != null || uri.getEncodedFragment() != null
+                    || (playlistPrefix != null && !path.startsWith(playlistPrefix))) {
                 throw new IOException("无效的局域网媒体路径");
             }
-            Uri rewritten = Uri.parse(client.url(path));
+            Uri rewritten = Uri.parse(client.mediaUrl(path));
             if (rewritten.equals(uri)) return dataSpec;
             return dataSpec.buildUpon().setUri(rewritten).build();
         }
 
         private long openWithClient(LanClient client, DataSpec spec) throws IOException {
-            DataSource next = new OkHttpDataSource.Factory(client.mediaClient())
+            DataSource next = new OkHttpDataSource.Factory(playlistPrefix == null ? client.mediaClient() : client.smoothClient())
                     .setDefaultRequestProperties(Collections.singletonMap("Authorization", "Bearer " + client.token()))
                     .createDataSource();
             for (TransferListener listener : transferListeners) next.addTransferListener(listener);
@@ -1454,6 +1562,7 @@ public final class PlaybackService extends MediaSessionService {
             serviceDestroyed = true;
         }
         handler.removeCallbacks(saveProgress);
+        handler.removeCallbacks(checkVideoFrames);
         cancelPendingVideoFallback();
         clearSleep();
         persistPosition();

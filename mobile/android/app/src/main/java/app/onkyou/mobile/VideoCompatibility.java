@@ -219,21 +219,7 @@ final class VideoCompatibility {
     static String mimeTypeFor(@Nullable String path, @Nullable String extension) {
         String ext = normalizeExtension(extension);
         if (ext.isEmpty()) ext = extractExtension(path);
-        switch (ext) {
-            case ".mp4":
-            case ".m4v":
-                return MimeTypes.VIDEO_MP4;
-            case ".mov":
-                return MimeTypes.VIDEO_QUICK_TIME;
-            case ".mkv":
-                return MimeTypes.VIDEO_MATROSKA;
-            case ".webm":
-                return MimeTypes.VIDEO_WEBM;
-            case ".avi":
-                return MimeTypes.VIDEO_AVI;
-            default:
-                return null;
-        }
+        return VideoFormats.mimeType(ext);
     }
 
     static String describeFailure(int errorCode, @Nullable String errorCodeName, @Nullable String source) {

@@ -68,10 +68,12 @@ final class LanClient {
     private static final Pattern IPV4 = Pattern.compile("(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}");
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|power/(?:status|shutdown|cancel)|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
-    private static final Pattern MEDIA_STREAM_PATH = Pattern.compile("/v1/works/[A-Za-z0-9_-]+/(?:tracks|videos)/[A-Za-z0-9_-]+");
+    private static final Pattern MEDIA_STREAM_PATH = Pattern.compile("/v1/works/[A-Za-z0-9_-]+/"
+            + "(?:tracks/[A-Za-z0-9_-]+|videos/[A-Za-z0-9_-]+(?:/smooth/(?:index\\.m3u8|(?:0|[1-9][0-9]{0,4})\\.ts))?)");
     private final JSONObject pairing;
     private final OkHttpClient client;
     private final OkHttpClient mediaClient;
+    private final OkHttpClient smoothClient;
     private final OkHttpClient noRetryClient;
     private final OkHttpClient powerClient;
     private final String baseUrl;
@@ -130,6 +132,8 @@ final class LanClient {
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(8, TimeUnit.SECONDS)
                 .build();
+        // A cold request may probe for 10s and transcode for another 30s before the first byte.
+        smoothClient = mediaClient.newBuilder().readTimeout(45, TimeUnit.SECONDS).build();
         noRetryClient = client.newBuilder().retryOnConnectionFailure(false).build();
         powerClient = noRetryClient.newBuilder()
                 .connectTimeout(8, TimeUnit.SECONDS)
@@ -162,12 +166,18 @@ final class LanClient {
 
     static boolean validMediaStreamPath(String path) { return path != null && MEDIA_STREAM_PATH.matcher(path).matches(); }
 
+    String mediaUrl(String path) {
+        if (!validMediaStreamPath(path)) throw new IllegalArgumentException("Invalid media path");
+        return baseUrl + path;
+    }
+
     String url(String path) {
         if (!validPath(path)) throw new IllegalArgumentException("Invalid library path");
         return baseUrl + path;
     }
 
     OkHttpClient mediaClient() { return mediaClient; }
+    OkHttpClient smoothClient() { return smoothClient; }
     String token() { return pairing.optString("token", ""); }
     String fingerprint() { return pairing.optString("fingerprint", ""); }
     String deviceId() { return pairing.optString("deviceId", ""); }
