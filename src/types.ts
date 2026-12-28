@@ -335,7 +335,7 @@ export interface LibraryAPI {
   getSubtitle(workId: string, relativePath: string): Promise<SubtitleContent>;
   updateWork(id: string, patch: Partial<Pick<Work, 'favorite' | 'title' | 'rjId' | 'lastPlayedAt'>>): Promise<Work>;
   syncMetadata(id: string, options?: { forceRefresh?: boolean; locale?: ScraperLocale }): Promise<Work>;
-  batchSyncMetadata(): Promise<BatchSyncResult>;
+  batchSyncMetadata(workIds?: string[] | null): Promise<BatchSyncResult>;
   onBatchSyncProgress(callback: (progress: BatchSyncProgress) => void): () => void;
   previewOrganize?(workIds?: string[] | null, options?: { rename?: boolean; folderIcon?: boolean; forceIcon?: boolean }): Promise<OrganizePreviewItem[]>;
   organizeWork?(id: string, options?: { rename?: boolean; folderIcon?: boolean; forceIcon?: boolean }): Promise<OrganizeResult>;

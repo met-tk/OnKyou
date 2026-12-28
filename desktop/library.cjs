@@ -2193,10 +2193,25 @@ class LibraryStore {
     return unique.length === 1 ? { rjId: unique[0], title: local.title, circle: expectedCircle } : null;
   }
 
-  async batchSyncMetadata(onProgress = () => {}) {
+  async batchSyncMetadata(onProgress = () => {}, workIds = null) {
     if (this.batchRunning) throw new Error('批量匹配正在进行。');
+    if (typeof onProgress !== 'function') {
+      if (Array.isArray(onProgress) && workIds == null) workIds = onProgress;
+      onProgress = () => {};
+    }
+    let ids;
+    if (workIds === null || workIds === undefined) {
+      ids = this.state.works.map(work => work.id);
+    } else if (Array.isArray(workIds)) {
+      if (workIds.length === 0) {
+        return { total: 0, matched: 0, skipped: 0, failed: 0, failures: [], duplicateGroups: this._getDuplicateGroupCount() };
+      }
+      const allowedSet = new Set(normalizeWorkIdList(workIds));
+      ids = this.state.works.filter(work => allowedSet.has(work.id.toLowerCase())).map(work => work.id);
+    } else {
+      throw new Error('作品索引无效。');
+    }
     this.batchRunning = true;
-    const ids = this.state.works.map(work => work.id);
     const result = { total: ids.length, matched: 0, skipped: 0, failed: 0, failures: [] };
     const interval = Number.isFinite(this.state.settings.organizer?.scraperSleepIntervalMs)
       ? Math.max(0, Math.min(10000, this.state.settings.organizer.scraperSleepIntervalMs))

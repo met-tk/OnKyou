@@ -284,3 +284,60 @@ test('历史悬空播放列表 ID 可借由 covers 遗留缓存反查唯一 RJ �
   lib = await healedStore.init();
   assert.deepEqual(lib.playlists[0].workIds, [currentWorkId]);
 });
+
+test('batchSyncMetadata 支持按母文件夹 workIds 范围精准批量匹配并校验非法参数', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-scoped-batch-'));
+  t.after(async () => {
+    assert.equal(path.dirname(path.resolve(dir)), path.resolve(os.tmpdir()));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const rootA = path.join(dir, 'rootA');
+  const rootB = path.join(dir, 'rootB');
+  const dataDir = path.join(dir, 'data');
+  await fs.mkdir(path.join(rootA, 'RJ101010'), { recursive: true });
+  await fs.mkdir(path.join(rootB, 'RJ202020'), { recursive: true });
+  await fs.writeFile(path.join(rootA, 'RJ101010', '01.mp3'), 'a');
+  await fs.writeFile(path.join(rootB, 'RJ202020', '01.mp3'), 'b');
+
+  const requestedCodes = [];
+  const fakeFetch = async url => {
+    const u = new URL(url);
+    const code = u.searchParams.get('workno') || u.searchParams.get('product_id') || '';
+    requestedCodes.push(code);
+    return new Response(JSON.stringify([{
+      workno: code,
+      work_name: `作品 ${code}`,
+      maker_name: `社团 ${code}`,
+    }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+
+  const store = new LibraryStore(dataDir, { fetch: fakeFetch });
+  await store.init();
+  await store.saveSettings({ organizer: { scraperSleepIntervalMs: 0 } });
+  await store.addRoot(rootA);
+  await store.addRoot(rootB);
+
+  const works = store.getLibrary().works;
+  const workA = works.find(w => w.rjId === 'RJ101010');
+  const workB = works.find(w => w.rjId === 'RJ202020');
+  assert.ok(workA && workB);
+
+  // 空数组直接返回 0 不发请求
+  const emptyRes = await store.batchSyncMetadata(() => {}, []);
+  assert.equal(emptyRes.total, 0);
+  assert.equal(requestedCodes.length, 0);
+
+  // 非法参数拦截
+  await assert.rejects(store.batchSyncMetadata(() => {}, 'invalid'), /作品索引无效/);
+  await assert.rejects(store.batchSyncMetadata(() => {}, ['not-hex']), /作品索引无效/);
+
+  // 仅匹配 rootA 的作品，不触碰 rootB
+  const scopedRes = await store.batchSyncMetadata(() => {}, [workA.id]);
+  assert.equal(scopedRes.total, 1);
+  assert.equal(scopedRes.matched, 1);
+  assert.deepEqual(requestedCodes, ['RJ101010']);
+
+  const afterWorks = store.getLibrary().works;
+  assert.equal(afterWorks.find(w => w.id === workA.id).metadataStatus, 'synced');
+  assert.equal(afterWorks.find(w => w.id === workB.id).metadataStatus, 'local');
+});

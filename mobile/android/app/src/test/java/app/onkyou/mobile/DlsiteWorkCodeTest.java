@@ -1258,4 +1258,50 @@ public class DlsiteWorkCodeTest {
         assertEquals(2, store.getLibrary().getJSONArray("works").length());
         assertEquals(2, store.getLibrary().getJSONArray("playlists").getJSONObject(0).getJSONArray("workIds").length());
     }
+
+    @Test
+    public void testScopedBatchSyncSkipsSyncedWhenForceFalseAndRefreshesWhenForceTrue() throws Exception {
+        File tmp = Files.createTempDirectory("onkyou-scoped-sync-").toFile();
+        File stateFile = new File(tmp, "state.json");
+        File coverDir = new File(tmp, "covers");
+        File thumbDir = new File(tmp, "thumbs");
+        File cacheFile = new File(tmp, "cache.json");
+
+        JSONObject initial = new JSONObject()
+                .put("revision", 1L)
+                .put("roots", new JSONArray()
+                        .put(new JSONObject().put("id", "r1").put("treeUri", "content://test/r1").put("name", "目录1"))
+                        .put(new JSONObject().put("id", "r2").put("treeUri", "content://test/r2").put("name", "目录2")))
+                .put("playlists", new JSONArray())
+                .put("settings", new JSONObject().put("scraperLocale", "zh_cn").put("scraperSleepIntervalMs", 0))
+                .put("works", new JSONArray()
+                        .put(new JSONObject().put("id", "w1").put("rootId", "r1").put("title", "已同步1").put("rjId", "RJ111111").put("metadataStatus", "synced"))
+                        .put(new JSONObject().put("id", "w2").put("rootId", "r1").put("title", "待同步2").put("rjId", "RJ222222").put("metadataStatus", "local"))
+                        .put(new JSONObject().put("id", "w3").put("rootId", "r2").put("title", "另一目录3").put("rjId", "RJ333333").put("metadataStatus", "local")));
+        writeText(stateFile, initial.toString());
+
+        List<String> requested = new ArrayList<>();
+        OkHttpClient client = new OkHttpClient.Builder().addInterceptor(chain -> {
+            Request req = chain.request();
+            String code = req.url().queryParameter("workno");
+            if (code == null) code = req.url().queryParameter("product_id");
+            requested.add(code);
+            return jsonResponse(req, "[{\"workno\":\"" + code + "\",\"work_name\":\"名称-" + code + "\",\"maker_name\":\"社团\"}]");
+        }).build();
+
+        LocalLibraryStore store = new LocalLibraryStore(stateFile, coverDir, thumbDir, new DlsiteMetadataClient(cacheFile, client));
+
+        // 传入目录 1 的全部作品（含已 synced 的 w1 和 local 的 w2），force=false 仅匹配 w2 且不触碰目录 2 的 w3
+        JSONObject resNonForce = store.batchSyncMetadata(Arrays.asList("w1", "w2"), false, null);
+        assertEquals(1, resNonForce.getInt("total"));
+        assertEquals(1, resNonForce.getInt("synced"));
+        assertEquals(Collections.singletonList("RJ222222"), requested);
+
+        // force=true 时允许强制重新匹配已 synced 的 w1
+        requested.clear();
+        JSONObject resForce = store.batchSyncMetadata(Collections.singletonList("w1"), true, null);
+        assertEquals(1, resForce.getInt("total"));
+        assertEquals(1, resForce.getInt("synced"));
+        assertEquals(Collections.singletonList("RJ111111"), requested);
+    }
 }

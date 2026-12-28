@@ -470,12 +470,12 @@ export default function App() {
       notify('音声库已更新');
     });
   };
-  const batchMatch = () => void run('正在批量匹配 DLsite 资料…', async () => {
+  const batchMatch = (workIds?: string[] | null) => void run('正在批量匹配 DLsite 资料…', async () => {
     if (!api) return;
     setBatchFailures([]);
     setBatchProgress(null);
     try {
-      const result = await api.batchSyncMetadata();
+      const result = await api.batchSyncMetadata(workIds);
       setLibrary(await api.getLibrary());
       const dupes = await refreshDuplicates();
       setBatchFailures(result.failures);
@@ -547,6 +547,11 @@ export default function App() {
   const activeWork = library.works.find(work => work.id === selected);
   const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
   const activeRoot = library.roots.find(root => root.id === activeRootId);
+  const activeRootWorkIds = view === 'root' && activeRootId
+    ? library.works.filter(work => work.rootId === activeRootId).map(work => work.id)
+    : null;
+  const collectionActionIds = view === 'root' ? activeRootWorkIds : null;
+  const collectionActionCount = view === 'root' ? (activeRootWorkIds?.length ?? 0) : library.works.length;
   const rootCounts = new Map<string, number>();
   for (const work of library.works) rootCounts.set(work.rootId, (rootCounts.get(work.rootId) || 0) + 1);
   const indexedPlaylistCount = activePlaylist?.workIds.filter(id => library.works.some(work => work.id === id)).length || 0;
@@ -871,10 +876,10 @@ export default function App() {
               <span>{activePlaylist.workIds.length} 部作品</span>
               <IconButton label="重命名播放列表" onClick={() => setPlaylistDialog({ mode: 'rename', playlistId: activePlaylist.id })}><Pencil size={17} /></IconButton>
               <IconButton label="删除播放列表" onClick={() => setPlaylistDialog({ mode: 'delete', playlistId: activePlaylist.id })}><Trash2 size={17} /></IconButton>
-            </div> : <div className="collection-heading-actions"><span className="collection-total">{filtered.length} 部作品</span>{view === 'all' && <>{api?.getDuplicates && totalDuplicateGroups > 0 && <button type="button" className={`icon-button duplicate-toolbar-btn${activeDuplicateCount > 0 ? ' has-dupes' : ''}`} aria-label={activeDuplicateCount > 0 ? `处理 ${activeDuplicateCount} 组重复作品` : '查看已忽略的重复作品'} title={activeDuplicateCount > 0 ? `处理 ${activeDuplicateCount} 组重复作品` : '查看已忽略的重复作品'} onClick={() => setDuplicateModal({ open: true, focusRjId: null })} disabled={!!busy}><Copy size={16} />{activeDuplicateCount > 0 && <span className="duplicate-count-dot">{activeDuplicateCount}</span>}</button>}<button className="button" onClick={batchMatch} disabled={!api || !!busy || !library.works.length}><RefreshCw size={15} />批量匹配资料</button>{api?.previewOrganize && <IconButton label="整理文件夹与封面" disabled={!api || !!busy || !library.works.length} onClick={() => setOrganizeWorkIds(null)}><FolderSync size={17} /></IconButton>}</>}</div>}
+            </div> : <div className="collection-heading-actions"><span className="collection-total">{filtered.length} 部作品</span>{(view === 'all' || view === 'root') && <>{api?.getDuplicates && totalDuplicateGroups > 0 && <button type="button" className={`icon-button duplicate-toolbar-btn${activeDuplicateCount > 0 ? ' has-dupes' : ''}`} aria-label={activeDuplicateCount > 0 ? `处理 ${activeDuplicateCount} 组重复作品` : '查看已忽略的重复作品'} title={activeDuplicateCount > 0 ? `处理 ${activeDuplicateCount} 组重复作品` : '查看已忽略的重复作品'} onClick={() => setDuplicateModal({ open: true, focusRjId: null })} disabled={!!busy}><Copy size={16} />{activeDuplicateCount > 0 && <span className="duplicate-count-dot">{activeDuplicateCount}</span>}</button>}<button className="button" onClick={() => batchMatch(collectionActionIds)} disabled={!api || !!busy || !collectionActionCount}><RefreshCw size={15} />批量匹配资料</button>{api?.previewOrganize && <IconButton label={view === 'root' ? '整理当前文件夹的作品与封面' : '整理文件夹与封面'} disabled={!api || !!busy || !collectionActionCount} onClick={() => setOrganizeWorkIds(collectionActionIds)}><FolderSync size={17} /></IconButton>}</>}</div>}
           </div>
           {missingPlaylistCount > 0 && !allPlaylistWorksMissing && <p className="playlist-unavailable">音声库中未找到 {missingPlaylistCount} 部作品，列表记录已保留。{checkPlaylistSources}</p>}
-          {view === 'all' && batchFailures.length > 0 && <div className="warning-banner batch-failures"><details><summary>{batchFailures.length} 部作品匹配失败</summary>{batchFailures.map((failure, index) => <p key={index}>{failure}</p>)}</details><IconButton label="关闭匹配失败提示" onClick={() => setBatchFailures([])}><X size={16} /></IconButton></div>}
+          {(view === 'all' || view === 'root') && batchFailures.length > 0 && <div className="warning-banner batch-failures"><details><summary>{batchFailures.length} 部作品匹配失败</summary>{batchFailures.map((failure, index) => <p key={index}>{failure}</p>)}</details><IconButton label="关闭匹配失败提示" onClick={() => setBatchFailures([])}><X size={16} /></IconButton></div>}
           {tagFilter && <div className="active-filters"><span>标签：{tagFilter}</span><button type="button" onClick={() => openPage({ view: 'all', selected: null, playlistId: null })}>清除筛选 <X size={13} /></button></div>}
           {featured && featured.audioCount > 0 && (featured.lastPlayedAt || player.work?.id === featured.id) && view === 'all' && !query && !tagFilter && format === 'all' && <div className="featured"><button className="featured-art" onClick={() => openWork(featured.id)} aria-label={`查看 ${featured.title}`}><Cover work={featured} /></button><div className="featured-copy"><span className="listening-label"><Headphones size={15} />{player.work?.id === featured.id ? '当前播放' : '最近收听'}</span><button className="featured-title" onClick={() => openWork(featured.id)}>{featured.title}</button><p>{featured.circle || '本地作品'} <span>·</span> {featured.audioCount} 条音轨{featured.cvs.length ? ` · ${featured.cvs.join(' / ')}` : ''}</p><div className="featured-actions"><button className="button button-primary" onClick={() => player.work?.id === featured.id ? player.toggle() : void player.start(featured)}>{player.playing && player.work?.id === featured.id ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{player.work?.id === featured.id ? player.playing ? '暂停播放' : '继续收听' : '开始收听'}</button><button className="text-button" onClick={() => openWork(featured.id)}>查看作品 <ChevronRight size={15} /></button></div></div><div className="featured-end"><Disc3 size={108} strokeWidth={.45} /></div></div>}
           <div className="library-controls">
@@ -1002,8 +1007,19 @@ export default function App() {
       stopPlayback={player.stop}
       onClose={() => setOrganizeWorkIds(undefined)}
       onDone={async (idMap, message) => {
-        setLibrary(await api.getLibrary());
+        const nextLibrary = await api.getLibrary();
+        setLibrary(nextLibrary);
         if (selected && idMap[selected]) setSelected(idMap[selected]);
+        if (view === 'root' && activeRootId && idMap[activeRootId]
+          && !nextLibrary.roots.some(r => r.id === activeRootId)
+          && nextLibrary.roots.some(r => r.id === idMap[activeRootId])) {
+          const nextRootId = idMap[activeRootId];
+          setActiveRootId(nextRootId);
+          const currentEntry = historyRef.current[historyIndexRef.current];
+          if (currentEntry && currentEntry.view === 'root' && currentEntry.rootId === activeRootId) {
+            historyRef.current[historyIndexRef.current] = { ...currentEntry, rootId: nextRootId };
+          }
+        }
         if (multiSelect) stopMultiSelect();
         notify(message);
       }}

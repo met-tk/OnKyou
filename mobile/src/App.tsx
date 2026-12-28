@@ -2091,7 +2091,7 @@ function App() {
     }
   };
 
-  const startBatchSync = async (workIds?: string[]) => {
+  const startBatchSync = async (workIds?: string[], force = false) => {
     if (librarySource !== 'local' || batchSyncing) return;
     setBatchSyncing(true);
     setBatchSummary('');
@@ -2100,7 +2100,7 @@ function App() {
     setBatchProgress(null);
     setError('');
     try {
-      const result = await native.localBatchSyncMetadata({ workIds, force: Boolean(workIds?.length) });
+      const result = await native.localBatchSyncMetadata({ workIds, force });
       setLocalLibrary(result.library);
       const openWorkId = activeWorkIdRef.current;
       if (openWorkId) {
@@ -2125,7 +2125,7 @@ function App() {
         const distinctErrors = new Set(failures.map(item => item.error));
         setBatchDetailsOpen(distinctErrors.size > 1);
       }
-      if (workIds?.length) {
+      if (workIds?.length && force) {
         setSelectMode(false);
         setSelectedWorkIds(new Set());
       }
@@ -2429,6 +2429,10 @@ function App() {
     }
     return counts;
   }, [library]);
+
+  const currentRootWorkIds = useMemo(() => (
+    currentRoot ? (library?.works ?? []).filter(item => item.rootId === currentRoot.id).map(item => item.id) : null
+  ), [library, currentRoot]);
 
   const currentPlaylist = useMemo(() => (
     shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !shelf.startsWith(ROOT_SHELF_PREFIX)
@@ -2861,7 +2865,7 @@ function App() {
                   <button type="button" className="icon-chip-btn" aria-label="添加本地文件夹" title="添加本地文件夹" onClick={() => void pickLocalFolder()}>
                     <FolderPlus size={17} />
                   </button>
-                  <button type="button" className={`icon-chip-btn ${batchSyncing ? 'active' : ''}`} aria-label="批量匹配 DLsite 资料" title="批量匹配 DLsite 资料" disabled={batchSyncing || !library?.works.length} onClick={() => void startBatchSync()}>
+                  <button type="button" className={`icon-chip-btn ${batchSyncing ? 'active' : ''}`} aria-label={currentRoot ? '批量匹配当前文件夹 DLsite 资料' : '批量匹配 DLsite 资料'} title={currentRoot ? '批量匹配当前文件夹 DLsite 资料' : '批量匹配 DLsite 资料'} disabled={batchSyncing || !(currentRootWorkIds ? currentRootWorkIds.length : library?.works.length)} onClick={() => void startBatchSync(currentRootWorkIds ?? undefined, false)}>
                     {batchSyncing ? <LoaderCircle size={17} className="spin" /> : <Sparkles size={17} />}
                   </button>
                   <button type="button" className={`icon-chip-btn ${selectMode ? 'active' : ''}`} aria-label={selectMode ? '退出多选' : '多选作品'} title={selectMode ? '退出多选' : '多选作品'} onClick={() => { setSelectMode(v => !v); setSelectedWorkIds(new Set()); }}>
@@ -3788,7 +3792,7 @@ function App() {
           <button type="button" aria-label="批量加入播放列表" title="批量加入播放列表" disabled={selectedWorkIds.size === 0 || busy} onClick={() => { setPlaylistError(''); setPlaylistSheetTarget([...selectedWorkIds]); }}>
             <ListPlus size={19} />
           </button>
-          <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || busy || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds])}>
+          <button type="button" aria-label="批量匹配所选资料" title="批量匹配所选资料" disabled={selectedWorkIds.size === 0 || busy || batchSyncing} onClick={() => void startBatchSync([...selectedWorkIds], true)}>
             <Sparkles size={19} />
           </button>
           {librarySource === 'local' && (

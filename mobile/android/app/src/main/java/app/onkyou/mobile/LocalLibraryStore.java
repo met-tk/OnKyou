@@ -1498,7 +1498,7 @@ final class LocalLibraryStore {
                     if (w == null) continue;
                     String id = w.optString("id");
                     if (filter != null && !filter.contains(id)) continue;
-                    if (filter == null && !forceRefresh && "synced".equals(w.optString("metadataStatus"))) continue;
+                    if (!forceRefresh && "synced".equals(w.optString("metadataStatus"))) continue;
                     targetIds.add(id);
                 }
             }

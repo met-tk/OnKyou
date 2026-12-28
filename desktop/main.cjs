@@ -740,9 +740,9 @@ function startMainProcess() {
     handle('getSubtitle', (id, relative) => library.getSubtitle(id, relative));
     handle('updateWork', notifyDaemonAfter((id, patch) => library.updateWork(id, patch)));
     handle('syncMetadata', notifyDaemonAfter((id, options) => library.syncMetadata(id, null, options)));
-    handle('batchSyncMetadata', notifyDaemonAfter(() => library.batchSyncMetadata(progress => {
+    handle('batchSyncMetadata', notifyDaemonAfter(workIds => library.batchSyncMetadata(progress => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('onkyou:batchSyncProgress', progress);
-    })));
+    }, workIds)));
     handle('previewOrganize', (workIds, options) => library.previewOrganize(workIds, options));
     handle('organizeWork', notifyDaemonAfter((id, options) => library.organizeWork(id, options)));
     handle('batchOrganize', notifyDaemonAfter((workIds, options) => library.batchOrganize(workIds, options, progress => {
