@@ -16,9 +16,14 @@ import android.text.TextUtils;
 import android.util.Rational;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.ArrayAdapter;
+import android.widget.CheckedTextView;
 import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.LinearLayout;
+import android.widget.ListPopupWindow;
+import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -49,6 +54,9 @@ public final class VideoActivity extends Activity {
     private LinearLayout toolbar, errorPanel;
     private TextView title, errorText;
     private ImageButton listen, pip, autoRotate, rotate, retry, smooth;
+    private ListPopupWindow qualityMenu;
+    private boolean loadingQuality;
+    private int qualityRequest;
     private ListenableFuture<MediaController> connection;
     private MediaController controller;
     private String videoId, resumeId;
@@ -109,14 +117,7 @@ public final class VideoActivity extends Activity {
         title.setEllipsize(TextUtils.TruncateAt.END);
         title.setPadding(dp(4), 0, dp(4), 0);
         toolbar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        smooth = addButton(toolbar, R.drawable.ic_video_smooth, "切换到流畅模式", view -> {
-            PlaybackService service = PlaybackService.current();
-            if (service != null && videoId != null && videoId.equals(service.videoId())) {
-                gestures.cancel();
-                service.toggleSmoothVideo(videoId);
-                refresh();
-            }
-        });
+        smooth = addButton(toolbar, R.drawable.ic_video_smooth, "选择画质，当前为原画", view -> requestQualityMenu());
         smooth.setVisibility(View.GONE);
         listen = addButton(toolbar, R.drawable.ic_video_listen, "后台听视频", view -> listenInBackground());
         pip = addButton(toolbar, R.drawable.ic_video_pip, "小窗播放", view -> enterSmallWindow());
@@ -217,6 +218,7 @@ public final class VideoActivity extends Activity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        dismissQualityMenu();
         gestures.cancel();
         setIntent(intent);
         listening = false;
@@ -248,6 +250,7 @@ public final class VideoActivity extends Activity {
     }
 
     @Override protected void onPause() {
+        dismissQualityMenu();
         gestures.cancel();
         super.onPause();
     }
@@ -296,13 +299,15 @@ public final class VideoActivity extends Activity {
         boolean lan = "lan".equals(video.source);
         smooth.setVisibility(lan ? View.VISIBLE : View.GONE);
         if (lan) {
-            boolean active = service != null && service.isSmoothVideo(videoId);
-            if (smooth.isSelected() != active) {
+            VideoQuality quality = service == null ? VideoQuality.ORIGINAL : service.videoQuality(videoId);
+            if (smooth.getTag() != quality) {
+                boolean active = quality != VideoQuality.ORIGINAL;
+                smooth.setTag(quality);
                 smooth.setSelected(active);
                 smooth.setImageResource(active ? R.drawable.ic_video_smooth_on : R.drawable.ic_video_smooth);
-                label(smooth, active ? "流畅模式已开启，切回原画" : "切换到流畅模式");
+                label(smooth, "选择画质，当前为" + quality.label);
             }
-            enable(smooth, service != null && !recovering);
+            enable(smooth, service != null && !recovering && !loadingQuality);
         }
         boolean small = inPip();
         boolean ready = controller.getPlaybackState() == Player.STATE_READY;
@@ -319,6 +324,84 @@ public final class VideoActivity extends Activity {
             retry.setVisibility(View.VISIBLE);
             toolbar.setVisibility(View.VISIBLE);
         }
+    }
+
+    private void requestQualityMenu() {
+        PlaybackService service = PlaybackService.current();
+        String id = videoId;
+        if (service == null || controller == null || id == null || !id.equals(service.videoId()) || loadingQuality) return;
+        gestures.cancel();
+        int request = ++qualityRequest;
+        loadingQuality = true;
+        enable(smooth, false);
+        service.requestVideoQualities(id, options -> {
+            if (request != qualityRequest) return;
+            loadingQuality = false;
+            if (controller == null || isFinishing() || inPip() || !id.equals(videoId)
+                    || service != PlaybackService.current() || !id.equals(service.videoId())) return;
+            refresh();
+            if (options.notice != null) Toast.makeText(this, options.notice, Toast.LENGTH_LONG).show();
+            if (options.qualities.size() <= 1 && service.videoQuality(id) == VideoQuality.ORIGINAL) return;
+            showQualityMenu(service, id, options);
+        });
+    }
+
+    private void showQualityMenu(PlaybackService service, String id, VideoQuality.Options options) {
+        VideoQuality[] entries = options.qualities.toArray(new VideoQuality[0]);
+        VideoQuality current = service.videoQuality(id);
+        ListPopupWindow popup = new ListPopupWindow(this);
+        qualityMenu = popup;
+        popup.setModal(true);
+        popup.setAnchorView(smooth);
+        popup.setDropDownGravity(Gravity.END);
+        popup.setWidth(Math.min(dp(210), getResources().getDisplayMetrics().widthPixels - dp(16)));
+        popup.setInputMethodMode(ListPopupWindow.INPUT_METHOD_NOT_NEEDED);
+        GradientDrawable panel = new GradientDrawable();
+        panel.setColor(0xF2222529);
+        panel.setCornerRadius(dp(14));
+        panel.setStroke(dp(1), 0x26FFFFFF);
+        popup.setBackgroundDrawable(panel);
+        popup.setAdapter(new ArrayAdapter<VideoQuality>(this, android.R.layout.simple_list_item_single_choice, entries) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                CheckedTextView row = (CheckedTextView) super.getView(position, convertView, parent);
+                VideoQuality value = entries[position];
+                row.setText(value.label);
+                row.setTextSize(15);
+                row.setTextColor(current == value ? 0xFF9BE6CB : Color.WHITE);
+                row.setCheckMarkDrawable(current == value ? R.drawable.ic_video_quality_check : 0);
+                row.setPaddingRelative(dp(16), 0, dp(14), 0);
+                row.setMinHeight(dp(48));
+                row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                return row;
+            }
+        });
+        popup.setOnItemClickListener((parent, view, position, rowId) -> {
+            popup.dismiss();
+            if (controller == null || service != PlaybackService.current() || !id.equals(videoId)) return;
+            service.selectVideoQuality(id, entries[position]);
+            refresh();
+        });
+        popup.setOnDismissListener(() -> {
+            if (qualityMenu == popup) qualityMenu = null;
+            playerView.setControllerShowTimeoutMs(4000);
+        });
+        playerView.setControllerShowTimeoutMs(0);
+        if (playerView.getUseController()) playerView.showController();
+        popup.show();
+        ListView list = popup.getListView();
+        if (list != null) {
+            list.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
+            list.setDivider(null);
+            for (int i = 0; i < entries.length; i++) {
+                if (entries[i] == current) list.setItemChecked(i, true);
+            }
+        }
+    }
+
+    private void dismissQualityMenu() {
+        qualityRequest++;
+        loadingQuality = false;
+        if (qualityMenu != null) qualityMenu.dismiss();
     }
 
     private void listenInBackground() {
@@ -356,6 +439,8 @@ public final class VideoActivity extends Activity {
 
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
+        dismissQualityMenu();
+        if (controller != null) refresh();
         if (gestures != null) gestures.cancelActiveGesture();
         updateRotationLabel();
     }

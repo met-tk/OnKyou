@@ -117,6 +117,10 @@ class SyncDaemonClient {
   async request(method, params = {}, timeoutMs = 8000) {
     const meta = await this.readMeta();
     if (!meta) throw offlineError();
+    return this._send(meta, method, params, timeoutMs);
+  }
+
+  _send(meta, method, params, timeoutMs) {
     return new Promise((resolve, reject) => {
       let settled = false;
       const chunks = [];
@@ -180,6 +184,29 @@ class SyncDaemonClient {
     return job;
   }
 
+  async _reuseCurrentDaemon(cancelled) {
+    const meta = await this.readMeta();
+    if (!meta) return false;
+    const ping = await this._send(meta, 'ping', {}, 1500).catch(() => null);
+    if (!ping) return false;
+    if (cancelled() || ping.videoProfiles === true) return true;
+    // Older portable builds can outlive the UI. Only replace the exact legacy
+    // daemon authenticated by this data directory, never a process by PID.
+    if (ping.pid !== meta.pid || !meta.startedAt || ping.startedAt !== meta.startedAt) return true;
+    const status = await this._send(meta, 'getStatus', {}, 5000);
+    if (!status.running || status.pid !== meta.pid || status.powerStatus?.pending || cancelled()) return true;
+    const stopping = await this._send(meta, 'stop', {}, 4000);
+    if (!stopping?.stopping) throw new Error('旧版后台同步服务无法正常退出。');
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const current = await this.readMeta();
+      if (!current) return false;
+      if (current.token !== meta.token) return this.isRunning();
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    throw new Error('旧版后台同步服务退出超时，请稍后重试。');
+  }
+
   ensureRunning({ host } = {}) {
     const targetStopGen = this.stopGeneration;
     return this._enqueueLifecycle(async () => {
@@ -187,7 +214,7 @@ class SyncDaemonClient {
       if (cancelled()) {
         return { running: false, lanStatus: { ...DEFAULT_LAN_STATUS }, lastError: '' };
       }
-      if (await this.isRunning()) {
+      if (await this._reuseCurrentDaemon(cancelled)) {
         if (cancelled()) return { running: false, lanStatus: { ...DEFAULT_LAN_STATUS }, lastError: '' };
         if (host !== undefined) return this.request('start', { host }, 10000);
         return this.request('getStatus', {}, 5000);

@@ -6,8 +6,17 @@ const path = require('node:path');
 
 const SEGMENT_SECONDS = 6;
 const SEGMENT_SAMPLES = SEGMENT_SECONDS * 48000;
-const MAX_SEGMENT_BYTES = 5 * 1024 * 1024;
-const MAX_CACHE_BYTES = 24 * 1024 * 1024;
+// Only these server-defined encoding options may be selected over the network.
+// Video bitrates are in kb/s. Keep the original 720p path and profile for old clients.
+const PRESETS = {
+  '480p':    { width: 854,  height: 480,  fps: 30, level: '3.1', rate: 1000,  threads: 3 },
+  '720p':    { width: 1280, height: 720,  fps: 30, level: '3.1', rate: 2000,  threads: 4 },
+  '1080p':   { width: 1920, height: 1080, fps: 30, level: '4.0', rate: 5000,  threads: 4 },
+  '1080p60': { width: 1920, height: 1080, fps: 60, level: '4.2', rate: 8000,  threads: 5 },
+  '1440p':   { width: 2560, height: 1440, fps: 30, level: '5.0', rate: 10000, threads: 5 },
+  '2160p':   { width: 3840, height: 2160, fps: 30, level: '5.1', rate: 18000, threads: 6 },
+};
+const MAX_CACHE_BYTES = 48 * 1024 * 1024;
 const MAX_JOBS = 2;
 const TOOLS = path.join(__dirname, '..', 'tools', 'ffmpeg');
 // Pass only the already authorised file as a seekable handle. Even a renamed
@@ -81,7 +90,10 @@ function playlist(info) {
   return Buffer.from(lines.join('\n'));
 }
 
-function transcode(executable, file, info, index, signal) {
+function transcode(executable, file, info, index, signal, preset) {
+  const { width, height, fps, rate, level, threads } = PRESETS[preset];
+  // Allow for the VBV burst, audio, and MPEG-TS overhead, with an absolute cap per job.
+  const maxBytes = Math.min(24, Math.max(5, Math.ceil(rate / 800))) * 1024 * 1024;
   const start = index * SEGMENT_SECONDS;
   const seconds = segmentLength(info, index);
   // Transport streams have no seek index. Decode from before the requested
@@ -93,21 +105,21 @@ function transcode(executable, file, info, index, signal) {
   const audio = 'aresample=48000:async=1:first_pts=0,atrim=start_sample=' + samples(start)
     + ':end_sample=' + samples(start + seconds) + ',asetpts=PTS-' + preroll + '/TB';
   const video = 'trim=start=' + preroll + ',setpts=PTS-' + preroll + '/TB,'
-    + "fps=fps='if(between(source_fps,1,30),round(source_fps),30)':start_time=0,"
+    + `fps=fps='if(between(source_fps,1,${fps}),round(source_fps),${fps})':start_time=0,`
     + 'trim=duration=' + seconds.toFixed(6) + ','
-    + "scale=w='min(iw,if(gte(iw,ih),1280,720))':h='min(ih,if(gte(iw,ih),720,1280))'"
+    + `scale=w='min(iw,if(gte(iw,ih),${width},${height}))':h='min(ih,if(gte(iw,ih),${height},${width}))'`
     + ':force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1:flags=fast_bilinear';
-  return runTool(executable, ['-v', 'error', '-nostdin', ...INPUT, '-threads', '4',
+  return runTool(executable, ['-v', 'error', '-nostdin', ...INPUT, '-threads', '4', '-filter_threads', '3',
     '-ss', String(start - preroll), '-t', String(preroll + seconds + 0.1), '-i', 'fd:',
     '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
-    '-vf', video, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'main', '-level:v', '3.1',
-    '-preset', 'veryfast', '-threads:v', '4', '-crf', '23', '-maxrate', '2000k', '-bufsize', '3000k',
-    '-bf', '0', '-g', '60', '-sc_threshold', '0',
+    '-vf', video, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'main', '-level:v', level,
+    '-preset', 'veryfast', '-threads:v', String(threads), '-crf', '23', '-maxrate', rate + 'k', '-bufsize', rate * 1.5 + 'k',
+    '-bf', '0', '-g', String(2 * fps), '-sc_threshold', '0',
     '-af', audio, '-bsf:a', "noise=drop='eq(n,0)'", '-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k',
     // Independent TS muxers restart their packet continuity counters.
     '-output_ts_offset', String(start), '-muxdelay', '0', '-mpegts_flags', '+initial_discontinuity',
     '-f', 'mpegts', 'pipe:1'],
-    file, signal, MAX_SEGMENT_BYTES, 30000);
+    file, signal, maxBytes, 30000);
 }
 
 class VideoTranscoder {
@@ -174,7 +186,16 @@ class VideoTranscoder {
     }
   }
 
-  async render(file, resource, signal) {
+  async capabilities() {
+    try {
+      const tools = await Promise.all([fs.stat(this.ffmpeg), fs.stat(this.ffprobe)]);
+      if (tools.every(tool => tool.isFile() && tool.size > 0)) return { smooth: Object.keys(PRESETS) };
+    } catch { /* The previous package, a partial copy or a missing tool cannot transcode. */ }
+    return { smooth: [], reason: 'tools-unavailable' };
+  }
+
+  async render(file, resource, signal, preset = '720p') {
+    if (!Object.hasOwn(PRESETS, preset)) throw unavailable(404);
     const manifest = resource === 'index.m3u8';
     if (!manifest && !/^(0|[1-9]\d{0,4})\.ts$/.test(resource)) throw unavailable(404);
     const stat = await fs.stat(file);
@@ -183,7 +204,8 @@ class VideoTranscoder {
     if (manifest) return { type: 'application/vnd.apple.mpegurl', body: playlist(info) };
     const index = Number(resource.slice(0, -3));
     if (index >= info.count) throw unavailable(404);
-    const body = await this.get(source + resource, signal, abort => transcode(this.ffmpeg, file, info, index, abort));
+    const body = await this.get(source + preset + '/' + resource, signal,
+      abort => transcode(this.ffmpeg, file, info, index, abort, preset));
     return { type: 'video/mp2t', body };
   }
 }

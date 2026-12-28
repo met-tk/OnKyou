@@ -55,6 +55,7 @@ async function fixture(t, createVideo) {
   }
   const route = name => `/v1/works/${work.id}/videos/${entryId(work.id, name)}/smooth/`;
   const base = route('测试.mp4');
+  assert.equal((await request('/v1/video-capabilities')).status, 401);
   assert.equal((await request(base + 'index.m3u8')).status, 401);
   assert.equal((await request(base + '0.ts')).status, 401);
   const paired = await request('/v1/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -65,8 +66,15 @@ async function fixture(t, createVideo) {
 }
 
 test('流畅播放只允许经配对的设备读取已登记视频，拒绝路径、其他媒体和越界请求', async t => {
-  const { file, base, route, request } = await fixture(t, file => fs.writeFile(file, 'video'));
-  for (const part of ['-1.ts', '0.5.ts', '00.ts', '1.ts%2f..', 'index.m3u8?file=other.mp4', '1.ts?start=2', 'index.mp4']) {
+  const { file, base, route, request, server } = await fixture(t, file => fs.writeFile(file, 'video'));
+  assert.equal((await request('/v1/video-capabilities', { method: 'POST' })).status, 405);
+  assert.equal((await request('/v1/video-capabilities?tool=other')).status, 404);
+  server.videoTranscoder.ffmpeg = path.join(path.dirname(file), 'absent.exe');
+  const capabilities = await request('/v1/video-capabilities');
+  assert.equal(capabilities.status, 200);
+  assert.deepEqual(JSON.parse(capabilities.body), { smooth: [], reason: 'tools-unavailable' });
+  for (const part of ['-1.ts', '0.5.ts', '00.ts', '1.ts%2f..', 'index.m3u8?file=other.mp4', '1.ts?start=2', 'index.mp4',
+    '240p/index.m3u8', 'constructor/1.ts', '__proto__/0.ts', '720p/1.ts?file=bad', '1080p//0.ts', '4K/index.m3u8']) {
     assert.equal((await request(base + part)).status, 404, part);
   }
   assert.equal((await request(route('音频.wav') + 'index.m3u8')).status, 404);
@@ -75,6 +83,37 @@ test('流畅播放只允许经配对的设备读取已登记视频，拒绝路�
   await assert.rejects(broken.render(file, 'index.m3u8', new AbortController().signal), { status: 503 });
   await fs.unlink(file);
   assert.equal((await request(base + 'index.m3u8')).status, 404);
+});
+
+test('协商六种画质，旧路径兼容 720p，分片不串缓存，1080p60 保留高帧率', { skip }, async t => {
+  const { base, request } = await fixture(t, file => command(ffmpeg, [
+    '-f', 'lavfi', '-i', 'testsrc2=size=3840x2160:rate=60:duration=1.2',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '4', file]));
+  const profiles = [
+    ['480p', 854, 480, '30/1', 31], ['720p', 1280, 720, '30/1', 31],
+    ['1080p', 1920, 1080, '30/1', 40], ['1080p60', 1920, 1080, '60/1', 42],
+    ['1440p', 2560, 1440, '30/1', 50], ['2160p', 3840, 2160, '30/1', 51],
+  ];
+  const capabilities = await request('/v1/video-capabilities');
+  assert.equal(capabilities.status, 200);
+  assert.deepEqual(JSON.parse(capabilities.body), { smooth: profiles.map(row => row[0]) });
+  assert.match(capabilities.headers['cache-control'], /no-store/);
+  const legacy = await request(base + '0.ts');
+  assert.equal(legacy.status, 200);
+  for (const [preset, w, h, fps, level] of profiles) {
+    const path = base + preset + '/';
+    const playlist = await request(path + 'index.m3u8');
+    assert.equal(playlist.status, 200);
+    assert.match(playlist.body.toString(), /\n0\.ts\n#EXT-X-ENDLIST/);
+    const part = await request(path + '0.ts');
+    assert.equal(part.status, 200);
+    if (preset === '720p') assert.deepEqual(part.body, legacy.body);
+    const { streams } = JSON.parse(command(ffprobe, ['-show_entries', 'stream=codec_name,width,height,r_frame_rate,level',
+      '-of', 'json', '-i', 'pipe:0'], part.body));
+    const video = streams[0];
+    assert.equal(video.codec_name, 'h264');
+    assert.deepEqual([video.width, video.height, video.r_frame_rate, video.level], [w, h, fps, level], preset);
+  }
 });
 
 test('同一分片共享任务，取消最后一个请求与关闭服务都会中止转码，队列有界', async () => {
@@ -173,6 +212,13 @@ test('无声竖屏视频可跳转，伪装成视频的播放列表不能读取�
   assert.equal(streams[0].width, 720);
   assert.equal(streams[0].height, 1280);
   assert.equal(Number(streams[0].start_time), 6);
+  for (const [profile, width, height] of [['480p', 480, 854], ['1080p60', 900, 1600], ['2160p', 900, 1600]]) {
+    const result = await request(base + profile + '/1.ts');
+    assert.equal(result.status, 200);
+    const { streams: [video] } = JSON.parse(command(ffprobe, ['-show_entries', 'stream=width,height,r_frame_rate',
+      '-of', 'json', '-i', 'pipe:0'], result.body));
+    assert.deepEqual([video.width, video.height, video.r_frame_rate], [width, height, '24/1'], profile);
+  }
   const external = path.join(path.dirname(file), 'other.ts');
   await fs.writeFile(external, tail.body);
   await fs.writeFile(file, '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.5,\n' + external.replaceAll('\\', '/') + '\n#EXT-X-ENDLIST\n');

@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { checkedOutputs } = require('./android-apks.cjs');
 
 const mobile = path.resolve(__dirname, '..');
 const root = path.resolve(mobile, '..');
@@ -35,11 +36,15 @@ const gradle = path.join(android, 'gradlew.bat');
 if (!fs.existsSync(gradle)) throw new Error('Android Gradle wrapper 缺失。');
 const result = spawnSync('cmd.exe', ['/d', '/c', gradle, 'assembleDebug', ...process.argv.slice(2)], { cwd: android, env, stdio: 'inherit', windowsHide: true });
 if (result.error || result.status !== 0) throw result.error || new Error(`Android 构建失败 (${result.status})`);
-const apk = path.join(android, 'app', 'build', 'outputs', 'apk', 'debug', 'app-debug.apk');
+const apkDir = path.join(android, 'app', 'build', 'outputs', 'apk', 'debug');
+const metadata = JSON.parse(fs.readFileSync(path.join(apkDir, 'output-metadata.json'), 'utf8'));
+const apks = checkedOutputs(metadata, version);
 const release = path.join(root, 'release');
-const name = `OnKyou-${version}-android-debug.apk`;
 fs.mkdirSync(release, { recursive: true });
-fs.copyFileSync(apk, path.join(release, name));
-const hash = crypto.createHash('sha256').update(fs.readFileSync(path.join(release, name))).digest('hex');
-fs.writeFileSync(path.join(release, `OnKyou-${version}-android-debug-SHA256.txt`), `${hash}  ${name}\n`);
-console.log(`Android 开发预览包：${path.join(release, name)}`);
+for (const { outputFile, name } of apks) {
+  const file = path.join(release, name);
+  fs.copyFileSync(path.join(apkDir, outputFile), file);
+  const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  fs.writeFileSync(path.join(release, name.replace(/\.apk$/, '-SHA256.txt')), `${hash}  ${name}\n`);
+  console.log(`Android 开发预览包：${file}`);
+}

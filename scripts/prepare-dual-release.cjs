@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { GITHUB_OWNER, GITHUB_REPO, selectBestRelease } = require('../desktop/updater.cjs');
+const { androidApks } = require('../mobile/scripts/android-apks.cjs');
 
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, 'release');
@@ -34,8 +35,10 @@ async function prepare() {
     throw new Error('请核对 Android 版本号和发布说明。');
   }
   const stem = `OnKyou-${version}`;
-  const assets = await Promise.all(['setup-win-x64.exe', 'portable-win-x64.zip', 'android-debug.apk']
-    .map(suffix => describeAsset(`${stem}-${suffix}`)));
+  const assets = await Promise.all([
+    `${stem}-setup-win-x64.exe`, `${stem}-portable-win-x64.zip`,
+    ...androidApks(version).map(apk => apk.name),
+  ].map(describeAsset));
   // Older Windows and Android clients read the combined checksum file.
   const sumsName = `${stem}-SHA256SUMS.txt`;
   const sums = assets.map(asset => `${asset.digest.slice(7)}  ${asset.name}\n`).join('');

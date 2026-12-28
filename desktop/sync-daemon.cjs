@@ -242,7 +242,7 @@ async function main() {
   });
 
   const handleCommand = async (method, params) => {
-    if (method === 'ping') return { pid: process.pid, startedAt };
+    if (method === 'ping') return { pid: process.pid, startedAt, videoProfiles: true };
     await initPromise;
     if (method === 'getStatus') {
       return {

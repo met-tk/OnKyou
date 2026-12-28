@@ -23,6 +23,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -44,6 +46,10 @@ public class AppUpdaterTest {
     private static final String ROOT = "https://github.com/met-tk/OnKyou/releases";
     private static final String HASH = "be469ca95297f4f8afc2320b60b329f9e5f9f443f80bcbb3df13b87b8d4bfb2b";
     private static final String APK = BuildConfig.DEBUG ? "-android-debug.apk" : "-android-release.apk";
+
+    private static String splitApk(String abi) {
+        return APK.replace("-android-", "-android-" + abi + "-");
+    }
 
     private static JSONObject asset(String version, String suffix) throws Exception {
         String name = "OnKyou-" + version + suffix;
@@ -135,6 +141,85 @@ public class AppUpdaterTest {
         assertEquals(sums.getString("browser_download_url"), found.checksumUrl);
         assertNull(AppUpdater.parseSha256Sums(HASH + "  other.apk", found.assetName));
         assertEquals(HASH, AppUpdater.parseSha256Sums(HASH + "  " + found.assetName, found.assetName));
+    }
+
+    @Test public void splitPackagesFollowDeviceOrderRegardlessOfReleaseAssetOrder() throws Exception {
+        String version = "1.0.29";
+        String[] abis = {"x86", "armeabi-v7a", "x86_64", "arm64-v8a"};
+        JSONObject rel = release(version, asset(version, APK).put("digest", "sha256:" + HASH));
+        for (int i = 0; i < abis.length; i++) {
+            rel.getJSONArray("assets").put(asset(version, splitApk(abis[i]))
+                    .put("size", 12345L + i).put("digest", "sha256:" + i + HASH.substring(1)));
+        }
+        JSONArray releases = new JSONArray().put(rel);
+        for (int i = 0; i < abis.length; i++) {
+            AppUpdater.UpdateInfo update = AppUpdater.selectUpdate("1.0.28", releases, true,
+                    new String[]{abis[i], abis[0]});
+            assertEquals("OnKyou-" + version + splitApk(abis[i]), update.assetName);
+            assertEquals(ROOT + "/download/v" + version + "/" + update.assetName, update.assetUrl);
+            assertEquals(12345L + i, update.assetSize);
+            assertEquals(i + HASH.substring(1), update.assetSha256);
+            assertNull(AppUpdater.selectUpdate(version, releases, false, new String[]{abis[i]}));
+        }
+        for (String[] unknown : new String[][]{null, {}, {null, "unknown", "../x86"}}) {
+            assertEquals("OnKyou-" + version + APK,
+                    AppUpdater.selectUpdate("1.0.28", releases, false, unknown).assetName);
+        }
+    }
+
+    @Test public void skipsInvalidAbisAndAcceptsOnlySupportedChannelAndTrustedAssets() throws Exception {
+        String version = "1.0.29";
+        String arm64 = splitApk("arm64-v8a");
+        String arm32 = splitApk("armeabi-v7a");
+        String otherChannel = BuildConfig.DEBUG ? "-android-arm64-v8a-release.apk" : "-android-arm64-v8a-debug.apk";
+        for (JSONObject bad : new JSONObject[]{
+                asset(version, arm64).put("digest", "sha256:invalid"),
+                asset(version, arm64).put("digest", "sha256:" + HASH).put("size", 300_000_000L),
+                asset(version, arm64).put("digest", "sha256:" + HASH).put("state", "starter"),
+                asset(version, arm64).put("digest", "sha256:" + HASH)
+                        .put("browser_download_url", asset(version, arm32).getString("browser_download_url")),
+                asset(version, otherChannel).put("digest", "sha256:" + HASH),
+                asset(version, splitApk("x86_64")).put("digest", "sha256:" + HASH)}) {
+            JSONArray releases = new JSONArray().put(release(version, bad,
+                    asset(version, arm32).put("digest", "sha256:" + HASH)));
+            assertNull(AppUpdater.selectUpdate("1.0.28", releases, false, new String[]{"arm64-v8a"}));
+            assertEquals("OnKyou-" + version + arm32, AppUpdater.selectUpdate("1.0.28", releases, true,
+                    new String[]{"arm64-v8a", "armeabi-v7a"}).assetName);
+        }
+    }
+
+    @Test public void latestCompatibleVersionWinsAndLegacyNamesStillWork() throws Exception {
+        String[] supported = {"arm64-v8a"};
+        for (String fallback : new String[]{APK, "-android.apk"}) {
+            JSONArray releases = new JSONArray()
+                    .put(release("1.0.30", asset("1.0.30", splitApk("x86")).put("digest", "sha256:" + HASH)))
+                    .put(release("1.0.29", asset("1.0.29", fallback).put("digest", "sha256:" + HASH)))
+                    .put(release("1.0.28", asset("1.0.28", splitApk("arm64-v8a")).put("digest", "sha256:" + HASH)));
+            assertEquals("OnKyou-1.0.29" + fallback, AppUpdater.selectUpdate("1.0.27", releases, true, supported).assetName);
+        }
+    }
+
+    @Test public void splitChecksumNamesAndNativeContentsMustMatch() throws Exception {
+        String version = "1.0.29";
+        String name = "OnKyou-" + version + splitApk("arm64-v8a");
+        JSONObject split = asset(version, splitApk("arm64-v8a"));
+        for (String checksum : new String[]{"-SHA256SUMS.txt", splitApk("arm64-v8a").replace(".apk", "-SHA256.txt")}) {
+            JSONObject sums = asset(version, checksum);
+            AppUpdater.UpdateInfo found = AppUpdater.selectUpdate("1.0.28",
+                    new JSONArray().put(release(version, split, sums)), true, new String[]{"arm64-v8a"});
+            assertEquals(name, found.assetName);
+            assertEquals(sums.getString("browser_download_url"), found.checksumUrl);
+            assertNull(AppUpdater.parseSha256Sums(HASH + "  OnKyou-" + version + APK, name));
+            assertEquals(HASH, AppUpdater.parseSha256Sums(HASH + "  " + name, name));
+        }
+        File file = tempFolder.newFile(name);
+        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(file.toPath()))) {
+            zip.putNextEntry(new ZipEntry("lib/arm64-v8a/libavcodec.so"));
+            zip.write(1);
+        }
+        AppUpdater.verifySplitAbi(file, name);
+        assertThrows(SecurityException.class, () -> AppUpdater.verifySplitAbi(file, "OnKyou-" + version + splitApk("x86")));
+        AppUpdater.verifySplitAbi(file, "OnKyou-" + version + APK);
     }
 
     @Test public void rejectsWrongVersionOrChannelUntrustedUrlsAndMissingIntegrityData() throws Exception {
@@ -342,7 +427,22 @@ public class AppUpdaterTest {
                 if ("github.com".equals(host)) return response(req, 502, "").build();
                 if ("bad1.one.example".equals(host)) return response(req, 502, "").build();
                 if ("corrupt.two.example".equals(host)) return bytesResponse(req, 200, corruptPayload);
-                if ("good.three.example".equals(host)) return bytesResponse(req, 200, goodPayload);
+                if ("good.three.example".equals(host)) {
+                    // A winning response cancels unfinished competitors. Wait for the two actual
+                    // failures, including the checksum verification, before allowing it to win.
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (!attempts.contains("github.com")
+                            || !AppUpdater.isCoolingMirror("https://bad1.one.example")
+                            || !AppUpdater.isCoolingMirror("https://corrupt.two.example")) {
+                        if (System.nanoTime() >= deadline) throw new IOException("未记录预期的镜像失败");
+                        try { Thread.sleep(2L); }
+                        catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                            throw new IOException(interrupted);
+                        }
+                    }
+                    return bytesResponse(req, 200, goodPayload);
+                }
                 return response(req, 404, "").build();
             }).build();
 
@@ -363,6 +463,7 @@ public class AppUpdaterTest {
             OkHttpClient healthyClient = new OkHttpClient.Builder().addInterceptor(chain -> {
                 Request req = chain.request();
                 secondOrder.add(req.url().host());
+                if ("github.com".equals(req.url().host())) return response(req, 502, "").build();
                 return bytesResponse(req, 200, goodPayload);
             }).build();
             AppUpdater.UpdateInfo mirrorInfo = testDownloadInfo(goodPayload, sha,

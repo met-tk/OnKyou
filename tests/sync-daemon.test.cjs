@@ -181,6 +181,58 @@ test('独立同步守护进程：启动、只读热刷新、缩略图缓存命�
   assert.deepEqual(await readPersistedDevices(dataDir), []);
 });
 
+test('升级时以原令牌优雅替换旧版同步后台，保留配对和配置，不重复重启新版', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'onkyou-daemon-upgrade-'));
+  const dataDir = path.join(dir, 'data');
+  prepareStorage({ packaged: false, executable: process.execPath, projectRoot: dir, testMode: true, override: dataDir });
+  const library = new LibraryStore(dataDir);
+  await library.init();
+  await library.saveSettings({ backgroundSync: true, lanHost: '127.0.0.1' });
+  const client = new SyncDaemonClient({ dataDir, port: 0, discoveryPort: 0 });
+  t.after(async () => {
+    await client.stop();
+    assert.equal(path.dirname(path.resolve(dir)), path.resolve(os.tmpdir()));
+    assert.ok(path.basename(dir).startsWith('onkyou-daemon-upgrade-'));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  const original = await client.ensureRunning();
+  const pairing = await client.createPairing();
+  const paired = await request(original.lanStatus, '/v1/pair', {
+    method: 'POST', body: { code: pairing.code, deviceName: 'TestPhone' },
+  });
+  const { token } = JSON.parse(paired.body);
+  // Model the response shape of v1.0.28 while retaining real IPC and HTTPS.
+  const send = client._send.bind(client);
+  client._send = async (meta, method, params, timeout) => {
+    const data = await send(meta, method, params, timeout);
+    if (method === 'ping' && data.pid === original.pid) return { pid: data.pid, startedAt: data.startedAt };
+    return data;
+  };
+  const updated = await client.ensureRunning();
+  assert.notEqual(updated.pid, original.pid);
+  assert.equal(updated.preferredHost, '127.0.0.1');
+  assert.equal(updated.lanStatus.fingerprint, original.lanStatus.fingerprint);
+  assert.equal((await request(updated.lanStatus, '/v1/video-capabilities', { token })).status, 200);
+  assert.equal((await client.ensureRunning()).pid, updated.pid);
+});
+
+test('不同实例或仍有关机倒计时的后台不因画质协商而停止', async () => {
+  const client = new SyncDaemonClient({ dataDir: os.tmpdir() });
+  const meta = { pid: 123, startedAt: '2026-01-01T00:00:00.000Z', token: 'a'.repeat(64) };
+  client.readMeta = async () => meta;
+  for (const ping of [{ pid: 124, startedAt: meta.startedAt }, { pid: 123, startedAt: 'other' }, meta]) {
+    const calls = [];
+    client._send = async (bound, method) => {
+      assert.equal(bound, meta);
+      calls.push(method);
+      if (method === 'ping') return ping;
+      return { pid: 123, running: true, powerStatus: { pending: true } };
+    };
+    assert.equal((await client.ensureRunning()).pid, 123);
+    assert.ok(!calls.includes('stop'));
+  }
+});
+
 test('Electron 打包产物或运行时的 ELECTRON_RUN_AS_NODE 能力验证（存在 Electron 时）', async t => {
   const electronPath = require('electron');
   const childEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1' };

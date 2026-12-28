@@ -5,6 +5,7 @@ final class VideoSmoothMode {
     static final int SAMPLE_MS = 2_000;
     private final boolean lan;
     private boolean attempted;
+    private VideoQuality quality = VideoQuality.ORIGINAL;
     private VideoCompatibility.PlaybackPlan directPlan;
     private Object decoder;
     private int lastRendered, lastDropped, slowWindows;
@@ -17,17 +18,29 @@ final class VideoSmoothMode {
     boolean available() { return lan; }
     boolean enabled() { return directPlan != null; }
     boolean canAutoSwitch() { return lan && !attempted; }
+    VideoQuality quality() { return quality; }
+
+    void suppressAutoSwitch() {
+        attempted = true;
+        resetSamples();
+    }
 
     void enter(VideoCompatibility.PlaybackPlan returnTo) {
-        if (!lan || enabled() || returnTo == null) return;
-        attempted = true;
-        directPlan = returnTo;
-        resetSamples();
+        enter(returnTo, VideoQuality.P720);
+    }
+
+    void enter(VideoCompatibility.PlaybackPlan returnTo, VideoQuality target) {
+        if (!lan || returnTo == null || target == VideoQuality.ORIGINAL) return;
+        suppressAutoSwitch();
+        // Switching between two PC qualities must not replace the original decoder plan.
+        if (!enabled()) directPlan = returnTo;
+        quality = target;
     }
 
     VideoCompatibility.PlaybackPlan leave() {
         VideoCompatibility.PlaybackPlan plan = directPlan;
         directPlan = null;
+        quality = VideoQuality.ORIGINAL;
         return plan;
     }
 

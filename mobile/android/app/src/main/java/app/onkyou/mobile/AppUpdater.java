@@ -5,6 +5,7 @@ import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.os.Build;
 import android.system.Os;
 import android.system.OsConstants;
 
@@ -28,6 +29,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -51,6 +53,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 
 import okhttp3.Call;
 import okhttp3.HttpUrl;
@@ -98,6 +102,8 @@ final class AppUpdater {
     private static final long MAX_CHECKSUMS_BYTES = 256L * 1024L;
     private static final long MAX_MIRROR_LIST_BYTES = 64L * 1024L;
     private static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
+    private static final List<String> APK_ABIS = Arrays.asList("arm64-v8a", "armeabi-v7a", "x86_64", "x86");
+    private static final String APK_CHANNEL = BuildConfig.DEBUG ? "-debug" : "-release";
     private static final int MIRROR_CONSENSUS_COUNT = 2;
     private static final int MIRROR_CONCURRENCY = 4;
     private static final int MAX_DYNAMIC_MIRRORS = 12;
@@ -311,6 +317,10 @@ final class AppUpdater {
 
     static void clearRecentFailedMirrors() {
         RECENT_FAILED_MIRRORS.clear();
+    }
+
+    static boolean isCoolingMirror(String base) {
+        return isCoolingMirror(base, monotonicNowMs());
     }
 
     private static long monotonicNowMs() {
@@ -1073,8 +1083,22 @@ final class AppUpdater {
     }
 
     private static UpdateInfo selectUpdate(String currentVersion, JSONArray releases, boolean requireAndroidRelease) {
+        return selectUpdate(currentVersion, releases, requireAndroidRelease, Build.SUPPORTED_ABIS);
+    }
+
+    static UpdateInfo selectUpdate(String currentVersion, JSONArray releases, boolean requireAndroidRelease,
+                                   String[] supportedAbis) {
         int[] current = parseSemver(currentVersion);
         if (current == null) throw new IllegalArgumentException("当前应用版本号格式无效");
+        // Android orders ABIs by device preference. The release's asset order is arbitrary.
+        Set<String> suffixes = new LinkedHashSet<>();
+        if (supportedAbis != null) {
+            for (String abi : supportedAbis) {
+                if (APK_ABIS.contains(abi)) suffixes.add("-android-" + abi + APK_CHANNEL);
+            }
+        }
+        suffixes.add("-android" + APK_CHANNEL); // Universal package recognized by pre-split clients.
+        suffixes.add("-android"); // Legacy channel-independent package.
         int[] bestVersion = null;
         UpdateInfo best = null;
         for (int i = 0; i < releases.length(); i++) {
@@ -1090,27 +1114,26 @@ final class AppUpdater {
 
             // A Windows-only release may be newer. Match this build's Android channel and version.
             String stem = "OnKyou-" + version;
-            String apkStem = stem + "-android" + (BuildConfig.DEBUG ? "-debug" : "-release");
-            JSONObject apk = findAsset(assets, tag, apkStem + ".apk");
-            if (apk == null) {
-                apkStem = stem + "-android";
-                apk = findAsset(assets, tag, apkStem + ".apk");
-            }
-            if (apk == null) continue;
-            long size = apk.optLong("size");
-            if (size < 0 || size > MAX_APK_BYTES) continue;
-            Matcher digest = SHA256_DIGEST.matcher(apk.optString("digest", ""));
-            String sha256 = digest.matches() ? digest.group(1).toLowerCase(Locale.ROOT) : null;
-            JSONObject sums = findAsset(assets, tag, apkStem + "-SHA256.txt");
-            if (sums == null) sums = findAsset(assets, tag, stem + "-SHA256SUMS.txt");
-            if (sha256 == null && sums == null) continue;
+            for (String suffix : suffixes) {
+                String apkStem = stem + suffix;
+                JSONObject apk = findAsset(assets, tag, apkStem + ".apk");
+                if (apk == null) continue;
+                long size = apk.optLong("size");
+                if (size < 0 || size > MAX_APK_BYTES) continue;
+                Matcher digest = SHA256_DIGEST.matcher(apk.optString("digest", ""));
+                String sha256 = digest.matches() ? digest.group(1).toLowerCase(Locale.ROOT) : null;
+                JSONObject sums = findAsset(assets, tag, apkStem + "-SHA256.txt");
+                if (sums == null) sums = findAsset(assets, tag, stem + "-SHA256SUMS.txt");
+                if (sha256 == null && sums == null) continue;
 
-            bestVersion = parsed;
-            best = new UpdateInfo(currentVersion, version, tag, page,
-                    summarizeReleaseNotes(rel.isNull("body") ? "" : rel.optString("body")),
-                    rel.optString("published_at", ""), apk.optString("name"), size,
-                    apk.optString("browser_download_url"),
-                    sums == null ? null : sums.optString("browser_download_url"), sha256);
+                bestVersion = parsed;
+                best = new UpdateInfo(currentVersion, version, tag, page,
+                        summarizeReleaseNotes(rel.isNull("body") ? "" : rel.optString("body")),
+                        rel.optString("published_at", ""), apk.optString("name"), size,
+                        apk.optString("browser_download_url"),
+                        sums == null ? null : sums.optString("browser_download_url"), sha256);
+                break;
+            }
         }
         if (requireAndroidRelease && best == null) throw new IllegalArgumentException("更新清单中缺少可验证的 Android 版本");
         return bestVersion != null && compareSemver(bestVersion, current) > 0 ? best : null;
@@ -1125,6 +1148,23 @@ final class AppUpdater {
                     && url.equals(asset.optString("browser_download_url"))) return asset;
         }
         return null;
+    }
+
+    // A mislabelled build can have a valid published checksum. Check its native payload as well.
+    static void verifySplitAbi(File apk, String name) throws IOException {
+        for (String abi : APK_ABIS) {
+            if (!name.endsWith("-android-" + abi + APK_CHANNEL + ".apk")) continue;
+            try (ZipFile archive = new ZipFile(apk)) {
+                String prefix = "lib/" + abi + "/";
+                Enumeration<? extends ZipEntry> entries = archive.entries();
+                while (entries.hasMoreElements()) {
+                    String entry = entries.nextElement().getName();
+                    if (entry.startsWith(prefix) && entry.endsWith(".so")
+                            && entry.indexOf('/', prefix.length()) < 0) return;
+                }
+            }
+            throw new SecurityException("安装包与标注的处理器架构不匹配，请查看发布页");
+        }
     }
 
     private static final class CandidateSource {
@@ -2033,6 +2073,7 @@ final class AppUpdater {
             File finalFile = downloadVerifiedFile(updatesDir, info, progressCallback, cancelled, activeCall, cancelGroup,
                     effectiveClient, builtInMirrors, mirrorListUrls, policy);
 
+            verifySplitAbi(finalFile, info.assetName);
             PackageManager pm = context.getPackageManager();
             PackageInfo apk = pm.getPackageArchiveInfo(finalFile.getPath(), 0);
             PackageInfo installed = pm.getPackageInfo(context.getPackageName(), 0);

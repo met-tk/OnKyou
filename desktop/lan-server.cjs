@@ -705,7 +705,7 @@ class LanServer {
     json(res, 405, { error: '不支持的播放列表请求。' });
   }
 
-  async handleSmoothVideo(req, res, workId, videoId, resource) {
+  async handleSmoothVideo(req, res, workId, videoId, resource, preset) {
     if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
     const entry = this.getWorkEntryIndex(workId)?.byId.get(videoId);
     if (entry?.type !== 'video' || typeof this.library.prepareMediaStream !== 'function') {
@@ -721,7 +721,7 @@ class LanServer {
     const cancel = () => controller.abort();
     res.once('close', cancel);
     try {
-      const { type, body } = await this.videoTranscoder.render(plan.file, resource, controller.signal);
+      const { type, body } = await this.videoTranscoder.render(plan.file, resource, controller.signal, preset);
       if (res.destroyed) return;
       const headers = { 'Content-Type': type, 'Cache-Control': 'private, no-store',
         'Accept-Ranges': 'bytes', 'X-Content-Type-Options': 'nosniff' };
@@ -813,6 +813,11 @@ class LanServer {
       return;
     }
     if (!['GET', 'HEAD'].includes(req.method)) { json(res, 405, { error: '首版仅支持浏览和收听。' }); return; }
+    if (pathname === '/v1/video-capabilities' && !url.search) {
+      if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
+      json(res, 200, await this.videoTranscoder.capabilities(), { 'Cache-Control': 'private, no-store' });
+      return;
+    }
     if (pathname === '/v1/library') {
       if (req.method !== 'GET') { json(res, 405, { error: '请求方法无效。' }); return; }
       const payload = this.buildLibraryPayload();
@@ -823,8 +828,9 @@ class LanServer {
     }
     if (parts.length < 4 || parts[0] !== 'v1' || parts[1] !== 'works' || !WORK_ID.test(parts[2])) { json(res, 404, { error: '内容不存在。' }); return; }
     const workId = parts[2];
-    if (parts.length === 7 && parts[3] === 'videos' && WORK_ID.test(parts[4]) && parts[5] === 'smooth' && !url.search) {
-      await this.handleSmoothVideo(req, res, workId, parts[4], parts[6]);
+    if ((parts.length === 7 || parts.length === 8) && parts[3] === 'videos' && WORK_ID.test(parts[4])
+        && parts[5] === 'smooth' && !url.search && pathname === '/' + parts.join('/')) {
+      await this.handleSmoothVideo(req, res, workId, parts[4], parts.at(-1), parts.length === 8 ? parts[6] : '720p');
       return;
     }
     if (parts.length === 4 && parts[3] === 'entries') {

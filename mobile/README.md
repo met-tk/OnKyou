@@ -1,6 +1,6 @@
 # 音境 OnKyou（おんきょう）Android 版
 
-[下载 Android 1.0.17 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.17/OnKyou-1.0.17-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
+[下载 Android 1.0.29 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-debug.apk) · [双端完整使用手册](../README.md) · [电脑配对步骤](../README.md#连接电脑)
 
 Android 7.0 及以上可用。手机既能单独管理本地文件，也能通过局域网播放电脑上的收藏。先按音声所在的位置选择入口，之后在「设置」的「音声数据源」中随时切换。
 
@@ -31,12 +31,17 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 - **编辑和匹配**　本地作品详情右上角的铅笔可修改标题、编号、社团、声优、标签和简介，也能从 DLsite 匹配资料。点封面右下角更换图片。在音声库可批量匹配，在「本地音声库」设置资料语言、抓取间隔或清空元数据缓存。
 - **浏览附属文件**　从「音轨与文件夹」选择分支或音轨。带插画的作品有「图片」页，可全屏查看、缩放和滑动切换。点视频打开独立播放器，可切换横竖屏。普通文本预览仅适用于本地库。
 
+## Android 安装包选择
+
+从 1.0.29 开始，应用内更新按照设备报告的处理器架构自动选包。1.0.28 及之前版本更新到 1.0.29 时仍会下载通用包。手动下载可选 [ARM64](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-arm64-v8a-debug.apk)、[ARM32](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-armeabi-v7a-debug.apk)、[x86_64](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-x86_64-debug.apk) 或 [x86](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-x86-debug.apk)。不确定时使用本页顶部的通用包。所有版本都保留软件解码。
+
 ## 视频后台听与小窗播放
 
 打开作品中的本地视频或电脑共享视频，轻点画面可显示或隐藏控件。支持识别 MP4、M4V、MKV、WebM、MOV、AVI、TS、MTS、M2T 和 M2TS，优先使用硬件解码，并保留 FFmpeg / dav1d 软件解码回退。
 
-- **流畅模式**　两端升级到 1.0.28 或更高版本后，播放电脑上的视频时点顶栏仪表盘图标，可在原画与流畅模式之间切换。亮起时，电脑会按需转为最高 720p、30 帧的 H.264 和双声道 AAC。仅传输首个视频和首个音轨，内嵌字幕和多音轨请使用原画。
-- **自动切换**　每次打开默认播放原画。正常倍速下持续明显掉帧，或视频解码失败时，手机会尝试流畅模式。手动切回原画或电脑转码失败后，本次播放不再自动切换。手机本地视频始终在手机上解码。
+- **画质选择**　两端升级到 1.0.29 后，播放电脑视频时点顶栏仪表盘，选择原画或 480p、720p、1080p、1080p 60 帧、1440p、2160p。除 1080p 60 帧外，其他转码档位最高 30 帧。绿色仪表盘表示使用电脑转码。仅传输首个视频和首个音轨，内嵌字幕和多音轨请使用原画。
+- **自动切换**　每次打开先播放原画。持续明显掉帧或视频解码失败时，手机会尝试上次选过的转码档位，默认 720p。手选原画或电脑转码失败后，本次播放不再自动切换。低性能设备可从 480p 或 720p 开始，网络和硬件允许时再调高。手机本地视频始终在手机上解码。
+- **电脑版本**　电脑端 1.0.28 仅支持 720p，更早版本没有转码功能。若电脑升级后仍提示版本过旧，请关闭再开启电脑端的局域网同步。
 
 - **长按倍速**　播放时长按画面可临时切换到 2 倍速，顶部胶囊显示倍速图标与 `2×`。松手或手势被中断后恢复原来的倍速，暂停时长按不会开始播放。
 - **横滑调进度**　在画面上向左滑动后退，向右滑动快进，顶部实时预览方向、偏移秒数与目标时间，松手后跳转。滑过一整屏最多调整 90 秒。
@@ -77,4 +82,4 @@ Android 7.0 及以上可用。手机既能单独管理本地文件，也能通�
 
 在项目根目录运行 `node scripts/setup-android-toolchain.cjs`，使用便携 ZIP 准备项目 `.tools/` 内的 JDK 和 Android 命令行工具。再用项目内 `sdkmanager.bat` 安装 `platforms;android-36`、`build-tools;35.0.0`、`platform-tools` 并接受 SDK 许可证。项目编译目标为 API 36，构建工具采用 [Android Gradle 插件 8.13 的默认版本 35.0.0](https://developer.android.com/build/releases/agp-8-13-0-release-notes)。完成后在 `mobile/` 运行 `npm ci` 与 `npm run android:debug`。构建脚本只使用项目内的 JDK、SDK 与 Gradle 缓存，不修改系统 PATH、注册表或全局安装。
 
-构建完成后，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前版本的文件名为 [OnKyou-1.0.17-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.17/OnKyou-1.0.17-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。
+构建会同时输出通用包和四个架构独立包，APK 和独立的 SHA-256 校验文件会写入 `../release/`。当前通用包的文件名为 [OnKyou-1.0.29-android-debug.apk](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-debug.apk)。Gradle wrapper 和缓存、Java 临时套接字都保存在项目 `.tools/` 内。

@@ -74,6 +74,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 import okhttp3.Response;
 
@@ -575,6 +576,11 @@ public final class PlaybackService extends MediaSessionService {
     private boolean ffmpegAvailable;
     @Nullable private MediaItem activeVideoItem;
     private VideoSmoothMode smooth = new VideoSmoothMode(null);
+    private final ExecutorService qualityIo = Executors.newSingleThreadExecutor();
+    private final List<Consumer<VideoQuality.Options>> qualityRequests = new ArrayList<>();
+    @Nullable private Future<?> qualityProbe;
+    @Nullable private VideoQuality.Options videoOptions;
+    private static final String PREFERRED_QUALITY = "lanVideoQuality";
     private VideoCompatibility.PlaybackPlan videoPlan = VideoCompatibility.PlaybackPlan.INITIAL;
     private boolean videoListening;
     private boolean videoSurfaceAttached;
@@ -633,9 +639,9 @@ public final class PlaybackService extends MediaSessionService {
     private MediaSource createVideoMediaSource(MediaItem item, VideoCompatibility.DemuxStage demux) {
         if (smooth.enabled()) {
             Uri original = item.localConfiguration.uri;
-            Uri playlist = original.buildUpon().appendPath("smooth").appendPath("index.m3u8").build();
+            String prefix = original.getEncodedPath() + smooth.quality().subdirectory();
+            Uri playlist = original.buildUpon().encodedPath(prefix + "index.m3u8").build();
             MediaItem stream = item.buildUpon().setUri(playlist).setMimeType(MimeTypes.APPLICATION_M3U8).build();
-            String prefix = original.getEncodedPath() + "/smooth/";
             DataSource.Factory segments = () -> new ReconnectingLanDataSource(prefix);
             return new HlsMediaSource.Factory(segments)
                     .setLoadErrorHandlingPolicy(new DefaultLoadErrorHandlingPolicy(1) {
@@ -737,11 +743,45 @@ public final class PlaybackService extends MediaSessionService {
 
     private void resetSmoothMode(@Nullable String id) {
         handler.removeCallbacks(checkVideoFrames);
+        if (qualityProbe != null) qualityProbe.cancel(true);
+        qualityProbe = null;
+        qualityRequests.clear();
+        videoOptions = null;
         smooth = new VideoSmoothMode(id);
     }
 
-    boolean isSmoothVideo(String id) {
-        return id != null && id.equals(videoId()) && smooth.enabled();
+    VideoQuality videoQuality(String id) {
+        return id != null && id.equals(videoId()) ? smooth.quality() : VideoQuality.ORIGINAL;
+    }
+
+    // Keep playing the current source while the authenticated PC advertises its supported profiles.
+    void requestVideoQualities(String id, Consumer<VideoQuality.Options> callback) {
+        if (serviceDestroyed || id == null || !id.equals(videoId()) || !smooth.available()) return;
+        if (videoOptions != null) {
+            callback.accept(videoOptions);
+            return;
+        }
+        qualityRequests.add(callback);
+        if (qualityProbe != null) return;
+        VideoSmoothMode session = smooth;
+        qualityProbe = qualityIo.submit(() -> {
+            VideoQuality.Options result;
+            try {
+                result = getLanClient().videoQualities(VideoSource.fromMediaId(id));
+            } catch (Exception failure) {
+                result = new VideoQuality.Options(LanClient.describeFailure(failure));
+            }
+            VideoQuality.Options options = result;
+            handler.post(() -> {
+                if (serviceDestroyed || session != smooth) return;
+                qualityProbe = null;
+                List<Consumer<VideoQuality.Options>> requests = new ArrayList<>(qualityRequests);
+                qualityRequests.clear();
+                if (!id.equals(videoId())) return;
+                if (options.qualities.size() > 1) videoOptions = options;
+                for (Consumer<VideoQuality.Options> request : requests) request.accept(options);
+            });
+        });
     }
 
     boolean videoTrackUnavailable(String id) {
@@ -750,20 +790,62 @@ public final class PlaybackService extends MediaSessionService {
                 && hasUnrenderedVideoTrack(player.getCurrentTracks());
     }
 
-    void toggleSmoothVideo(String id) {
+    void selectVideoQuality(String id, VideoQuality target) {
         if (id == null || !id.equals(videoId()) || !smooth.available() || escalatingVideoFallback
                 || activeVideoItem == null || videoListening) return;
-        if (smooth.enabled()) {
-            scheduleVideoFallback(id, smooth.leave());
-        } else {
-            startSmoothVideo(id, videoPlan);
+        if (target == VideoQuality.ORIGINAL) {
+            smooth.suppressAutoSwitch();
+            updateFrameChecks();
+            if (smooth.enabled()) scheduleVideoFallback(id, smooth.leave());
+        } else if (videoOptions != null && videoOptions.qualities.contains(target)) {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(PREFERRED_QUALITY, target.id).apply();
+            if (smooth.quality() != target) startSmoothVideo(id, videoPlan, target);
         }
     }
 
-    private void startSmoothVideo(String id, VideoCompatibility.PlaybackPlan returnTo) {
-        smooth.enter(returnTo);
+    private void tryAutomaticQuality(String id, @Nullable VideoCompatibility.PlaybackPlan fallback, boolean failed) {
+        smooth.suppressAutoSwitch();
+        long seq = videoFallbackSeq;
+        if (failed) escalatingVideoFallback = true;
+        requestVideoQualities(id, options -> {
+            if (seq != videoFallbackSeq) return;
+            if (failed) escalatingVideoFallback = false;
+            if (!failed && (!videoSurfaceAttached || videoListening || !player.isPlaying()
+                    || player.getPlaybackParameters().speed > 1f)) return;
+            VideoQuality target = options.preferred(
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(PREFERRED_QUALITY, ""));
+            if (target == VideoQuality.ORIGINAL || videoListening) {
+                if (options.notice != null) Toast.makeText(this, options.notice, Toast.LENGTH_LONG).show();
+                // An old PC should never interrupt a working original. Only a failed decoder needs a retry.
+                if (failed) scheduleVideoFallback(id, fallback != null ? fallback : videoPlan);
+                return;
+            }
+            startSmoothVideo(id, fallback != null ? fallback : videoPlan, target);
+        });
+    }
+
+    private void startSmoothVideo(String id, VideoCompatibility.PlaybackPlan returnTo, VideoQuality target) {
+        smooth.enter(returnTo, target);
         scheduleVideoFallback(id, VideoCompatibility.PlaybackPlan.INITIAL);
-        Toast.makeText(this, "切换到流畅模式", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, target.label, Toast.LENGTH_SHORT).show();
+    }
+
+    private static String smoothFailure(@Nullable PlaybackException error) {
+        if (error == null) return "手机无法解码此画质，请选择较低档位";
+        Throwable cause = error;
+        for (int depth = 0; depth < 12 && cause != null; depth++, cause = cause.getCause()) {
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                return VideoQuality.failure(((HttpDataSource.InvalidResponseCodeException) cause).responseCode);
+            }
+            if (cause instanceof SocketTimeoutException) return VideoQuality.failure(504);
+        }
+        if (VideoCompatibility.isDecoderError(error.errorCode)) {
+            return "手机无法解码此画质，请选择较低档位";
+        } else if (VideoCompatibility.isParsingError(error.errorCode)) {
+            return "转码视频解析失败";
+        } else {
+            return VideoQuality.failure(0);
+        }
     }
 
     private void updateFrameChecks() {
@@ -785,7 +867,7 @@ public final class PlaybackService extends MediaSessionService {
             } else {
                 counters.ensureUpdated();
                 if (smooth.sample(counters, counters.renderedOutputBufferCount, counters.droppedBufferCount)) {
-                    startSmoothVideo(activeVideoItem.mediaId, videoPlan);
+                    tryAutomaticQuality(activeVideoItem.mediaId, videoPlan, false);
                     return;
                 }
             }
@@ -794,13 +876,15 @@ public final class PlaybackService extends MediaSessionService {
     };
 
     // Try the PC before CPU-heavy video decoding. Audio-only failures keep the current video decoder.
-    private boolean recoverVideo(String id, @Nullable VideoCompatibility.PlaybackPlan next, boolean videoFailure) {
+    private boolean recoverVideo(String id, @Nullable VideoCompatibility.PlaybackPlan next, boolean videoFailure,
+                                 @Nullable PlaybackException error) {
         if (escalatingVideoFallback) return true;
         if (smooth.enabled()) {
             next = smooth.leave();
-            Toast.makeText(this, "流畅模式不可用，已切回原画", Toast.LENGTH_SHORT).show();
+            videoOptions = null;
+            Toast.makeText(this, smoothFailure(error) + "，已切回原画", Toast.LENGTH_LONG).show();
         } else if (videoFailure && !videoListening && smooth.canAutoSwitch()) {
-            startSmoothVideo(id, next != null ? next : videoPlan);
+            tryAutomaticQuality(id, next, true);
             return true;
         }
         if (next == null) return false;
@@ -813,7 +897,7 @@ public final class PlaybackService extends MediaSessionService {
         boolean audioMissing = hasUnrenderedAudioTrack(tracks);
         if (!videoMissing && !audioMissing) return false;
         boolean retrying = recoverVideo(id, VideoCompatibility.nextPlanForUnrenderedTracks(
-                videoPlan, videoMissing, audioMissing, ffmpegAvailable), videoMissing);
+                videoPlan, videoMissing, audioMissing, ffmpegAvailable), videoMissing, null);
         if (!retrying && videoMissing) player.pause();
         return retrying;
     }
@@ -1276,7 +1360,7 @@ public final class PlaybackService extends MediaSessionService {
                             && (next == null || next.video != videoPlan.video)
                             && VideoCompatibility.classifyFailure(error.errorCode, error.getCause(),
                                     extractRendererName(error), extractRendererMimeType(error)) != VideoCompatibility.TrackScope.AUDIO;
-                    recoverVideo(activeId, next, tryPc);
+                    recoverVideo(activeId, next, tryPc, error);
                 }
             });
             mediaSession = new MediaSession.Builder(this, player)
@@ -1463,7 +1547,8 @@ public final class PlaybackService extends MediaSessionService {
             }
             String path = uri.getEncodedPath();
             if (!LanClient.validMediaStreamPath(path) || uri.getEncodedQuery() != null || uri.getEncodedFragment() != null
-                    || (playlistPrefix != null && !path.startsWith(playlistPrefix))) {
+                    || (playlistPrefix != null && (!path.startsWith(playlistPrefix)
+                            || path.indexOf('/', playlistPrefix.length()) >= 0))) {
                 throw new IOException("无效的局域网媒体路径");
             }
             Uri rewritten = Uri.parse(client.mediaUrl(path));
@@ -1562,7 +1647,8 @@ public final class PlaybackService extends MediaSessionService {
             serviceDestroyed = true;
         }
         handler.removeCallbacks(saveProgress);
-        handler.removeCallbacks(checkVideoFrames);
+        resetSmoothMode(null);
+        qualityIo.shutdownNow();
         cancelPendingVideoFallback();
         clearSleep();
         persistPosition();

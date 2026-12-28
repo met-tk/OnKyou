@@ -69,7 +69,8 @@ final class LanClient {
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
     private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|power/(?:status|shutdown|cancel)|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
     private static final Pattern MEDIA_STREAM_PATH = Pattern.compile("/v1/works/[A-Za-z0-9_-]+/"
-            + "(?:tracks/[A-Za-z0-9_-]+|videos/[A-Za-z0-9_-]+(?:/smooth/(?:index\\.m3u8|(?:0|[1-9][0-9]{0,4})\\.ts))?)");
+            + "(?:tracks/[A-Za-z0-9_-]+|videos/[A-Za-z0-9_-]+(?:/smooth/"
+            + "(?:(?:480p|720p|1080p|1080p60|1440p|2160p)/)?(?:index\\.m3u8|(?:0|[1-9][0-9]{0,4})\\.ts))?)");
     private final JSONObject pairing;
     private final OkHttpClient client;
     private final OkHttpClient mediaClient;
@@ -169,6 +170,24 @@ final class LanClient {
     String mediaUrl(String path) {
         if (!validMediaStreamPath(path)) throw new IllegalArgumentException("Invalid media path");
         return baseUrl + path;
+    }
+
+    VideoQuality.Options videoQualities(VideoSource video) throws Exception {
+        if (video == null || !"lan".equals(video.source)) throw new IllegalArgumentException("Invalid LAN video");
+        Request.Builder request = new Request.Builder().header("Authorization", "Bearer " + token());
+        try (Response response = mediaClient.newCall(request.url(baseUrl + "/v1/video-capabilities").build()).execute()) {
+            if (response.isSuccessful()) {
+                return VideoQuality.Options.parse(new JSONObject(response.peekBody(4096).string()));
+            }
+            if (response.code() != 404) return new VideoQuality.Options(VideoQuality.failure(response.code()));
+        }
+        // 1.0.28 supported one HLS rendition but did not advertise capabilities. Probe just the
+        // playlist, leaving the player's original stream untouched on older or unavailable PCs.
+        String path = "/v1/works/" + video.workId + "/videos/" + video.entryId + "/smooth/index.m3u8";
+        try (Response response = client.newCall(request.url(mediaUrl(path)).build()).execute()) {
+            return VideoQuality.Options.legacy(response.code(),
+                    response.isSuccessful() && response.peekBody(7).string().equals("#EXTM3U"));
+        }
     }
 
     String url(String path) {

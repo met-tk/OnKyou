@@ -33,17 +33,17 @@
 
 ![Windows 音声库。左侧是最近收听、收藏和播放列表，右侧是当前作品与封面墙，底部是播放器](docs/screenshots/v1.0.2/desktop-library.png)
 
-> 本页下载链接指向 [1.0.17 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.17)。页面中的示例截图来自 1.0.2，图中的作品、封面和台词均为示例。
+> 本页下载链接指向 [1.0.29 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.29)。页面中的示例截图来自 1.0.2，图中的作品、封面和台词均为示例。
 
 ## 下载与安装
 
 | 选哪个版本 | 适合的场景 | 第一次打开 |
 | --- | --- | --- |
-| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.17/OnKyou-1.0.17-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
-| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.17/OnKyou-1.0.17-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
-| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.17/OnKyou-1.0.17-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
+| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
+| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
+| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
 
-电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.17/OnKyou-1.0.17-SHA256SUMS.txt) 核对三个下载文件。Android 包使用开发签名。
+电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.29/OnKyou-1.0.29-SHA256SUMS.txt) 核对七个安装包。Android 包使用开发签名。上表为通用包，也可按设备选择[较小的分架构包](mobile/README.md#android-安装包选择)。
 
 **第一次在电脑上收听**，点右上角「添加文件夹」，选中存放作品的目录。扫描完成后，点一张封面，再点一条音轨就可以听。没有作品编号、联网资料或字幕也能播放本地文件。
 
@@ -233,7 +233,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 - **跨应用歌词**　点播放器底部的字幕图标，首次按系统提示允许显示在其他应用上层。悬浮歌词支持双源字幕、上下句跳转、字号和配色。锁定后触摸会穿透，从通知栏或音境设置中解锁。
 - **后台收听**　若切换应用或锁屏后经常中断，可在「设置」的「播放」下检查「后台持续运行保护」，按需申请电池优化豁免。
 - **附图与视频**　从作品的「图片」页打开插画，滑动切换，放大查看。Android 视频优先硬解，支持 FFmpeg / dav1d 软件解码回退。双击画面左、中、右区域可后退 10 秒、播放或暂停、快进 10 秒。长按临时两倍速，横滑调整进度。
-- **局域网流畅模式**　电脑与手机都升级至 1.0.28 或更高版本后，播放电脑上的视频时，点顶栏仪表盘图标即可切换。默认播放原画，持续明显掉帧或视频解码失败时会尝试由电脑按需转为最高 720p、30 帧的 H.264 和双声道 AAC。原文件保持不变。[查看操作和限制](mobile/README.md#视频后台听与小窗播放)
+- **局域网画质**　两端升级至 1.0.29 后，点手机播放器顶栏的仪表盘，可选择原画或从 480p 到 2160p 的六档电脑转码画质，含 1080p 60 帧。默认播放原画，持续掉帧或视频解码失败时会尝试所选转码档位。原文件保持不变。[查看操作和限制](mobile/README.md#视频后台听与小窗播放)
 - **临时倍速、进度与亮度音量**　播放时长按画面以 2 倍速播放，松手恢复原倍速；左右横滑预览偏移秒数与目标时间，松手后跳转；左侧上下滑调节画面亮度，右侧上下滑调节媒体音量。
 - **后台听与小窗播放**　播放手机视频或电脑共享视频时，轻点画面，点耳机图标即可收起画面继续听，点小窗图标可边看边使用其他应用。点底部迷你播放条的片名可回到视频。[查看操作与设备要求](mobile/README.md#视频后台听与小窗播放)
 
@@ -314,7 +314,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 ### 旧版下载后退出，没有自动重启
 
-先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.17)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
+先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.29)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
 
 - **安装版**　退出音境，直接运行新版安装程序覆盖安装。同版本可用于修复，旧版本不能覆盖新版本。**不要先卸载**，卸载会清除本机的收藏、播放进度和设置。
 - **便携版**　退出旧版，备份 `data`，把新版 ZIP 解压到新的空目录，再把备份的 `data` 放到新 `OnKyou.exe` 旁。使用 0.17.0 或更早版本时，请先移出程序目录中的个人文件，旧版更新器可能清除同目录的其他文件。
@@ -405,7 +405,7 @@ Windows x64 的 `npm test` 会编译并运行专注模式的离线测试。要�
 
 脚本先在 `release` 内暂存完整文件，再发布成品。所有清理操作限制在脚本明确创建的路径；如果现有便携目录含有 `data`，会停止覆盖，需先把整个旧便携目录移到 `release` 以外保存。`--check` 只检查脚本输出边界、入口、文档与许可证，不执行打包，也不代表应用已通过运行测试。
 
-双端同版发布时，先统一两端版本号并递增 Android 的 `versionCode`，更新 `CHANGELOG.md`。运行 `npm run test:updates` 检查双端界面。分别执行 `npm run package:all` 和 `npm --prefix mobile run android:debug` 后，运行 `npm run release:prepare`。将命令列出的五个附件一起上传到同一个正式 Release，包括三个程序包、合并的 SHA-256 校验文件和 `OnKyou-updates.json`。最后一项供 GitHub API 限流或无法连接时使用，客户端仍按当前平台筛选并校验安装包。更换任何程序包后都需要重新生成清单。
+双端同版发布时，先统一两端版本号并递增 Android 的 `versionCode`，更新 `CHANGELOG.md`。运行 `npm run test:updates` 检查双端界面。分别执行 `npm run package:all` 和 `npm --prefix mobile run android:debug` 后，运行 `npm run release:prepare`。将命令列出的九个附件一起上传到同一个正式 Release，包括两个 Windows 包、四个独立架构 APK、兼容旧版更新器的通用 APK、合并的 SHA-256 校验文件和 `OnKyou-updates.json`。最后一项供 GitHub API 限流或无法连接时使用。更换任何程序包后都需要重新生成清单。
 
 发布手动下载的测试版本时，使用 `npm run release:prepare -- --prerelease`，同时将 GitHub Release 标记为预发布。正式版客户端会跳过预发布版本。
 
