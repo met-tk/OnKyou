@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, Eye, EyeOff, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCcw, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, Eye, EyeOff, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Mic, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCcw, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Tag, Tags, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
 import type { BackgroundSyncStatus, DeleteWorksMode, DesktopLyricsCommand, DesktopLyricsCompactContext, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
 import { defaultDesktopLyrics, emptyLibrary, formatIpcError } from './defaults';
 import AudioFocusButton from './AudioFocusButton';
@@ -15,7 +15,19 @@ import DuplicateModal from './DuplicateModal';
 import UpdateDialog, { UpdateSettings } from './UpdateDialog';
 import { isUpdating, updateError } from '../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../shared/recentSearches';
-import { scoreWorkSearch, tokenizeSearchQuery } from '../shared/search';
+import {
+  collectSearchFacets,
+  EMPTY_STRUCTURED_FILTER,
+  filterFacetItems,
+  hasFacetValue,
+  hasStructuredFilter,
+  matchesStructuredFilter,
+  sameStructuredFilter,
+  scoreWorkSearch,
+  toggleFacetValue,
+  tokenizeSearchQuery,
+  type StructuredSearchFilter,
+} from '../shared/search';
 import { compareReleaseDate, compareWorkCode } from '../shared/sort';
 import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../shared/copyText';
 import SelectMenu from './SelectMenu';
@@ -25,7 +37,7 @@ import { timeLabel, usePlayer, type Player } from './usePlayer';
 import { version } from '../package.json';
 
 type View = 'all' | 'recent' | 'favorites' | 'playlist' | 'root' | 'sources' | 'mobile' | 'settings';
-type Page = { view: View; selected: string | null; playlistId: string | null; rootId?: string | null; tag?: string | null };
+type Page = { view: View; selected: string | null; playlistId: string | null; rootId?: string | null; tags?: string[]; cvs?: string[] };
 type DetailView = { tab: 'audio' | 'video' | 'files' | 'images' | 'about' | 'subtitles'; folder?: string | null };
 type PlaylistDialogState = { mode: 'pick' | 'create' | 'rename' | 'delete'; workId?: string; workIds?: string[]; playlistId?: string };
 const sizeLabel = (bytes: number) => bytes < 1024 ** 2 ? `${(bytes / 1024).toFixed(0)} KB` : `${(bytes / 1024 ** 2).toFixed(1)} MB`;
@@ -153,7 +165,7 @@ export default function App() {
   const [library, setLibrary] = useState<Library>(emptyLibrary), [loading, setLoading] = useState(true);
   const [view, setView] = useState<View>('all'), [selected, setSelected] = useState<string | null>(null), [playlistId, setPlaylistId] = useState<string | null>(null), [activeRootId, setActiveRootId] = useState<string | null>(null);
   const [playlistDialog, setPlaylistDialog] = useState<PlaylistDialogState | null>(null);
-  const [query, setQuery] = useState(''), [format, setFormat] = useState('all'), [sort, setSort] = useState('added'), [layout, setLayout] = useState('grid'), [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [query, setQuery] = useState(''), [format, setFormat] = useState('all'), [sort, setSort] = useState('added'), [layout, setLayout] = useState('grid'), [appliedFilter, setAppliedFilter] = useState<StructuredSearchFilter>(EMPTY_STRUCTURED_FILTER);
   const [batchFailures, setBatchFailures] = useState<string[]>([]);
   const [batchProgress, setBatchProgress] = useState<{ processed: number; total: number } | null>(null);
   const [multiSelect, setMultiSelect] = useState(false), [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -177,6 +189,8 @@ export default function App() {
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
   const [desktopLyrics, setDesktopLyrics] = useState<DesktopLyricsSettings>(defaultDesktopLyrics);
   const [searchOpen, setSearchOpen] = useState(false), [searchActiveIndex, setSearchActiveIndex] = useState(-1);
+  const [searchPanelMode, setSearchPanelMode] = useState<'history' | 'facets'>('history');
+  const [draftFilter, setDraftFilter] = useState<StructuredSearchFilter>(EMPTY_STRUCTURED_FILTER);
   const searchWrapRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null), toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const zoomSaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), zoomHudTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -315,13 +329,28 @@ export default function App() {
   }, [view, refreshBgSync]);
   const updateWork = useCallback((work: Work) => setLibrary(current => ({ ...current, works: current.works.map(w => w.id === work.id ? work : w) })), []);
   const player = usePlayer(api, updateWork, notify);
-  const applyPage = useCallback((page: Page) => { setView(page.view); setSelected(page.selected); setPlaylistId(page.playlistId); setActiveRootId(page.rootId || null); setTagFilter(page.tag || null); setDetailView(null); setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set()); }, []);
+  const applyPage = useCallback((page: Page) => {
+    const nextFilter: StructuredSearchFilter = { tags: [...(page.tags ?? [])], cvs: [...(page.cvs ?? [])] };
+    setView(page.view); setSelected(page.selected); setPlaylistId(page.playlistId); setActiveRootId(page.rootId || null);
+    setAppliedFilter(nextFilter); setDraftFilter(nextFilter);
+    setSearchOpen(false); setSearchPanelMode('history'); setSearchActiveIndex(-1);
+    setDetailView(null); setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set());
+  }, []);
   const openPage = useCallback((page: Page) => {
     const current = historyRef.current[historyIndexRef.current];
-    if (current.view === page.view && current.selected === page.selected && current.playlistId === page.playlistId && (current.rootId || null) === (page.rootId || null) && (current.tag || null) === (page.tag || null)) return;
-    historyRef.current = [...historyRef.current.slice(0, historyIndexRef.current + 1), page];
+    const currentFilter: StructuredSearchFilter = { tags: current.tags ?? [], cvs: current.cvs ?? [] };
+    const nextFilter: StructuredSearchFilter = { tags: [...(page.tags ?? [])], cvs: [...(page.cvs ?? [])] };
+    if (
+      current.view === page.view
+      && current.selected === page.selected
+      && current.playlistId === page.playlistId
+      && (current.rootId || null) === (page.rootId || null)
+      && sameStructuredFilter(currentFilter, nextFilter)
+    ) return;
+    const normalizedPage: Page = { ...page, tags: nextFilter.tags, cvs: nextFilter.cvs };
+    historyRef.current = [...historyRef.current.slice(0, historyIndexRef.current + 1), normalizedPage];
     historyIndexRef.current = historyRef.current.length - 1;
-    applyPage(page);
+    applyPage(normalizedPage);
   }, [applyPage]);
   const goHistory = useCallback((direction: 'back' | 'forward') => {
     const next = historyIndexRef.current + (direction === 'back' ? -1 : 1);
@@ -435,9 +464,25 @@ export default function App() {
       const tag = target.tagName;
       if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) { event.preventDefault(); goHistory(event.key === 'ArrowLeft' ? 'back' : 'forward'); }
       if (event.key === 'BrowserBack' || event.key === 'BrowserForward') { event.preventDefault(); if (!modalOpen) goSideHistory(event.key === 'BrowserBack' ? 'back' : 'forward'); }
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') { event.preventDefault(); openPage({ view: 'all', selected: null, playlistId: null }); setSearchOpen(true); searchRef.current?.focus(); }
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        if (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view)) {
+          openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tags: appliedFilter.tags, cvs: appliedFilter.cvs });
+        }
+        setDraftFilter({ tags: [...appliedFilter.tags], cvs: [...appliedFilter.cvs] });
+        setSearchOpen(true);
+        searchRef.current?.focus();
+      }
       if ((event.ctrlKey || event.metaKey) && !event.altKey && (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') && inLibraryCollection) { event.preventDefault(); applyLibraryZoom(1); }
       if (event.key === 'Escape') {
+        if (searchOpen) {
+          setSearchOpen(false);
+          setSearchActiveIndex(-1);
+          setSearchPanelMode('history');
+          setDraftFilter({ tags: [...appliedFilter.tags], cvs: [...appliedFilter.cvs] });
+          searchRef.current?.blur();
+          return;
+        }
         if (detailView?.tab === 'subtitles' && !queueOpen && !sleepOpen) setDetailView(null);
         setQueueOpen(false); setSleepOpen(false); setMultiSelect(false); setSelectedIds(new Set());
       }
@@ -452,7 +497,7 @@ export default function App() {
       player.seekBy(shortcut.seconds);
     };
     window.addEventListener('keydown', keydown); return () => window.removeEventListener('keydown', keydown);
-  }, [player.toggle, player.seekBy, player.duration, goHistory, goSideHistory, openPage, modalOpen, detailView, queueOpen, sleepOpen, inLibraryCollection, applyLibraryZoom]);
+  }, [player.toggle, player.seekBy, player.duration, goHistory, goSideHistory, openPage, modalOpen, detailView, queueOpen, sleepOpen, inLibraryCollection, applyLibraryZoom, searchOpen, selected, view, appliedFilter]);
   const run = async (label: string, action: () => Promise<unknown>) => {
     if (busy) return; setBusy(label);
     try { await action(); } catch (error) { notify(error instanceof Error ? error.message : String(error)); } finally { setBusy(''); }
@@ -508,6 +553,19 @@ export default function App() {
   };
   const recentSearches = sanitizeRecentSearches(library.settings.recentSearches);
   const searchSuggestions = filterRecentSearches(recentSearches, query);
+  const facetCatalog = useMemo(() => collectSearchFacets(library.works), [library.works]);
+  const hasFacets = facetCatalog.tags.length > 0 || facetCatalog.cvs.length > 0;
+  const visibleTagFacets = useMemo(
+    () => filterFacetItems(facetCatalog.tags, query, draftFilter.tags),
+    [facetCatalog.tags, query, draftFilter.tags],
+  );
+  const visibleCvFacets = useMemo(
+    () => filterFacetItems(facetCatalog.cvs, query, draftFilter.cvs),
+    [facetCatalog.cvs, query, draftFilter.cvs],
+  );
+  const appliedCount = appliedFilter.tags.length + appliedFilter.cvs.length;
+  const draftCount = draftFilter.tags.length + draftFilter.cvs.length;
+  const showSearchMenu = searchOpen && (searchSuggestions.length > 0 || hasFacets || appliedCount > 0 || draftCount > 0);
   const saveRecentSearches = useCallback((next: string[]) => {
     setLibrary(current => ({ ...current, settings: { ...current.settings, recentSearches: next } }));
     void api?.saveSettings({ recentSearches: next }).catch(() => {});
@@ -519,31 +577,104 @@ export default function App() {
     if (current[0] === trimmed) return;
     saveRecentSearches(pushRecentSearch(current, trimmed));
   }, [library.settings.recentSearches, saveRecentSearches]);
+  const closeSearchMenu = useCallback(() => {
+    setSearchOpen(false);
+    setSearchActiveIndex(-1);
+    setSearchPanelMode('history');
+    setDraftFilter({ tags: [...appliedFilter.tags], cvs: [...appliedFilter.cvs] });
+    searchRef.current?.blur();
+  }, [appliedFilter]);
+  const openFacetsPanel = () => {
+    if (!searchOpen) setDraftFilter({ tags: [...appliedFilter.tags], cvs: [...appliedFilter.cvs] });
+    setSearchPanelMode('facets');
+    setSearchActiveIndex(-1);
+    setSearchOpen(true);
+  };
+  const toggleFacetsPanel = () => {
+    if (searchPanelMode === 'facets') {
+      setSearchPanelMode('history');
+      setSearchActiveIndex(-1);
+    } else {
+      openFacetsPanel();
+    }
+  };
+  const toggleDraftFacet = (kind: 'tag' | 'cv', value: string) => {
+    setDraftFilter(current => (
+      kind === 'tag'
+        ? { ...current, tags: toggleFacetValue(current.tags, value) }
+        : { ...current, cvs: toggleFacetValue(current.cvs, value) }
+    ));
+  };
+  const clearDraftFilter = () => setDraftFilter(EMPTY_STRUCTURED_FILTER);
+  const collectionTargetView = () => (['all', 'favorites', 'recent', 'playlist', 'root'].includes(view) ? view : 'all') as View;
+  const commitFacetSearch = () => {
+    if (query.trim()) recordRecentSearch(query);
+    const targetView = collectionTargetView();
+    openPage({
+      view: targetView,
+      selected: null,
+      playlistId: targetView === 'playlist' ? playlistId : null,
+      rootId: targetView === 'root' ? activeRootId : null,
+      tags: [...draftFilter.tags],
+      cvs: [...draftFilter.cvs],
+    });
+    setSearchOpen(false);
+    setSearchPanelMode('history');
+    setSearchActiveIndex(-1);
+  };
+  const removeAppliedFacet = (kind: 'tag' | 'cv', value: string) => {
+    const targetView = collectionTargetView();
+    const nextFilter: StructuredSearchFilter = kind === 'tag'
+      ? { tags: toggleFacetValue(appliedFilter.tags, value), cvs: [...appliedFilter.cvs] }
+      : { tags: [...appliedFilter.tags], cvs: toggleFacetValue(appliedFilter.cvs, value) };
+    openPage({
+      view: targetView,
+      selected: null,
+      playlistId: targetView === 'playlist' ? playlistId : null,
+      rootId: targetView === 'root' ? activeRootId : null,
+      tags: nextFilter.tags,
+      cvs: nextFilter.cvs,
+    });
+  };
+  const clearAppliedFilter = () => {
+    const targetView = collectionTargetView();
+    openPage({
+      view: targetView,
+      selected: null,
+      playlistId: targetView === 'playlist' ? playlistId : null,
+      rootId: targetView === 'root' ? activeRootId : null,
+      tags: [],
+      cvs: [],
+    });
+  };
   const applyRecentSearch = (term: string) => {
     setQuery(term);
     recordRecentSearch(term);
     setSearchOpen(false);
+    setSearchPanelMode('history');
     setSearchActiveIndex(-1);
-    if (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null, rootId: null });
+    if (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view)) {
+      openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tags: appliedFilter.tags, cvs: appliedFilter.cvs });
+    }
   };
   useEffect(() => {
     if (!searchOpen) return;
     const onPointerDown = (event: MouseEvent) => {
       if (searchWrapRef.current && !searchWrapRef.current.contains(event.target as Node)) {
-        setSearchOpen(false);
-        setSearchActiveIndex(-1);
+        closeSearchMenu();
       }
     };
     window.addEventListener('mousedown', onPointerDown);
     return () => window.removeEventListener('mousedown', onPointerDown);
-  }, [searchOpen]);
+  }, [searchOpen, closeSearchMenu]);
   const navigate = (nextView: View, nextPlaylistId: string | null = null, nextRootId: string | null = null) => { openPage({ view: nextView, selected: null, playlistId: nextPlaylistId, rootId: nextRootId }); setQuery(''); setFormat('all'); setSort(nextView === 'playlist' ? 'playlist' : nextView === 'recent' ? 'recent' : 'added'); };
   const openWork = (workId: string) => {
     if (query.trim()) recordRecentSearch(query);
     setSearchOpen(false);
-    openPage({ view, selected: workId, playlistId, rootId: activeRootId, tag: tagFilter });
+    setSearchPanelMode('history');
+    openPage({ view, selected: workId, playlistId, rootId: activeRootId, tags: appliedFilter.tags, cvs: appliedFilter.cvs });
   };
-  const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tag }); };
+  const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tags: [tag], cvs: [] }); };
   const activeWork = library.works.find(work => work.id === selected);
   const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
   const activeRoot = library.roots.find(root => root.id === activeRootId);
@@ -575,7 +706,7 @@ export default function App() {
     if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return acc;
     if (view === 'root' && work.rootId !== activeRootId) return acc;
     if (format !== 'all' && !work.formats.includes(format)) return acc;
-    if (tagFilter && !work.tags.includes(tagFilter)) return acc;
+    if (!matchesStructuredFilter(work, appliedFilter)) return acc;
     if (searchTokens.length > 0) {
       const score = scoreWorkSearch(work, searchTokens);
       if (score === 0) return acc;
@@ -586,7 +717,7 @@ export default function App() {
     return acc;
   }, []).sort((a, b) => (searchTokens.length > 0 ? b.score - a.score : 0) || compareWorks(a.work, b.work)).map(item => item.work);
   const selectedWorks = library.works.filter(work => selectedIds.has(work.id));
-  useEffect(() => { setSelectedIds(new Set()); setDeleteWorksOpen(false); }, [view, playlistId, activeRootId, tagFilter, query, format]);
+  useEffect(() => { setSelectedIds(new Set()); setDeleteWorksOpen(false); }, [view, playlistId, activeRootId, appliedFilter, query, format]);
   useEffect(() => { if (!multiSelect || !selectedIds.size) setDeleteWorksOpen(false); }, [multiSelect, selectedIds.size]);
   const currentWork = library.works.find(work => work.id === player.work?.id) || player.work;
   const currentTrack = player.queue[player.index] || null;
@@ -842,15 +973,17 @@ export default function App() {
       </div>
     </aside>
     <main className="main">
-      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : view === 'root' ? activeRoot?.name || '本地文件夹' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={searchOpen && searchSuggestions.length > 0} aria-controls="desktop-recent-searches" placeholder="搜索标签、作品、音轨…" value={query} onFocus={() => { setSearchOpen(true); setSearchActiveIndex(-1); }} onChange={e => { setQuery(e.target.value); setSearchOpen(true); setSearchActiveIndex(-1); if (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view)) openPage({ view: 'all', selected: null, playlistId: null, rootId: null }); }} onKeyDown={e => {
-        if (e.key === 'ArrowDown' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev + 1) % searchSuggestions.length); }
-        else if (e.key === 'ArrowUp' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev <= 0 ? searchSuggestions.length - 1 : prev - 1)); }
+      <header className="toolbar"><div className="toolbar-left"><div className="history-controls"><IconButton label="后退 (Alt+← / 鼠标侧键)" disabled={historyIndexRef.current === 0} onClick={() => goHistory('back')}><ArrowLeft size={18} /></IconButton><IconButton label="前进 (Alt+→ / 鼠标侧键)" disabled={historyIndexRef.current >= historyRef.current.length - 1} onClick={() => goHistory('forward')}><ArrowRight size={18} /></IconButton></div><span className="breadcrumb">我的音声库</span><ChevronRight size={14} className="muted" /><span className="toolbar-location">{activeWork ? '作品详情' : view === 'playlist' ? activePlaylist?.name || '播放列表' : view === 'root' ? activeRoot?.name || '本地文件夹' : { all: '全部作品', favorites: '我的收藏', recent: '最近收听', sources: '本地文件夹', mobile: '手机收听', settings: '偏好设置' }[view]}</span></div><div className="toolbar-actions"><div className="search-wrap" ref={searchWrapRef}><label className="search"><Search size={17} /><input ref={searchRef} aria-label="搜索音声库" aria-expanded={showSearchMenu} aria-controls="desktop-recent-searches" placeholder="搜索标签、作品、音轨…" value={query} onFocus={() => { if (!searchOpen) setDraftFilter({ tags: [...appliedFilter.tags], cvs: [...appliedFilter.cvs] }); setSearchOpen(true); setSearchActiveIndex(-1); }} onClick={() => { if (!searchOpen) { setDraftFilter({ tags: [...appliedFilter.tags], cvs: [...appliedFilter.cvs] }); setSearchOpen(true); setSearchActiveIndex(-1); } }} onChange={e => { setQuery(e.target.value); if (searchPanelMode !== 'facets' && (selected || !['all', 'favorites', 'recent', 'playlist', 'root'].includes(view))) openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tags: appliedFilter.tags, cvs: appliedFilter.cvs }); setSearchOpen(true); setSearchActiveIndex(-1); }} onKeyDown={e => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (searchPanelMode === 'history' && e.key === 'ArrowDown' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev + 1) % searchSuggestions.length); }
+        else if (searchPanelMode === 'history' && e.key === 'ArrowUp' && searchSuggestions.length > 0) { e.preventDefault(); setSearchOpen(true); setSearchActiveIndex(prev => (prev <= 0 ? searchSuggestions.length - 1 : prev - 1)); }
         else if (e.key === 'Enter') {
           e.preventDefault();
-          if (searchOpen && searchActiveIndex >= 0 && searchSuggestions[searchActiveIndex]) applyRecentSearch(searchSuggestions[searchActiveIndex]);
+          if (searchPanelMode === 'facets') commitFacetSearch();
+          else if (searchOpen && searchActiveIndex >= 0 && searchSuggestions[searchActiveIndex]) applyRecentSearch(searchSuggestions[searchActiveIndex]);
           else if (query.trim()) { recordRecentSearch(query); setSearchOpen(false); setSearchActiveIndex(-1); }
-        } else if (e.key === 'Escape' && searchOpen) { e.stopPropagation(); setSearchOpen(false); setSearchActiveIndex(-1); }
-      }} /><kbd>Ctrl K</kbd>{query && <button type="button" onClick={() => { setQuery(''); setSearchActiveIndex(-1); setSearchOpen(true); searchRef.current?.focus(); }} aria-label="清除搜索"><X size={14} /></button>}</label>{searchOpen && searchSuggestions.length > 0 && <div id="desktop-recent-searches" className="recent-search-menu" role="listbox" aria-label="最近搜索"><div className="recent-search-head"><Clock3 size={12} /><button type="button" className="icon-button recent-search-clear" aria-label="清空搜索记录" title="清空搜索记录" onMouseDown={e => e.preventDefault()} onClick={() => { saveRecentSearches([]); setSearchActiveIndex(-1); }}><Trash2 size={13} /></button></div><div className="recent-search-list">{searchSuggestions.map((term, i) => <div key={term} className={`recent-search-row${i === searchActiveIndex ? ' is-active' : ''}`} role="option" aria-selected={i === searchActiveIndex}><button type="button" className="recent-search-pick" onMouseDown={e => e.preventDefault()} onClick={() => applyRecentSearch(term)}><Clock3 size={13} /><span title={term}>{term}</span></button><button type="button" className="icon-button recent-search-remove" aria-label={`删除搜索记录 ${term}`} title="删除" onMouseDown={e => e.preventDefault()} onClick={() => { saveRecentSearches(removeRecentSearch(recentSearches, term)); setSearchActiveIndex(-1); }}><X size={12} /></button></div>)}</div></div>}</div><IconButton className="toolbar-refresh" label="刷新音声库" disabled={!api || !library.roots.length || !!busy} onClick={refreshLibrary}><RotateCw size={17} className={busy === '正在重新扫描…' ? 'spinning' : ''} /></IconButton><button className="button button-primary import-button" onClick={addFolder} disabled={!!busy}><FolderPlus size={17} />添加文件夹</button></div></header>
+        } else if (e.key === 'Escape' && searchOpen) { e.stopPropagation(); closeSearchMenu(); }
+      }} /><kbd>Ctrl K</kbd>{query && <button type="button" onClick={() => { setQuery(''); setSearchActiveIndex(-1); setSearchOpen(true); searchRef.current?.focus(); }} aria-label="清除搜索"><X size={14} /></button>}</label>{showSearchMenu && <div id="desktop-recent-searches" className={`recent-search-menu${searchPanelMode === 'facets' ? ' is-facets' : ''}`} role={searchPanelMode === 'history' ? 'listbox' : 'dialog'} aria-label={searchPanelMode === 'history' ? '最近搜索' : '标签与 CV 筛选'}><div className="recent-search-head"><div className="search-mode-tabs"><button type="button" className={`icon-button search-mode-btn${searchPanelMode === 'history' ? ' is-active' : ''}`} aria-label="最近搜索" title="最近搜索" aria-pressed={searchPanelMode === 'history'} onMouseDown={e => e.preventDefault()} onClick={() => { setSearchPanelMode('history'); setSearchActiveIndex(-1); }}><Clock3 size={13} /></button>{(hasFacets || appliedCount > 0 || draftCount > 0) && <button type="button" className={`icon-button search-mode-btn${searchPanelMode === 'facets' ? ' is-active' : ''}`} aria-label="点选作品类型与 CV 标签" title="点选作品类型与 CV 标签" aria-pressed={searchPanelMode === 'facets'} onMouseDown={e => e.preventDefault()} onClick={toggleFacetsPanel}><Tags size={13} />{(searchPanelMode === 'facets' ? draftCount : appliedCount) > 0 && <span className="search-mode-badge">{searchPanelMode === 'facets' ? draftCount : appliedCount}</span>}</button>}</div>{searchPanelMode === 'history' && recentSearches.length > 0 && <button type="button" className="icon-button recent-search-clear" aria-label="清空搜索记录" title="清空搜索记录" onMouseDown={e => e.preventDefault()} onClick={() => { saveRecentSearches([]); setSearchActiveIndex(-1); }}><Trash2 size={13} /></button>}</div>{searchPanelMode === 'history' ? (searchSuggestions.length > 0 && <div className="recent-search-list">{searchSuggestions.map((term, i) => <div key={term} className={`recent-search-row${i === searchActiveIndex ? ' is-active' : ''}`} role="option" aria-selected={i === searchActiveIndex}><button type="button" className="recent-search-pick" onMouseDown={e => e.preventDefault()} onClick={() => applyRecentSearch(term)}><Clock3 size={13} /><span title={term}>{term}</span></button><button type="button" className="icon-button recent-search-remove" aria-label={`删除搜索记录 ${term}`} title="删除" onMouseDown={e => e.preventDefault()} onClick={() => { saveRecentSearches(removeRecentSearch(recentSearches, term)); setSearchActiveIndex(-1); }}><X size={12} /></button></div>)}</div>) : <><div className="search-facets-body">{facetCatalog.tags.length > 0 && <section className="search-facet-section is-tag" aria-label="作品类型标签"><div className="search-facet-head"><span className="search-facet-label" title="作品类型标签" aria-label="作品类型标签"><Tag size={12} /></span><span className="search-facet-count">{visibleTagFacets.length}</span></div>{visibleTagFacets.length > 0 && <div className="search-facet-chips">{visibleTagFacets.map(item => { const isSelected = hasFacetValue(draftFilter.tags, item.value); return <button key={`tag:${item.value}`} type="button" className={`search-facet-chip is-tag${isSelected ? ' is-selected' : ''}`} aria-pressed={isSelected} title={item.value} onMouseDown={e => e.preventDefault()} onClick={() => toggleDraftFacet('tag', item.value)}><span>{item.value}</span><small>{item.count}</small></button>; })}</div>}</section>}{facetCatalog.cvs.length > 0 && <section className="search-facet-section is-cv" aria-label="CV"><div className="search-facet-head"><span className="search-facet-label" title="CV" aria-label="CV"><Mic size={12} /></span><span className="search-facet-count">{visibleCvFacets.length}</span></div>{visibleCvFacets.length > 0 && <div className="search-facet-chips">{visibleCvFacets.map(item => { const isSelected = hasFacetValue(draftFilter.cvs, item.value); return <button key={`cv:${item.value}`} type="button" className={`search-facet-chip is-cv${isSelected ? ' is-selected' : ''}`} aria-pressed={isSelected} title={item.value} onMouseDown={e => e.preventDefault()} onClick={() => toggleDraftFacet('cv', item.value)}><span>{item.value}</span><small>{item.count}</small></button>; })}</div>}</section>}{visibleTagFacets.length === 0 && visibleCvFacets.length === 0 && <div className="search-facets-empty" aria-label="无匹配标签"><Search size={16} /></div>}</div><div className="search-facets-footer"><div className="search-facets-summary">{draftFilter.tags.length > 0 && <span title="已选作品类型标签"><Tag size={11} />{draftFilter.tags.length}</span>}{draftFilter.cvs.length > 0 && <span title="已选 CV"><Mic size={11} />{draftFilter.cvs.length}</span>}</div><div className="search-facets-actions"><button type="button" className="icon-button search-facets-reset" aria-label="清空已选标签" title="清空已选标签" disabled={draftCount === 0} onMouseDown={e => e.preventDefault()} onClick={clearDraftFilter}><RotateCcw size={13} /></button><button type="button" className="search-facets-confirm" aria-label="确认搜索" title="确认搜索" disabled={draftCount === 0 && appliedCount === 0 && !query.trim()} onMouseDown={e => e.preventDefault()} onClick={commitFacetSearch}><Search size={13} />{draftCount > 0 && <span>{draftCount}</span>}</button></div></div></>}</div>}</div><IconButton className="toolbar-refresh" label="刷新音声库" disabled={!api || !library.roots.length || !!busy} onClick={refreshLibrary}><RotateCw size={17} className={busy === '正在重新扫描…' ? 'spinning' : ''} /></IconButton><button className="button button-primary import-button" onClick={addFolder} disabled={!!busy}><FolderPlus size={17} />添加文件夹</button></div></header>
       <div className="scroll-content" ref={contentRef}>
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
@@ -880,8 +1013,8 @@ export default function App() {
           </div>
           {missingPlaylistCount > 0 && !allPlaylistWorksMissing && <p className="playlist-unavailable">音声库中未找到 {missingPlaylistCount} 部作品，列表记录已保留。{checkPlaylistSources}</p>}
           {(view === 'all' || view === 'root') && batchFailures.length > 0 && <div className="warning-banner batch-failures"><details><summary>{batchFailures.length} 部作品匹配失败</summary>{batchFailures.map((failure, index) => <p key={index}>{failure}</p>)}</details><IconButton label="关闭匹配失败提示" onClick={() => setBatchFailures([])}><X size={16} /></IconButton></div>}
-          {tagFilter && <div className="active-filters"><span>标签：{tagFilter}</span><button type="button" onClick={() => openPage({ view: 'all', selected: null, playlistId: null })}>清除筛选 <X size={13} /></button></div>}
-          {featured && featured.audioCount > 0 && (featured.lastPlayedAt || player.work?.id === featured.id) && view === 'all' && !query && !tagFilter && format === 'all' && <div className="featured"><button className="featured-art" onClick={() => openWork(featured.id)} aria-label={`查看 ${featured.title}`}><Cover work={featured} /></button><div className="featured-copy"><span className="listening-label"><Headphones size={15} />{player.work?.id === featured.id ? '当前播放' : '最近收听'}</span><button className="featured-title" onClick={() => openWork(featured.id)}>{featured.title}</button><p>{featured.circle || '本地作品'} <span>·</span> {featured.audioCount} 条音轨{featured.cvs.length ? ` · ${featured.cvs.join(' / ')}` : ''}</p><div className="featured-actions"><button className="button button-primary" onClick={() => player.work?.id === featured.id ? player.toggle() : void player.start(featured)}>{player.playing && player.work?.id === featured.id ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{player.work?.id === featured.id ? player.playing ? '暂停播放' : '继续收听' : '开始收听'}</button><button className="text-button" onClick={() => openWork(featured.id)}>查看作品 <ChevronRight size={15} /></button></div></div><div className="featured-end"><Disc3 size={108} strokeWidth={.45} /></div></div>}
+          {hasStructuredFilter(appliedFilter) && <div className="active-filters" role="group" aria-label="已应用的筛选条件">{appliedFilter.tags.map(tag => <button key={`active-tag:${tag}`} type="button" className="active-filter-chip is-tag" aria-label={`移除标签筛选 ${tag}`} title={`移除标签筛选：${tag}`} onClick={() => removeAppliedFacet('tag', tag)}><Tag size={12} /><span>{tag}</span><X size={11} /></button>)}{appliedFilter.cvs.map(cv => <button key={`active-cv:${cv}`} type="button" className="active-filter-chip is-cv" aria-label={`移除 CV 筛选 ${cv}`} title={`移除 CV 筛选：${cv}`} onClick={() => removeAppliedFacet('cv', cv)}><Mic size={12} /><span>{cv}</span><X size={11} /></button>)}<IconButton className="active-filters-clear" label="清除筛选" onClick={clearAppliedFilter}><X size={14} /></IconButton></div>}
+          {featured && featured.audioCount > 0 && (featured.lastPlayedAt || player.work?.id === featured.id) && view === 'all' && !query && !hasStructuredFilter(appliedFilter) && format === 'all' && <div className="featured"><button className="featured-art" onClick={() => openWork(featured.id)} aria-label={`查看 ${featured.title}`}><Cover work={featured} /></button><div className="featured-copy"><span className="listening-label"><Headphones size={15} />{player.work?.id === featured.id ? '当前播放' : '最近收听'}</span><button className="featured-title" onClick={() => openWork(featured.id)}>{featured.title}</button><p>{featured.circle || '本地作品'} <span>·</span> {featured.audioCount} 条音轨{featured.cvs.length ? ` · ${featured.cvs.join(' / ')}` : ''}</p><div className="featured-actions"><button className="button button-primary" onClick={() => player.work?.id === featured.id ? player.toggle() : void player.start(featured)}>{player.playing && player.work?.id === featured.id ? <Pause size={16} fill="currentColor" /> : <Play size={16} fill="currentColor" />}{player.work?.id === featured.id ? player.playing ? '暂停播放' : '继续收听' : '开始收听'}</button><button className="text-button" onClick={() => openWork(featured.id)}>查看作品 <ChevronRight size={15} /></button></div></div><div className="featured-end"><Disc3 size={108} strokeWidth={.45} /></div></div>}
           <div className="library-controls">
             <div className="filter-tabs">
               <button className={format === 'all' ? 'selected' : ''} onClick={() => setFormat('all')}>全部作品 <span>{filtered.length}</span></button>
@@ -958,10 +1091,10 @@ export default function App() {
             {checkPlaylistSources}
           </div> : !filtered.length ? <div className="inline-empty">
             <Search size={34} />
-            <h2>{tagFilter ? '没有带此标签的作品' : query || format !== 'all' ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'root' ? '该文件夹暂无作品' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>
-            {!tagFilter && !query && format === 'all' && view === 'playlist' && <p>可将作品拖入左侧播放列表。</p>}
+            <h2>{hasStructuredFilter(appliedFilter) || query || format !== 'all' ? '没有找到匹配的作品' : view === 'playlist' ? '播放列表为空' : view === 'root' ? '该文件夹暂无作品' : view === 'favorites' ? '还没有收藏作品' : '还没有收听记录'}</h2>
+            {!hasStructuredFilter(appliedFilter) && !query && format === 'all' && view === 'playlist' && <p>可将作品拖入左侧播放列表。</p>}
             {view === 'playlist' && <IconButton label="浏览全部作品" onClick={() => navigate('all')}><LibraryIcon size={18} /></IconButton>}
-            {(query || format !== 'all') && <IconButton label="清除筛选" onClick={() => { setQuery(''); setFormat('all'); }}><X size={18} /></IconButton>}
+            {(query || format !== 'all' || hasStructuredFilter(appliedFilter)) && <IconButton label="清除筛选" onClick={() => { setQuery(''); setFormat('all'); clearAppliedFilter(); }}><X size={18} /></IconButton>}
           </div> : <div className={'work-collection ' + (layout === 'list' ? 'work-list' : 'work-grid') + (multiSelect ? ' selecting' : '')} style={{ '--library-zoom': String(libraryZoom) } as CSSProperties} data-zoom-compact={libraryZoom <= 0.75 ? 'true' : undefined}>
             {filtered.map(work => <article className={'work-card' + (selectedIds.has(work.id) ? ' is-selected' : '') + (draggedWorkId === work.id ? ' is-dragging' : '')} key={work.id} draggable={!multiSelect && !!api && library.playlists.length > 0} onDragStart={event => { if (!api || multiSelect) { event.preventDefault(); return; } event.dataTransfer.setData('application/x-onkyou-work', work.id); event.dataTransfer.effectAllowed = 'copy'; setDraggedWorkId(work.id); }} onDragEnd={() => { setDraggedWorkId(null); setDropTargetId(null); }}>
               <div className="card-art" inert={multiSelect}>

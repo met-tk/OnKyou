@@ -78,3 +78,87 @@ test('publicWork 动态派生去重、去扩展名的音轨名 trackNames', asyn
   const saved = JSON.parse(await fs.readFile(store.stateFile, 'utf8'));
   assert.equal('trackNames' in saved.works[0], false);
 });
+
+test('仓库标签与 CV 分类聚合、切换点选及严格交集筛选', async () => {
+  const mod = await import(pathToFileURL(path.resolve(__dirname, '..', 'shared', 'search.ts')).href);
+  const {
+    EMPTY_STRUCTURED_FILTER,
+    collectSearchFacets,
+    filterFacetItems,
+    hasFacetValue,
+    hasStructuredFilter,
+    matchesStructuredFilter,
+    sameStructuredFilter,
+    scoreWorkSearch,
+    toggleFacetValue,
+    tokenizeSearchQuery,
+  } = mod;
+
+  const works = [
+    { id: 'w1', title: '深夜耳语', tags: ['耳语', 'ASMR', '耳语', '  '], cvs: ['花泽香菜', '水瀬いのり'] },
+    { id: 'w2', title: '雨夜哄睡', tags: ['asmr', '治愈'], cvs: ['花泽香菜'] },
+    { id: 'w3', title: '校园日常', tags: ['治愈', 'asmr'], cvs: ['  ', '水瀬いのり'] },
+    { id: 'w4', title: '特别篇', tags: ['耳语', '催眠'], cvs: ['花泽香菜', '悠木碧'] },
+  ];
+
+  const catalog = collectSearchFacets(works);
+  // tags 与 cvs 分离统计，单作品内去重，跨作品忽略大小写并按计数降序 + 字典序
+  assert.deepEqual(catalog.tags, [
+    { value: 'asmr', count: 3 },
+    { value: '耳语', count: 2 },
+    { value: '治愈', count: 2 },
+    { value: '催眠', count: 1 },
+  ]);
+  assert.deepEqual(catalog.cvs, [
+    { value: '花泽香菜', count: 3 },
+    { value: '水瀬いのり', count: 2 },
+    { value: '悠木碧', count: 1 },
+  ]);
+
+  // 切换点选：第一次加入，第二次取消（忽略大小写）
+  const picked1 = toggleFacetValue([], ' ASMR ');
+  assert.deepEqual(picked1, ['ASMR']);
+  assert.equal(hasFacetValue(picked1, 'asmr'), true);
+  assert.equal(hasFacetValue(picked1, '耳语'), false);
+  const picked2 = toggleFacetValue(picked1, '耳语');
+  assert.deepEqual(picked2, ['ASMR', '耳语']);
+  assert.deepEqual(toggleFacetValue(picked2, 'asmr'), ['耳语']);
+
+  // 搜索过滤候选芯片时保留已选中项
+  assert.deepEqual(
+    filterFacetItems(catalog.tags, '催眠', ['ASMR']).map(item => item.value),
+    ['asmr', '催眠'],
+  );
+  assert.deepEqual(filterFacetItems(catalog.tags, '   ').length, catalog.tags.length);
+
+  // hasStructuredFilter / sameStructuredFilter
+  assert.equal(hasStructuredFilter(EMPTY_STRUCTURED_FILTER), false);
+  assert.equal(hasStructuredFilter({ tags: ['   '], cvs: [''] }), false);
+  assert.equal(hasStructuredFilter({ tags: ['耳语'], cvs: [] }), true);
+  assert.equal(hasStructuredFilter(null), false);
+  assert.equal(sameStructuredFilter({ tags: ['ASMR', '耳语'], cvs: ['花泽香菜'] }, { tags: ['耳语', 'asmr'], cvs: [' 花泽香菜 '] }), true);
+  assert.equal(sameStructuredFilter({ tags: ['耳语'], cvs: [] }, { tags: [], cvs: ['耳语'] }), false);
+
+  // 严格 AND 交集：多标签、多 CV 及跨分类组合
+  assert.equal(matchesStructuredFilter(works[0], EMPTY_STRUCTURED_FILTER), true);
+  assert.deepEqual(
+    works.filter(w => matchesStructuredFilter(w, { tags: ['asmr', '耳语'], cvs: [] })).map(w => w.id),
+    ['w1'],
+  );
+  assert.deepEqual(
+    works.filter(w => matchesStructuredFilter(w, { tags: [], cvs: ['花泽香菜', '悠木碧'] })).map(w => w.id),
+    ['w4'],
+  );
+  assert.deepEqual(
+    works.filter(w => matchesStructuredFilter(w, { tags: ['耳语'], cvs: ['花泽香菜'] })).map(w => w.id),
+    ['w1', 'w4'],
+  );
+
+  // 与关键词搜索叠加
+  const queryTokens = tokenizeSearchQuery('深夜');
+  const combined = works
+    .filter(w => matchesStructuredFilter(w, { tags: ['耳语'], cvs: ['花泽香菜'] }))
+    .filter(w => scoreWorkSearch(w, queryTokens) > 0)
+    .map(w => w.id);
+  assert.deepEqual(combined, ['w1']);
+});

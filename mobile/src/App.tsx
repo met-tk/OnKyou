@@ -3,9 +3,9 @@ import {
   ArrowDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUp, Calendar, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
   Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, Hash, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
-  ListPlus, LoaderCircle, LockOpen, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
+  ListPlus, LoaderCircle, LockOpen, Mic, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
   RefreshCw, Repeat1, Repeat2, RotateCcw, RotateCw, ScanLine, Search, Settings2,
-  Shield, Shuffle, SkipBack, SkipForward, Smartphone, Sparkles, Trash2, Unplug, Video, Wifi, X,
+  Shield, Shuffle, SkipBack, SkipForward, Smartphone, Sparkles, Tag, Tags, Trash2, Unplug, Users, Video, Wifi, X,
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
@@ -25,7 +25,17 @@ import UpdateSheet, { UpdateSettings } from './UpdateSheet';
 import WorkDetailHeader, { type WorkDetailMode } from './WorkDetailHeader';
 import { isUpdating, updateError } from '../../shared/updates';
 import { filterRecentSearches, pushRecentSearch, removeRecentSearch, sanitizeRecentSearches } from '../../shared/recentSearches';
-import { scoreWorkSearch, tokenizeSearchQuery } from '../../shared/search';
+import {
+  collectSearchFacets,
+  EMPTY_STRUCTURED_FILTER,
+  filterFacetItems,
+  hasFacetValue,
+  matchesStructuredFilter,
+  scoreWorkSearch,
+  toggleFacetValue,
+  tokenizeSearchQuery,
+  type StructuredSearchFilter,
+} from '../../shared/search';
 import { compareReleaseDate, compareWorkCode } from '../../shared/sort';
 import { cleanCopyValue, copyTextToClipboard, type CopyFieldKind } from '../../shared/copyText';
 import { version as appVersion } from '../package.json';
@@ -38,7 +48,16 @@ type GridColumns = 1 | 2 | 3;
 type ViewMode = 'grid' | 'list';
 type SortMode = 'added' | 'title' | 'recent' | 'rj-asc' | 'rj-desc' | 'release-desc' | 'release-asc' | 'playlist';
 type FormatFilter = 'all' | 'FLAC' | 'WAV' | 'MP3' | 'MP4';
-type LibraryFilter = { kind: 'tag' | 'circle' | 'cv'; value: string } | null;
+type LibraryFilter = { tags: string[]; cvs: string[]; circle: string | null } | null;
+
+function normalizeLibraryFilter(next: { tags: string[]; cvs: string[]; circle: string | null } | null): LibraryFilter {
+  if (!next) return null;
+  const circle = next.circle?.trim() || null;
+  const tags = next.tags.map(item => item.trim()).filter(Boolean);
+  const cvs = next.cvs.map(item => item.trim()).filter(Boolean);
+  if (!circle && tags.length === 0 && cvs.length === 0) return null;
+  return { tags, cvs, circle };
+}
 
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2] as const;
@@ -418,6 +437,8 @@ function App() {
   const [shelf, setShelf] = useState<Shelf>('all');
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [searchPanelMode, setSearchPanelMode] = useState<'history' | 'facets'>('history');
+  const [draftFilter, setDraftFilter] = useState<StructuredSearchFilter>(EMPTY_STRUCTURED_FILTER);
   const [recentSearches, setRecentSearches] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem('onkyou.mobile.recentSearches');
@@ -719,16 +740,40 @@ function App() {
     try { localStorage.setItem('onkyou.mobile.recentSearches', JSON.stringify(recentSearches)); } catch {}
   }, [recentSearches]);
 
+  const appliedFacetFilter = useMemo<StructuredSearchFilter>(
+    () => ({ tags: libraryFilter?.tags ?? [], cvs: libraryFilter?.cvs ?? [] }),
+    [libraryFilter],
+  );
+  const facetCatalog = useMemo(() => collectSearchFacets(library?.works ?? []), [library?.works]);
+  const hasFacets = facetCatalog.tags.length > 0 || facetCatalog.cvs.length > 0;
+  const visibleTagFacets = useMemo(
+    () => filterFacetItems(facetCatalog.tags, query, draftFilter.tags),
+    [facetCatalog.tags, query, draftFilter.tags],
+  );
+  const visibleCvFacets = useMemo(
+    () => filterFacetItems(facetCatalog.cvs, query, draftFilter.cvs),
+    [facetCatalog.cvs, query, draftFilter.cvs],
+  );
+  const appliedFacetCount = appliedFacetFilter.tags.length + appliedFacetFilter.cvs.length;
+  const draftCount = draftFilter.tags.length + draftFilter.cvs.length;
+
+  const closeSearchMenu = useCallback(() => {
+    setSearchOpen(false);
+    setSearchPanelMode('history');
+    setDraftFilter({ tags: [...appliedFacetFilter.tags], cvs: [...appliedFacetFilter.cvs] });
+    searchInputRef.current?.blur();
+  }, [appliedFacetFilter]);
+
   useEffect(() => {
     if (!searchOpen) return;
     const onPointerDown = (event: PointerEvent) => {
       if (searchWrapRef.current && !searchWrapRef.current.contains(event.target as Node)) {
-        setSearchOpen(false);
+        closeSearchMenu();
       }
     };
     document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
-  }, [searchOpen]);
+  }, [searchOpen, closeSearchMenu]);
 
   const recordRecentSearch = useCallback((rawTerm: string) => {
     const trimmed = rawTerm.trim();
@@ -740,6 +785,44 @@ function App() {
     () => filterRecentSearches(recentSearches, query),
     [recentSearches, query],
   );
+  const showSearchMenu = searchOpen && (searchSuggestions.length > 0 || hasFacets || appliedFacetCount > 0 || draftCount > 0);
+
+  const toggleFacetsPanel = () => {
+    if (searchPanelMode === 'facets') {
+      setSearchPanelMode('history');
+    } else {
+      if (!searchOpen) setDraftFilter({ tags: [...appliedFacetFilter.tags], cvs: [...appliedFacetFilter.cvs] });
+      setSearchPanelMode('facets');
+      setSearchOpen(true);
+      searchInputRef.current?.blur();
+    }
+  };
+
+  const toggleDraftFacet = (kind: 'tag' | 'cv', value: string) => {
+    setDraftFilter(current => (
+      kind === 'tag'
+        ? { ...current, tags: toggleFacetValue(current.tags, value) }
+        : { ...current, cvs: toggleFacetValue(current.cvs, value) }
+    ));
+  };
+
+  const clearDraftFilter = () => setDraftFilter(EMPTY_STRUCTURED_FILTER);
+
+  const commitFacetSearch = () => {
+    if (query.trim()) recordRecentSearch(query);
+    filterReturn.current = null;
+    savedBaseLibraryScrollRef.current = null;
+    resetLibraryScroll();
+    const nextFilter = normalizeLibraryFilter({
+      tags: [...draftFilter.tags],
+      cvs: [...draftFilter.cvs],
+      circle: null,
+    });
+    setLibraryFilter(nextFilter);
+    setSearchOpen(false);
+    setSearchPanelMode('history');
+    searchInputRef.current?.blur();
+  };
 
   useEffect(() => {
     setUpdateSheetError('');
@@ -1107,7 +1190,7 @@ function App() {
   const escapeActiveRef = useRef(false);
   escapeActiveRef.current = updateSheetOpen || sleepSheetOpen || playlistDrawerOpen || queueSheetOpen
     || playlistSheetTarget !== null || textPreviewEntry !== null
-    || (screen === 'work' && workEditorOpen) || (screen === 'library' && searchOpen);
+    || (screen === 'work' && workEditorOpen) || (screen === 'library' && showSearchMenu);
   backHandlerRef.current = () => {
     if (updateSheetOpen) {
       if (!isUpdating(updateState?.phase)) {
@@ -1127,7 +1210,7 @@ function App() {
       setPlaylistDrawerOpen(false);
     }
     else if (screen === 'work' && workEditorOpen) { setWorkError(''); setWorkEditorOpen(false); }
-    else if (screen === 'library' && searchOpen) setSearchOpen(false);
+    else if (screen === 'library' && showSearchMenu) closeSearchMenu();
     else if (selectMode) { setSelectMode(false); setSelectedWorkIds(new Set()); }
     else if (screen === 'sources') goToScreen(sourcesReturnScreen);
     else if (screen === 'settings') goToScreen(settingsReturnScreen);
@@ -1137,6 +1220,7 @@ function App() {
     else if (screen === 'library' && libraryFilter && filterReturn.current) {
       const saved = filterReturn.current;
       setLibraryFilter(null);
+      setDraftFilter(EMPTY_STRUCTURED_FILTER);
       filterReturn.current = null;
       if (savedBaseLibraryScrollRef.current !== null) {
         libraryScrollTopRef.current = savedBaseLibraryScrollRef.current;
@@ -1335,6 +1419,9 @@ function App() {
     setSelectMode(false);
     setSelectedWorkIds(new Set());
     setLibraryFilter(null);
+    setDraftFilter(EMPTY_STRUCTURED_FILTER);
+    setSearchOpen(false);
+    setSearchPanelMode('history');
     filterReturn.current = null;
     savedBaseLibraryScrollRef.current = null;
     resetLibraryScroll();
@@ -1619,7 +1706,20 @@ function App() {
     setSubtitleOpen(false);
     setShelf('all');
     setQuery('');
-    setLibraryFilter({ kind, value: trimmed });
+    setLibraryFilter(
+      kind === 'tag'
+        ? { tags: [trimmed], cvs: [], circle: null }
+        : kind === 'cv'
+          ? { tags: [], cvs: [trimmed], circle: null }
+          : { tags: [], cvs: [], circle: trimmed },
+    );
+    setDraftFilter(
+      kind === 'tag'
+        ? { tags: [trimmed], cvs: [] }
+        : kind === 'cv'
+          ? { tags: [], cvs: [trimmed] }
+          : EMPTY_STRUCTURED_FILTER,
+    );
     resetLibraryScroll();
     goToScreen('library');
   };
@@ -1633,6 +1733,23 @@ function App() {
       libraryScrollTopRef.current = 0;
     }
     setLibraryFilter(null);
+    setDraftFilter(EMPTY_STRUCTURED_FILTER);
+  };
+
+  const removeActiveFilterItem = (kind: 'tag' | 'cv' | 'circle', value: string) => {
+    if (!libraryFilter) return;
+    const next = normalizeLibraryFilter({
+      tags: kind === 'tag' ? toggleFacetValue(libraryFilter.tags, value) : [...libraryFilter.tags],
+      cvs: kind === 'cv' ? toggleFacetValue(libraryFilter.cvs, value) : [...libraryFilter.cvs],
+      circle: kind === 'circle' ? null : libraryFilter.circle,
+    });
+    if (!next) {
+      clearLibraryFilter();
+      return;
+    }
+    resetLibraryScroll();
+    setLibraryFilter(next);
+    setDraftFilter({ tags: [...next.tags], cvs: [...next.cvs] });
   };
 
   const selectShelf = (next: Shelf) => {
@@ -1641,6 +1758,9 @@ function App() {
     filterReturn.current = null;
     savedBaseLibraryScrollRef.current = null;
     setLibraryFilter(null);
+    setDraftFilter(EMPTY_STRUCTURED_FILTER);
+    setSearchOpen(false);
+    setSearchPanelMode('history');
     resetLibraryScroll();
     setPlaylistDrawerOpen(false);
     setSortMode(next !== 'all' && next !== 'recent' && next !== 'favorites' && !next.startsWith(ROOT_SHELF_PREFIX) ? 'playlist' : next === 'recent' ? 'recent' : 'added');
@@ -2465,9 +2585,8 @@ function App() {
     const scored: Array<{ item: MobileWork; score: number }> = [];
     for (const item of base) {
       const matchesFilter = !libraryFilter
-        || (libraryFilter.kind === 'tag' && item.tags?.includes(libraryFilter.value))
-        || (libraryFilter.kind === 'circle' && item.circle === libraryFilter.value)
-        || (libraryFilter.kind === 'cv' && item.cvs?.includes(libraryFilter.value));
+        || ((!libraryFilter.circle || item.circle === libraryFilter.circle)
+          && matchesStructuredFilter(item, libraryFilter));
       const matchesFormat = formatFilter === 'all'
         || (formatFilter === 'MP4' ? (item.videoCount > 0 || item.formats?.includes('MP4')) : item.formats?.includes(formatFilter));
       if (!matchesFilter || !matchesFormat) continue;
@@ -2537,7 +2656,6 @@ function App() {
       ?? (work?.id === playback.workId ? work : null);
   }, [activePlaybackSource, localLibrary, lanLibrary, library, playback.workId, work]);
 
-  const filterPrefix = libraryFilter?.kind === 'circle' ? '社团' : libraryFilter?.kind === 'cv' ? '声优' : '标签';
   const title = shelf === 'all' ? '音声库' : shelf === 'recent' ? '最近收听' : shelf === 'favorites' ? '收藏' : currentRoot?.name ?? currentPlaylist?.name ?? '播放列表';
   const repeatMode = playback.repeatMode === 1 || playback.repeatMode === 2 ? playback.repeatMode : 0;
   const shuffleEnabled = Boolean(playback.shuffle);
@@ -2673,6 +2791,8 @@ function App() {
   const handleCatalogOpenWork = useCallback((item: MobileWork) => {
     if (queryRef.current.trim()) recordRecentSearch(queryRef.current);
     setSearchOpen(false);
+    setSearchPanelMode('history');
+    searchInputRef.current?.blur();
     void openWorkRef.current(item);
   }, [recordRecentSearch]);
 
@@ -2742,6 +2862,10 @@ function App() {
               className="search-wrap"
               onSubmit={event => {
                 event.preventDefault();
+                if (searchPanelMode === 'facets') {
+                  commitFacetSearch();
+                  return;
+                }
                 recordRecentSearch(query);
                 setSearchOpen(false);
                 searchInputRef.current?.blur();
@@ -2754,9 +2878,20 @@ function App() {
                   type="search"
                   enterKeyHint="search"
                   value={query}
-                  aria-expanded={searchOpen && searchSuggestions.length > 0}
+                  aria-expanded={showSearchMenu}
                   aria-controls="mobile-recent-searches"
-                  onFocus={() => setSearchOpen(true)}
+                  onFocus={() => {
+                    if (!searchOpen) {
+                      setDraftFilter({ tags: [...appliedFacetFilter.tags], cvs: [...appliedFacetFilter.cvs] });
+                    }
+                    setSearchOpen(true);
+                  }}
+                  onClick={() => {
+                    if (!searchOpen) {
+                      setDraftFilter({ tags: [...appliedFacetFilter.tags], cvs: [...appliedFacetFilter.cvs] });
+                      setSearchOpen(true);
+                    }
+                  }}
                   onChange={event => { resetLibraryScroll(); setQuery(event.target.value); setSearchOpen(true); }}
                   placeholder="搜索标签、作品、音轨或 RJ 号"
                 />
@@ -2773,52 +2908,199 @@ function App() {
                   </button>
                 )}
               </label>
-              {searchOpen && searchSuggestions.length > 0 && (
-                <div id="mobile-recent-searches" className="search-history-menu" role="listbox" aria-label="最近搜索">
+              {showSearchMenu && (
+                <div
+                  id="mobile-recent-searches"
+                  className={`search-history-menu${searchPanelMode === 'facets' ? ' is-facets' : ''}`}
+                  role={searchPanelMode === 'history' ? 'listbox' : 'dialog'}
+                  aria-label={searchPanelMode === 'history' ? '最近搜索' : '标签与 CV 筛选'}
+                >
                   <div className="search-history-head">
-                    <Clock3 size={14} />
-                    <button
-                      type="button"
-                      className="search-history-icon"
-                      aria-label="清空搜索记录"
-                      title="清空搜索记录"
-                      onMouseDown={event => event.preventDefault()}
-                      onClick={() => setRecentSearches([])}
-                    >
-                      <Trash2 size={15} />
-                    </button>
+                    <div className="search-mode-tabs">
+                      <button
+                        type="button"
+                        className={`search-mode-btn${searchPanelMode === 'history' ? ' is-active' : ''}`}
+                        aria-label="最近搜索"
+                        title="最近搜索"
+                        aria-pressed={searchPanelMode === 'history'}
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => setSearchPanelMode('history')}
+                      >
+                        <Clock3 size={15} />
+                      </button>
+                      {(hasFacets || appliedFacetCount > 0 || draftCount > 0) && (
+                        <button
+                          type="button"
+                          className={`search-mode-btn${searchPanelMode === 'facets' ? ' is-active' : ''}`}
+                          aria-label="点选作品类型与 CV 标签"
+                          title="点选作品类型与 CV 标签"
+                          aria-pressed={searchPanelMode === 'facets'}
+                          onMouseDown={event => event.preventDefault()}
+                          onClick={toggleFacetsPanel}
+                        >
+                          <Tags size={15} />
+                          {(searchPanelMode === 'facets' ? draftCount : appliedFacetCount) > 0 && (
+                            <span className="search-mode-badge">
+                              {searchPanelMode === 'facets' ? draftCount : appliedFacetCount}
+                            </span>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    {searchPanelMode === 'history' && recentSearches.length > 0 && (
+                      <button
+                        type="button"
+                        className="search-history-icon"
+                        aria-label="清空搜索记录"
+                        title="清空搜索记录"
+                        onMouseDown={event => event.preventDefault()}
+                        onClick={() => setRecentSearches([])}
+                      >
+                        <Trash2 size={15} />
+                      </button>
+                    )}
                   </div>
-                  <div className="search-history-list">
-                    {searchSuggestions.map(term => (
-                      <div key={term} className="search-history-row" role="option" aria-selected={false}>
-                        <button
-                          type="button"
-                          className="search-history-pick"
-                          onMouseDown={event => event.preventDefault()}
-                          onClick={() => {
-                            resetLibraryScroll();
-                            setQuery(term);
-                            recordRecentSearch(term);
-                            setSearchOpen(false);
-                            searchInputRef.current?.blur();
-                          }}
-                        >
-                          <Clock3 size={14} />
-                          <span>{term}</span>
-                        </button>
-                        <button
-                          type="button"
-                          className="search-history-icon"
-                          aria-label={`删除搜索记录 ${term}`}
-                          title="删除"
-                          onMouseDown={event => event.preventDefault()}
-                          onClick={() => setRecentSearches(prev => removeRecentSearch(prev, term))}
-                        >
-                          <X size={15} />
-                        </button>
+                  {searchPanelMode === 'history' ? (
+                    searchSuggestions.length > 0 && (
+                      <div className="search-history-list">
+                        {searchSuggestions.map(term => (
+                          <div key={term} className="search-history-row" role="option" aria-selected={false}>
+                            <button
+                              type="button"
+                              className="search-history-pick"
+                              onMouseDown={event => event.preventDefault()}
+                              onClick={() => {
+                                resetLibraryScroll();
+                                setQuery(term);
+                                recordRecentSearch(term);
+                                setSearchOpen(false);
+                                setSearchPanelMode('history');
+                                searchInputRef.current?.blur();
+                              }}
+                            >
+                              <Clock3 size={14} />
+                              <span>{term}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="search-history-icon"
+                              aria-label={`删除搜索记录 ${term}`}
+                              title="删除"
+                              onMouseDown={event => event.preventDefault()}
+                              onClick={() => setRecentSearches(prev => removeRecentSearch(prev, term))}
+                            >
+                              <X size={15} />
+                            </button>
+                          </div>
+                        ))}
                       </div>
-                    ))}
-                  </div>
+                    )
+                  ) : (
+                    <>
+                      <div className="search-facets-body">
+                        {facetCatalog.tags.length > 0 && (
+                          <section className="search-facet-section is-tag" aria-label="作品类型标签">
+                            <div className="search-facet-head">
+                              <span className="search-facet-label" title="作品类型标签" aria-label="作品类型标签">
+                                <Tag size={13} />
+                              </span>
+                              <span className="search-facet-count">{visibleTagFacets.length}</span>
+                            </div>
+                            {visibleTagFacets.length > 0 && (
+                              <div className="search-facet-chips">
+                                {visibleTagFacets.map(item => {
+                                  const isSelected = hasFacetValue(draftFilter.tags, item.value);
+                                  return (
+                                    <button
+                                      key={`tag:${item.value}`}
+                                      type="button"
+                                      className={`search-facet-chip is-tag${isSelected ? ' is-selected' : ''}`}
+                                      aria-pressed={isSelected}
+                                      onMouseDown={event => event.preventDefault()}
+                                      onClick={() => toggleDraftFacet('tag', item.value)}
+                                    >
+                                      <span>{item.value}</span>
+                                      <small>{item.count}</small>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </section>
+                        )}
+                        {facetCatalog.cvs.length > 0 && (
+                          <section className="search-facet-section is-cv" aria-label="CV">
+                            <div className="search-facet-head">
+                              <span className="search-facet-label" title="CV" aria-label="CV">
+                                <Mic size={13} />
+                              </span>
+                              <span className="search-facet-count">{visibleCvFacets.length}</span>
+                            </div>
+                            {visibleCvFacets.length > 0 && (
+                              <div className="search-facet-chips">
+                                {visibleCvFacets.map(item => {
+                                  const isSelected = hasFacetValue(draftFilter.cvs, item.value);
+                                  return (
+                                    <button
+                                      key={`cv:${item.value}`}
+                                      type="button"
+                                      className={`search-facet-chip is-cv${isSelected ? ' is-selected' : ''}`}
+                                      aria-pressed={isSelected}
+                                      onMouseDown={event => event.preventDefault()}
+                                      onClick={() => toggleDraftFacet('cv', item.value)}
+                                    >
+                                      <span>{item.value}</span>
+                                      <small>{item.count}</small>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </section>
+                        )}
+                        {visibleTagFacets.length === 0 && visibleCvFacets.length === 0 && (
+                          <div className="search-facets-empty" aria-label="无匹配标签">
+                            <Search size={18} />
+                          </div>
+                        )}
+                      </div>
+                      <div className="search-facets-footer">
+                        <div className="search-facets-summary">
+                          {draftFilter.tags.length > 0 && (
+                            <span title="已选作品类型标签"><Tag size={12} />{draftFilter.tags.length}</span>
+                          )}
+                          {draftFilter.cvs.length > 0 && (
+                            <span title="已选 CV"><Mic size={12} />{draftFilter.cvs.length}</span>
+                          )}
+                        </div>
+                        <div className="search-facets-actions">
+                          <button
+                            type="button"
+                            className="search-facets-reset"
+                            aria-label="清空已选标签"
+                            title="清空已选标签"
+                            disabled={draftCount === 0}
+                            onMouseDown={event => event.preventDefault()}
+                            onClick={clearDraftFilter}
+                          >
+                            <RotateCcw size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            className="search-facets-confirm"
+                            aria-label="确认搜索"
+                            title="确认搜索"
+                            disabled={draftCount === 0 && appliedFacetCount === 0 && !query.trim()}
+                            onMouseDown={event => event.preventDefault()}
+                            onClick={commitFacetSearch}
+                          >
+                            <Search size={15} />
+                            {draftCount > 0 && <span>{draftCount}</span>}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </form>
@@ -2941,9 +3223,56 @@ function App() {
           )}
 
           {libraryFilter && (
-            <div className="active-filter">
-              <span>{filterPrefix}：{libraryFilter.value}</span>
-              <button onClick={clearLibraryFilter} aria-label={`清除 ${libraryFilter.value} 筛选`}><X size={16} />清除</button>
+            <div className="active-filter" role="group" aria-label="已应用的筛选条件">
+              <div className="active-filter-chips">
+                {libraryFilter.circle && (
+                  <button
+                    type="button"
+                    className="active-filter-chip is-circle"
+                    aria-label={`移除社团筛选 ${libraryFilter.circle}`}
+                    onClick={() => removeActiveFilterItem('circle', libraryFilter.circle!)}
+                  >
+                    <Users size={12} />
+                    <span>{libraryFilter.circle}</span>
+                    <X size={12} />
+                  </button>
+                )}
+                {libraryFilter.tags.map(tag => (
+                  <button
+                    key={`active-tag:${tag}`}
+                    type="button"
+                    className="active-filter-chip is-tag"
+                    aria-label={`移除标签筛选 ${tag}`}
+                    onClick={() => removeActiveFilterItem('tag', tag)}
+                  >
+                    <Tag size={12} />
+                    <span>{tag}</span>
+                    <X size={12} />
+                  </button>
+                ))}
+                {libraryFilter.cvs.map(cv => (
+                  <button
+                    key={`active-cv:${cv}`}
+                    type="button"
+                    className="active-filter-chip is-cv"
+                    aria-label={`移除 CV 筛选 ${cv}`}
+                    onClick={() => removeActiveFilterItem('cv', cv)}
+                  >
+                    <Mic size={12} />
+                    <span>{cv}</span>
+                    <X size={12} />
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="active-filter-clear"
+                onClick={clearLibraryFilter}
+                aria-label="清除筛选"
+                title="清除筛选"
+              >
+                <X size={16} />
+              </button>
             </div>
           )}
 
