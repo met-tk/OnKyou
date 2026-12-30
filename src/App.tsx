@@ -553,7 +553,22 @@ export default function App() {
   };
   const recentSearches = sanitizeRecentSearches(library.settings.recentSearches);
   const searchSuggestions = filterRecentSearches(recentSearches, query);
-  const facetCatalog = useMemo(() => collectSearchFacets(library.works), [library.works]);
+  const activePlaylist = useMemo(
+    () => library.playlists.find(playlist => playlist.id === playlistId),
+    [library.playlists, playlistId],
+  );
+  const facetScopeWorks = useMemo(() => {
+    if (view === 'favorites') return library.works.filter(work => work.favorite);
+    if (view === 'recent') return library.works.filter(work => Boolean(work.lastPlayedAt));
+    if (view === 'playlist') {
+      if (!activePlaylist) return [];
+      const ids = new Set(activePlaylist.workIds);
+      return library.works.filter(work => ids.has(work.id));
+    }
+    if (view === 'root') return library.works.filter(work => work.rootId === activeRootId);
+    return library.works;
+  }, [library.works, view, activePlaylist, activeRootId]);
+  const facetCatalog = useMemo(() => collectSearchFacets(facetScopeWorks), [facetScopeWorks]);
   const hasFacets = facetCatalog.tags.length > 0 || facetCatalog.cvs.length > 0;
   const visibleTagFacets = useMemo(
     () => filterFacetItems(facetCatalog.tags, query, draftFilter.tags),
@@ -676,7 +691,6 @@ export default function App() {
   };
   const filterByTag = (tag: string) => { setQuery(''); setFormat('all'); openPage({ view: 'all', selected: null, playlistId: null, rootId: null, tags: [tag], cvs: [] }); };
   const activeWork = library.works.find(work => work.id === selected);
-  const activePlaylist = library.playlists.find(playlist => playlist.id === playlistId);
   const activeRoot = library.roots.find(root => root.id === activeRootId);
   const activeRootWorkIds = view === 'root' && activeRootId
     ? library.works.filter(work => work.rootId === activeRootId).map(work => work.id)
@@ -701,10 +715,7 @@ export default function App() {
               : sort === 'release-asc' ? compareReleaseDate(a, b, 'asc')
                 : sort === 'recent' ? (b.lastPlayedAt || '').localeCompare(a.lastPlayedAt || '')
                   : b.addedAt.localeCompare(a.addedAt);
-  const filtered = library.works.reduce<Array<{ work: Work; score: number }>>((acc, work) => {
-    if (view === 'favorites' && !work.favorite || view === 'recent' && !work.lastPlayedAt) return acc;
-    if (view === 'playlist' && !activePlaylist?.workIds.includes(work.id)) return acc;
-    if (view === 'root' && work.rootId !== activeRootId) return acc;
+  const filtered = facetScopeWorks.reduce<Array<{ work: Work; score: number }>>((acc, work) => {
     if (format !== 'all' && !work.formats.includes(format)) return acc;
     if (!matchesStructuredFilter(work, appliedFilter)) return acc;
     if (searchTokens.length > 0) {

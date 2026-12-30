@@ -744,7 +744,42 @@ function App() {
     () => ({ tags: libraryFilter?.tags ?? [], cvs: libraryFilter?.cvs ?? [] }),
     [libraryFilter],
   );
-  const facetCatalog = useMemo(() => collectSearchFacets(library?.works ?? []), [library?.works]);
+  const currentRoot = useMemo(() => {
+    if (!shelf.startsWith(ROOT_SHELF_PREFIX)) return null;
+    const rid = shelf.slice(ROOT_SHELF_PREFIX.length);
+    return (library?.roots ?? []).find(root => root.id === rid) ?? null;
+  }, [library, shelf]);
+
+  const currentPlaylist = useMemo(() => (
+    shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !shelf.startsWith(ROOT_SHELF_PREFIX)
+      ? library?.playlists.find(list => list.id === shelf) ?? null
+      : null
+  ), [library, shelf]);
+
+  const shelfWorks = useMemo(() => {
+    if (shelf === 'recent') {
+      return (library?.works ?? [])
+        .filter(item => Boolean(item.lastPlayedAt))
+        .slice()
+        .sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
+    }
+    if (shelf === 'favorites') {
+      return (library?.works ?? []).filter(item => item.favorite);
+    }
+    if (currentRoot) {
+      return (library?.works ?? []).filter(item => item.rootId === currentRoot.id);
+    }
+    if (currentPlaylist) {
+      const orderMap = new Map(currentPlaylist.workIds.map((id, idx) => [id, idx]));
+      return (library?.works ?? [])
+        .filter(item => orderMap.has(item.id))
+        .slice()
+        .sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
+    }
+    return library?.works ?? [];
+  }, [library, shelf, currentRoot, currentPlaylist]);
+
+  const facetCatalog = useMemo(() => collectSearchFacets(shelfWorks), [shelfWorks]);
   const hasFacets = facetCatalog.tags.length > 0 || facetCatalog.cvs.length > 0;
   const visibleTagFacets = useMemo(
     () => filterFacetItems(facetCatalog.tags, query, draftFilter.tags),
@@ -2536,12 +2571,6 @@ function App() {
     );
   });
 
-  const currentRoot = useMemo(() => {
-    if (!shelf.startsWith(ROOT_SHELF_PREFIX)) return null;
-    const rid = shelf.slice(ROOT_SHELF_PREFIX.length);
-    return (library?.roots ?? []).find(root => root.id === rid) ?? null;
-  }, [library, shelf]);
-
   const rootCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const item of library?.works ?? []) {
@@ -2554,36 +2583,10 @@ function App() {
     currentRoot ? (library?.works ?? []).filter(item => item.rootId === currentRoot.id).map(item => item.id) : null
   ), [library, currentRoot]);
 
-  const currentPlaylist = useMemo(() => (
-    shelf !== 'all' && shelf !== 'recent' && shelf !== 'favorites' && !shelf.startsWith(ROOT_SHELF_PREFIX)
-      ? library?.playlists.find(list => list.id === shelf) ?? null
-      : null
-  ), [library, shelf]);
-
   const filteredWorks = useMemo(() => {
-    let base: MobileWork[];
-    if (shelf === 'recent') {
-      base = (library?.works ?? [])
-        .filter(item => Boolean(item.lastPlayedAt))
-        .slice()
-        .sort((a, b) => String(b.lastPlayedAt || '').localeCompare(String(a.lastPlayedAt || '')));
-    } else if (shelf === 'favorites') {
-      base = (library?.works ?? []).filter(item => item.favorite);
-    } else if (currentRoot) {
-      base = (library?.works ?? []).filter(item => item.rootId === currentRoot.id);
-    } else if (currentPlaylist) {
-      const orderMap = new Map(currentPlaylist.workIds.map((id, idx) => [id, idx]));
-      base = (library?.works ?? [])
-        .filter(item => orderMap.has(item.id))
-        .slice()
-        .sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
-    } else {
-      base = library?.works ?? [];
-    }
-
     const tokens = tokenizeSearchQuery(query);
     const scored: Array<{ item: MobileWork; score: number }> = [];
-    for (const item of base) {
+    for (const item of shelfWorks) {
       const matchesFilter = !libraryFilter
         || ((!libraryFilter.circle || item.circle === libraryFilter.circle)
           && matchesStructuredFilter(item, libraryFilter));
@@ -2620,7 +2623,7 @@ function App() {
       return matched.slice().sort(compareBase);
     }
     return matched;
-  }, [library, shelf, currentRoot, currentPlaylist, query, libraryFilter, formatFilter, sortMode]);
+  }, [shelfWorks, shelf, currentPlaylist, query, libraryFilter, formatFilter, sortMode]);
 
   const featuredRecentWork = useMemo(() => {
     if (shelf !== 'all' || query.trim() || libraryFilter || formatFilter !== 'all' || selectMode) return null;
