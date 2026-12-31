@@ -1,7 +1,10 @@
-import { useEffect, useState } from 'react';
-import { Check, Copy, FolderSync, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Check, Copy, Eye, EyeOff, FolderSync, Image as ImageIcon, RefreshCw, X } from 'lucide-react';
 import type { BatchOrganizeResult, LibraryAPI, OrganizePreviewItem, OrganizeResult } from './types';
 import { formatIpcError } from './defaults';
+import { buildOrganizePreviewView } from '../shared/organizePreview';
+
+const PREVIEW_DISPLAY_LIMIT = 120;
 
 interface Props {
   api: LibraryAPI;
@@ -20,6 +23,7 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
   const [loading, setLoading] = useState(true);
   const [executing, setExecuting] = useState(false);
   const [forceIcon, setForceIcon] = useState(false);
+  const [hideUnchanged, setHideUnchanged] = useState(true);
   const [error, setError] = useState('');
 
   useEffect(() => {
@@ -37,10 +41,24 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
     return () => { active = false; };
   }, [api, workIds, forceIcon]);
 
-  const readyItems = items.filter(item => item.status === 'ready');
-  const unchangedCount = items.filter(item => item.status === 'unchanged').length;
-  const conflictCount = items.filter(item => item.status === 'conflict').length;
-  const skipCount = items.filter(item => item.status === 'skip').length;
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || executing) return;
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', keydown);
+    return () => window.removeEventListener('keydown', keydown);
+  }, [executing, onClose]);
+
+  const readyItems = useMemo(() => items.filter(item => item.status === 'ready'), [items]);
+  const unchangedCount = useMemo(() => items.filter(item => item.status === 'unchanged').length, [items]);
+  const conflictCount = useMemo(() => items.filter(item => item.status === 'conflict').length, [items]);
+  const skipCount = useMemo(() => items.filter(item => item.status === 'skip').length, [items]);
+  const { displayedItems, hiddenUnchangedCount, truncatedCount } = useMemo(
+    () => buildOrganizePreviewView(items, { hideUnchanged, limit: PREVIEW_DISPLAY_LIMIT }),
+    [items, hideUnchanged],
+  );
 
   const confirm = async () => {
     if (!readyItems.length || executing) return;
@@ -95,6 +113,17 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
           )}
           <button
             type="button"
+            className={`icon-button${hideUnchanged && unchangedCount > 0 ? ' active' : ''}`}
+            aria-label={unchangedCount === 0 ? '当前没有无需变更的项目' : hideUnchanged ? `显示无需变更的 ${unchangedCount} 项` : `隐藏无需变更的 ${unchangedCount} 项`}
+            aria-pressed={hideUnchanged}
+            title={unchangedCount === 0 ? '当前没有无需变更的项目' : hideUnchanged ? `已隐藏 ${unchangedCount} 项无需变更（点击显示）` : `隐藏 ${unchangedCount} 项无需变更`}
+            onClick={() => setHideUnchanged(prev => !prev)}
+            disabled={executing || loading || unchangedCount === 0}
+          >
+            {hideUnchanged ? <EyeOff size={16} /> : <Eye size={16} />}
+          </button>
+          <button
+            type="button"
             className={`icon-button${forceIcon ? ' active' : ''}`}
             aria-label="强制重绘全部图标"
             aria-pressed={forceIcon}
@@ -114,9 +143,14 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
             <p className="playlist-dialog-error" role="alert">{error}</p>
           ) : items.length === 0 ? (
             <p className="playlist-dialog-empty">没有可整理的作品。</p>
+          ) : displayedItems.length === 0 && hiddenUnchangedCount > 0 ? (
+            <div className="organize-hidden-empty">
+              <EyeOff size={22} />
+              <p>全部 {hiddenUnchangedCount} 项均无需变更（已隐藏）</p>
+            </div>
           ) : (
             <div className="organize-preview-list">
-              {items.slice(0, 120).map(item => (
+              {displayedItems.map(item => (
                 <div key={item.workId} className={`organize-preview-item is-${item.status}`}>
                   <div className="organize-preview-top">
                     <strong>{item.title}</strong>
@@ -130,7 +164,7 @@ export default function OrganizeModal({ api, workIds, activePlayingWorkId, stopP
                   </div>
                 </div>
               ))}
-              {items.length > 120 && <p className="playlist-dialog-note">仅展示前 120 项，确认后将处理全部可变更项目。</p>}
+              {truncatedCount > 0 && <p className="playlist-dialog-note">仅展示前 {PREVIEW_DISPLAY_LIMIT} 项（另有 {truncatedCount} 项未展开），确认后将处理全部可变更项目。</p>}
             </div>
           )}
 
