@@ -86,10 +86,10 @@ final class LocalLibraryStore {
 
     private static final long MAX_TEXT_BYTES = 1024 * 1024L;
     private static final long MAX_SUBTITLE_BYTES = 2 * 1024 * 1024L;
-    private static final long MAX_IMAGE_BYTES = 16 * 1024 * 1024L;
-    private static final long MAX_COVER_UPLOAD_BYTES = 12 * 1024 * 1024L;
-    private static final long MAX_THUMB_CACHE_BYTES = 128 * 1024 * 1024L;
-    private static final int THUMB_MAX_DIM = 768;
+    private static final long MAX_IMAGE_BYTES = ImageTranscoder.MAX_INPUT_IMAGE_BYTES;
+    private static final long MAX_COVER_UPLOAD_BYTES = ImageTranscoder.MAX_COVER_UPLOAD_BYTES;
+    private static final long MAX_THUMB_CACHE_BYTES = ImageTranscoder.MAX_IMAGE_CACHE_BYTES;
+    private static final int THUMB_MAX_DIM = ImageTranscoder.THUMB_MAX_DIM;
     private static final int FINGERPRINT_CACHE_VERSION = 1;
     private static final int MAX_VANISHED_FINGERPRINTS = 5000;
 
@@ -987,7 +987,7 @@ final class LocalLibraryStore {
             throw new IOException("无法创建图片缓存目录");
         }
         String hash = sha256Hex(cacheKeySource);
-        String prefix = hash + (thumb ? "_t" : "_o");
+        String prefix = hash + (thumb ? "_t2" : "_o2");
         while (true) {
             synchronized (thumbLock) {
                 File[] existing = thumbCacheDir.listFiles((dir, name) -> name.startsWith(prefix + "."));
@@ -1005,20 +1005,32 @@ final class LocalLibraryStore {
             }
         }
 
+        File rawTemp = null;
         try {
             File outFile;
-            if (thumb) {
-                outFile = new File(thumbCacheDir, prefix + ".jpg");
-                byte[] raw = localCoverFile != null ? readFileBytes(localCoverFile, MAX_IMAGE_BYTES) : readUriBytes(sourceDocUri, MAX_IMAGE_BYTES);
-                writeThumbnailJpeg(raw, outFile);
-            } else {
-                if (localCoverFile != null) return localCoverFile;
-                byte[] raw = readUriBytes(sourceDocUri, MAX_IMAGE_BYTES);
-                String ext = detectImageExtension(raw);
-                if (ext == null) ext = "jpg";
-                outFile = new File(thumbCacheDir, prefix + "." + ext);
-                writeBytesAtomic(outFile, raw);
+            if (!thumb && localCoverFile != null && !ImageTranscoder.shouldTranscodeFile(localCoverFile, false)) {
+                return localCoverFile;
             }
+            File sourceFile;
+            if (localCoverFile != null) {
+                sourceFile = localCoverFile;
+            } else {
+                rawTemp = File.createTempFile("raw_", ".tmp", thumbCacheDir);
+                try (InputStream in = context.getContentResolver().openInputStream(sourceDocUri)) {
+                    ImageTranscoder.copyBoundedToFile(in, rawTemp, MAX_IMAGE_BYTES, "图片体积超出限制（最大 128 MB）");
+                }
+                sourceFile = rawTemp;
+            }
+            outFile = ImageTranscoder.materializeForDisplay(
+                    sourceFile,
+                    thumbCacheDir,
+                    prefix,
+                    "jpg",
+                    thumb ? THUMB_MAX_DIM : ImageTranscoder.VIEW_MAX_DIM,
+                    thumb ? 86 : 92,
+                    thumb,
+                    false
+            );
 
             synchronized (thumbLock) {
                 outFile.setLastModified(System.currentTimeMillis());
@@ -1026,6 +1038,7 @@ final class LocalLibraryStore {
             }
             return outFile;
         } finally {
+            if (rawTemp != null && rawTemp.exists()) rawTemp.delete();
             synchronized (thumbLock) {
                 inflightThumbKeys.remove(prefix);
                 thumbLock.notifyAll();
@@ -1088,17 +1101,30 @@ final class LocalLibraryStore {
         synchronized (stateLock) {
             if (findWorkLocked(workId) == null) throw new IllegalArgumentException("未找到作品");
         }
-        byte[] bytes = readUriBytes(imageUri, MAX_COVER_UPLOAD_BYTES);
-        String ext = detectImageExtension(bytes);
-        if (ext == null) throw new IOException("不支持的封面格式");
         if (!coverDir.mkdirs() && !coverDir.isDirectory()) throw new IOException("无法创建封面目录");
-        String fileName = "custom_" + workId + "_" + System.currentTimeMillis() + "." + ext;
-        File dest = new File(coverDir, fileName);
+        File rawTemp = File.createTempFile("cover_raw_", ".tmp", coverDir);
+        File dest = null;
         synchronized (stateLock) {
             inflightCoverWrites++;
         }
         try {
-            writeBytesAtomic(dest, bytes);
+            try (InputStream in = context.getContentResolver().openInputStream(imageUri)) {
+                ImageTranscoder.copyBoundedToFile(in, rawTemp, MAX_COVER_UPLOAD_BYTES, "封面体积超出限制（最大 64 MB）");
+            }
+            String ext = ImageTranscoder.detectExtension(rawTemp);
+            if (ext == null) throw new IOException("不支持的封面格式");
+            String baseName = "custom_" + workId + "_" + System.currentTimeMillis();
+            dest = ImageTranscoder.materializeForDisplay(
+                    rawTemp,
+                    coverDir,
+                    baseName,
+                    ext,
+                    ImageTranscoder.COVER_UPLOAD_MAX_DIM,
+                    90,
+                    false,
+                    false
+            );
+            String fileName = dest.getName();
             String oldCoverFile = null;
             synchronized (stateLock) {
                 JSONObject work = findWorkLocked(workId);
@@ -1107,15 +1133,25 @@ final class LocalLibraryStore {
                     throw new IllegalArgumentException("未找到作品");
                 }
                 oldCoverFile = work.optString("coverCacheFile", "");
+                long oldRevision = state.optLong("revision", 1L);
                 work.put("coverCacheFile", fileName);
-                bumpRevisionLocked();
-                saveStateLocked();
+                try {
+                    bumpRevisionLocked();
+                    saveStateLocked();
+                } catch (Exception err) {
+                    if (oldCoverFile.isEmpty()) work.remove("coverCacheFile");
+                    else work.put("coverCacheFile", oldCoverFile);
+                    state.put("revision", oldRevision);
+                    dest.delete();
+                    throw err;
+                }
                 if (!oldCoverFile.isEmpty() && !oldCoverFile.equals(fileName)) {
                     deleteSafeCoverFile(oldCoverFile);
                 }
                 return sanitizeWork(work);
             }
         } finally {
+            if (rawTemp.exists()) rawTemp.delete();
             synchronized (stateLock) {
                 inflightCoverWrites = Math.max(0, inflightCoverWrites - 1);
             }
@@ -3035,60 +3071,6 @@ final class LocalLibraryStore {
         }
     }
 
-    private void writeThumbnailJpeg(byte[] raw, File dest) throws Exception {
-        BitmapFactory.Options bounds = new BitmapFactory.Options();
-        bounds.inJustDecodeBounds = true;
-        BitmapFactory.decodeByteArray(raw, 0, raw.length, bounds);
-        int w = bounds.outWidth;
-        int h = bounds.outHeight;
-        if (w <= 0 || h <= 0) {
-            writeBytesAtomic(dest, raw);
-            return;
-        }
-        int sample = 1;
-        while ((w / sample) > THUMB_MAX_DIM * 2 || (h / sample) > THUMB_MAX_DIM * 2) {
-            sample *= 2;
-        }
-        BitmapFactory.Options opts = new BitmapFactory.Options();
-        opts.inSampleSize = sample;
-        Bitmap decoded = BitmapFactory.decodeByteArray(raw, 0, raw.length, opts);
-        if (decoded == null) {
-            writeBytesAtomic(dest, raw);
-            return;
-        }
-        Bitmap scaled = decoded;
-        try {
-            int maxDim = Math.max(decoded.getWidth(), decoded.getHeight());
-            if (maxDim > THUMB_MAX_DIM) {
-                float ratio = THUMB_MAX_DIM / (float) maxDim;
-                int tw = Math.max(1, Math.round(decoded.getWidth() * ratio));
-                int th = Math.max(1, Math.round(decoded.getHeight() * ratio));
-                scaled = Bitmap.createScaledBitmap(decoded, tw, th, true);
-            }
-            File dir = dest.getParentFile();
-            if (dir != null && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("无法创建缩略图目录");
-            File tmp = File.createTempFile("thumb_", ".tmp", dir);
-            try (FileOutputStream out = new FileOutputStream(tmp)) {
-                if (!scaled.compress(Bitmap.CompressFormat.JPEG, 86, out)) {
-                    throw new IOException("无法编码缩略图");
-                }
-                out.getFD().sync();
-            } catch (Exception err) {
-                tmp.delete();
-                throw err;
-            }
-            if (!tmp.renameTo(dest)) {
-                if (!dest.exists() || !dest.delete() || !tmp.renameTo(dest)) {
-                    tmp.delete();
-                    throw new IOException("无法保存缩略图");
-                }
-            }
-        } finally {
-            if (scaled != decoded) scaled.recycle();
-            decoded.recycle();
-        }
-    }
-
     private void writeBytesAtomic(File dest, byte[] bytes) throws IOException {
         File dir = dest.getParentFile();
         if (dir != null && !dir.mkdirs() && !dir.isDirectory()) throw new IOException("无法创建目标目录");
@@ -3109,7 +3091,9 @@ final class LocalLibraryStore {
     }
 
     private void trimThumbCacheLocked() {
-        File[] files = thumbCacheDir.listFiles();
+        long staleBefore = System.currentTimeMillis() - 10 * 60_000L;
+        File[] files = thumbCacheDir.listFiles((dir, name) ->
+                !name.endsWith(".tmp") || new File(dir, name).lastModified() < staleBefore);
         if (files == null) return;
         long total = 0L;
         for (File f : files) total += f.length();
@@ -3253,15 +3237,7 @@ final class LocalLibraryStore {
     }
 
     private static String detectImageExtension(byte[] b) {
-        if (b == null || b.length < 12) return null;
-        if ((b[0] & 0xFF) == 0xFF && (b[1] & 0xFF) == 0xD8 && (b[2] & 0xFF) == 0xFF) return "jpg";
-        if ((b[0] & 0xFF) == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return "png";
-        if (b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return "webp";
-        if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return "gif";
-        if (b[0] == 'B' && b[1] == 'M') return "bmp";
-        if (b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p'
-                && ((b[8] == 'a' && b[9] == 'v' && b[10] == 'i' && (b[11] == 'f' || b[11] == 's')))) return "avif";
-        return null;
+        return ImageTranscoder.detectExtensionFromHeader(b, b == null ? 0 : b.length);
     }
 
     private static String sha256Hex(String value) throws Exception {

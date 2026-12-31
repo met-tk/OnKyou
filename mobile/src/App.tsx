@@ -14,6 +14,7 @@ import {
   type MobileEntry, type MobileSubtitleOption, type MobileUpdateState, type MobileWork, type Pairing,
   type PlaybackState, type QueueItemSummary, type QueueTrack, type RemotePowerStatus, type RemoteShutdownPhase, type SubtitleContentResponse,
 } from './api';
+import { FilePeekOverlay, FilePeekTrigger, type FilePeekState } from './FilePeek';
 import ImageLightbox from './ImageLightbox';
 import MarqueeText from './MarqueeText';
 import PlaylistSheet from './PlaylistSheet';
@@ -505,6 +506,8 @@ function App() {
 
   const [workTab, setWorkTab] = useState<'files' | 'images'>('files');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  const [filePeek, setFilePeek] = useState<FilePeekState | null>(null);
+  const endFilePeek = useCallback(() => setFilePeek(null), []);
   const [sleepSheetOpen, setSleepSheetOpen] = useState(false);
   const sleepSheetOpenRef = useRef(false);
   sleepSheetOpenRef.current = sleepSheetOpen;
@@ -1220,6 +1223,27 @@ function App() {
       setLightboxIndex(null);
     }
   }, [lightboxIndex, imageEntries.length]);
+
+  useEffect(() => {
+    if (!filePeek) return;
+    const dismiss = () => setFilePeek(null);
+    window.addEventListener('pointerup', dismiss);
+    window.addEventListener('pointercancel', dismiss);
+    window.addEventListener('touchend', dismiss);
+    window.addEventListener('touchcancel', dismiss);
+    window.addEventListener('blur', dismiss);
+    return () => {
+      window.removeEventListener('pointerup', dismiss);
+      window.removeEventListener('pointercancel', dismiss);
+      window.removeEventListener('touchend', dismiss);
+      window.removeEventListener('touchcancel', dismiss);
+      window.removeEventListener('blur', dismiss);
+    };
+  }, [filePeek]);
+
+  useEffect(() => {
+    setFilePeek(null);
+  }, [screen, work?.id, workTab, lightboxIndex, textPreviewEntry, queueSheetOpen]);
 
   const backHandlerRef = useRef<() => void>(() => {});
   const escapeActiveRef = useRef(false);
@@ -2514,10 +2538,19 @@ function App() {
   const renderTree = (parent = '', depth = 0): React.ReactNode => entries.filter(entry => entry.parent === parent).map(entry => {
     if (entry.type === 'folder') return (
       <div key={entry.id} className="folder-group">
-        <button className="folder-row" style={{ paddingLeft: `${12 + depth * 12}px` }} onClick={() => toggleFolder(entry.path)} aria-expanded={expanded.has(entry.path)}>
+        <FilePeekTrigger
+          peek={{ id: entry.id, name: entry.name, kind: 'folder', parent: entry.parent }}
+          activePeekId={filePeek?.id ?? null}
+          onPeekStart={setFilePeek}
+          onPeekEnd={endFilePeek}
+          className="folder-row"
+          style={{ paddingLeft: `${12 + depth * 12}px` }}
+          onClick={() => toggleFolder(entry.path)}
+          aria-expanded={expanded.has(entry.path)}
+        >
           {expanded.has(entry.path) ? <ChevronDown size={18} /> : <ChevronRight size={18} />}
           <span className="folder-spine" /><span className="folder-name">{entry.name}</span>
-        </button>
+        </FilePeekTrigger>
         {expanded.has(entry.path) && <div className="folder-children">{renderTree(entry.path, depth + 1)}</div>}
       </div>
     );
@@ -2525,49 +2558,97 @@ function App() {
     if (entry.type === 'video') {
       const active = current && playback.video;
       return (
-        <button key={entry.id} data-entry-id={entry.id} className={`track-row video-row${active ? ' active' : ''}`} aria-current={active || undefined}
-          style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => active ? control('showVideo') : openVideo(entry)}>
+        <FilePeekTrigger
+          key={entry.id}
+          peek={{ id: entry.id, name: entry.name, kind: 'video', extension: entry.extension, size: entry.size, parent: entry.parent }}
+          activePeekId={filePeek?.id ?? null}
+          onPeekStart={setFilePeek}
+          onPeekEnd={endFilePeek}
+          data-entry-id={entry.id}
+          className={`track-row video-row${active ? ' active' : ''}`}
+          aria-current={active || undefined}
+          style={{ paddingLeft: `${14 + depth * 12}px` }}
+          onClick={() => active ? control('showVideo') : openVideo(entry)}
+        >
           <span className="track-icon"><Video size={18} /></span>
           <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
           <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'VIDEO'}</span>
-        </button>
+        </FilePeekTrigger>
       );
     }
     if (entry.type === 'image' && entry.url) {
       const imageIndex = imageEntries.findIndex(item => item.id === entry.id);
       return (
-        <button key={entry.id} data-entry-id={entry.id} className="track-row image-row" style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}>
+        <FilePeekTrigger
+          key={entry.id}
+          peek={{ id: entry.id, name: entry.name, kind: 'image', extension: entry.extension, size: entry.size, parent: entry.parent }}
+          activePeekId={filePeek?.id ?? null}
+          onPeekStart={setFilePeek}
+          onPeekEnd={endFilePeek}
+          data-entry-id={entry.id}
+          className="track-row image-row"
+          style={{ paddingLeft: `${14 + depth * 12}px` }}
+          onClick={() => setLightboxIndex(imageIndex >= 0 ? imageIndex : 0)}
+        >
           <span className="track-icon"><ImageIcon size={18} /></span>
           <span className="track-name">{entry.name}</span>
           <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'IMG'}</span>
-        </button>
+        </FilePeekTrigger>
       );
     }
     if (entry.type === 'text' && librarySource === 'local') {
       return (
-        <button key={entry.id} className="track-row text-row" style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => setTextPreviewEntry(entry)}>
+        <FilePeekTrigger
+          key={entry.id}
+          peek={{ id: entry.id, name: entry.name, kind: 'text', extension: entry.extension, size: entry.size, parent: entry.parent }}
+          activePeekId={filePeek?.id ?? null}
+          onPeekStart={setFilePeek}
+          onPeekEnd={endFilePeek}
+          className="track-row text-row"
+          style={{ paddingLeft: `${14 + depth * 12}px` }}
+          onClick={() => setTextPreviewEntry(entry)}
+        >
           <span className="track-icon"><FileText size={17} /></span>
           <span className="track-name">{entry.name}</span>
           <span className="track-extension">{entry.extension.replace('.', '').toUpperCase() || 'TXT'}</span>
-        </button>
+        </FilePeekTrigger>
       );
     }
     if (entry.type !== 'audio') return null;
     if (entry.extension.toLowerCase() === '.wma') return (
-      <div key={entry.id} className="track-row unsupported" style={{ paddingLeft: `${14 + depth * 12}px` }}>
+      <FilePeekTrigger
+        as="div"
+        key={entry.id}
+        peek={{ id: entry.id, name: entry.name, kind: 'audio', extension: '.wma', size: entry.size, parent: entry.parent }}
+        activePeekId={filePeek?.id ?? null}
+        onPeekStart={setFilePeek}
+        onPeekEnd={endFilePeek}
+        className="track-row unsupported"
+        style={{ paddingLeft: `${14 + depth * 12}px` }}
+      >
         <span className="track-icon"><Music2 size={18} /></span>
         <span className="track-name">{entry.name.replace(/\.[^.]+$/, '')}</span>
         <span className="track-extension">WMA</span>
-      </div>
+      </FilePeekTrigger>
     );
     const active = current && !playback.video;
     const trackTitle = entry.name.replace(/\.[^.]+$/, '');
     return (
-      <button key={entry.id} data-entry-id={entry.id} className={`track-row ${active ? 'active' : ''}`} style={{ paddingLeft: `${14 + depth * 12}px` }} onClick={() => playTrack(entry)}>
+      <FilePeekTrigger
+        key={entry.id}
+        peek={{ id: entry.id, name: entry.name, kind: 'audio', extension: entry.extension, size: entry.size, parent: entry.parent }}
+        activePeekId={filePeek?.id ?? null}
+        onPeekStart={setFilePeek}
+        onPeekEnd={endFilePeek}
+        data-entry-id={entry.id}
+        className={`track-row ${active ? 'active' : ''}`}
+        style={{ paddingLeft: `${14 + depth * 12}px` }}
+        onClick={() => playTrack(entry)}
+      >
         <span className="track-icon">{active && playback.playing ? <Music2 size={18} /> : <Play size={16} fill="currentColor" />}</span>
         {active ? <MarqueeText className="track-name" text={trackTitle} /> : <span className="track-name">{trackTitle}</span>}
         <span className="track-extension">{entry.extension.replace('.', '').toUpperCase()}</span>
-      </button>
+      </FilePeekTrigger>
     );
   });
 
@@ -3906,10 +3987,18 @@ function App() {
                 {entries.length ? (workTab === 'images' && imageEntries.length > 0 ? (
                   <div className="work-image-grid">
                     {imageEntries.map((item, idx) => (
-                      <button key={item.id} type="button" className="work-image-card" onClick={() => setLightboxIndex(idx)}>
+                      <FilePeekTrigger
+                        key={item.id}
+                        peek={{ id: `img:${item.id}`, name: item.name, kind: 'image', extension: item.extension, size: item.size, parent: item.parent }}
+                        activePeekId={filePeek?.id ?? null}
+                        onPeekStart={setFilePeek}
+                        onPeekEnd={endFilePeek}
+                        className="work-image-card"
+                        onClick={() => setLightboxIndex(idx)}
+                      >
                         <Cover path={`${item.url}/thumb`} title={item.name} fallback="image" revision={library?.revision} />
                         <span>{item.name}</span>
-                      </button>
+                      </FilePeekTrigger>
                     ))}
                   </div>
                 ) : <div className="track-tree">{renderTree()}</div>) : !workError && <div className="loading-state"><LoaderCircle className="spin" size={25} />正在读取目录</div>}
@@ -4458,6 +4547,9 @@ function App() {
         queue={queueItems}
         currentIndex={activeQueueIndex}
         playing={playback.playing}
+        activePeekId={filePeek?.id ?? null}
+        onPeekStart={setFilePeek}
+        onPeekEnd={endFilePeek}
         onJump={idx => {
           if (playback.video) {
             const target = playerVideoEntries[idx];
@@ -4517,6 +4609,8 @@ function App() {
           onClose={() => setLightboxIndex(null)}
         />
       )}
+
+      <FilePeekOverlay peek={filePeek} />
     </div>
   );
 }

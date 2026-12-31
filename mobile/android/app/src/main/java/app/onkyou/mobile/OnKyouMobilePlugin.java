@@ -66,8 +66,8 @@ import okhttp3.Response;
 @OptIn(markerClass = UnstableApi.class)
 public final class OnKyouMobilePlugin extends Plugin {
     private static final String CREATOR_URL = "https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0";
-    private static final long MAX_IMAGE_BYTES = 16_000_000L;
-    private static final long MAX_IMAGE_CACHE_BYTES = 128_000_000L;
+    private static final long MAX_IMAGE_BYTES = ImageTranscoder.MAX_INPUT_IMAGE_BYTES;
+    private static final long MAX_IMAGE_CACHE_BYTES = ImageTranscoder.MAX_IMAGE_CACHE_BYTES;
     private static final long REDISCOVER_COOLDOWN_MS = 5_000L;
     private static final int REQ_POST_NOTIFICATIONS = 4103;
     private final ExecutorService io = Executors.newFixedThreadPool(6);
@@ -368,7 +368,11 @@ public final class OnKyouMobilePlugin extends Plugin {
         imageIo.execute(() -> {
             try {
                 call.resolve(new JSObject().put("fileUri", Uri.fromFile(cacheImage(path, revision)).toString()));
-            } catch (Exception failure) { call.reject(failure.getMessage()); }
+            } catch (Exception failure) {
+                call.reject(failure.getMessage());
+            } catch (OutOfMemoryError oom) {
+                call.reject("图片解码内存不足");
+            }
         });
     }
 
@@ -1442,7 +1446,11 @@ public final class OnKyouMobilePlugin extends Plugin {
             try {
                 JSONObject work = localStore.setCoverFromUri(workId, imageUri);
                 call.resolve(new JSObject().put("work", toJsObject(work)).put("library", toJsObject(localStore.getLibrary())));
-            } catch (Exception err) { call.reject(err.getMessage()); }
+            } catch (Exception err) {
+                call.reject(err.getMessage());
+            } catch (OutOfMemoryError oom) {
+                call.reject("封面图片解码内存不足");
+            }
         });
     }
 
@@ -1635,7 +1643,11 @@ public final class OnKyouMobilePlugin extends Plugin {
             try {
                 File f = localStore.getImageFile(path, thumb);
                 call.resolve(new JSObject().put("fileUri", Uri.fromFile(f).toString()));
-            } catch (Exception err) { call.reject(err.getMessage()); }
+            } catch (Exception err) {
+                call.reject(err.getMessage());
+            } catch (OutOfMemoryError oom) {
+                call.reject("图片解码内存不足");
+            }
         });
     }
 
@@ -1931,7 +1943,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     }
 
     private static String coverCacheHash(String fingerprint, String revision, String path) throws Exception {
-        byte[] digest = MessageDigest.getInstance("SHA-256").digest((fingerprint + ":" + revision + ":" + path).getBytes(StandardCharsets.UTF_8));
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(("v2:" + fingerprint + ":" + revision + ":" + path).getBytes(StandardCharsets.UTF_8));
         StringBuilder name = new StringBuilder();
         for (byte value : digest) name.append(String.format("%02x", value & 0xff));
         return name.toString();
@@ -1956,27 +1968,27 @@ public final class OnKyouMobilePlugin extends Plugin {
         try (Response response = executeGetWithReconnect(path)) {
             if (response.body() == null) throw new IOException("图片内容为空");
             long size = response.body().contentLength();
-            if (size > MAX_IMAGE_BYTES) throw new IOException("图片过大");
+            if (size > MAX_IMAGE_BYTES) throw new IOException("图片过大（最大 128 MB）");
             String type = response.header("Content-Type", "").split(";")[0].trim().toLowerCase(java.util.Locale.ROOT);
             if (!type.matches("image/(?:jpeg|png|webp|gif|bmp|avif)")) throw new IOException("不支持的图片类型");
             String extension = type.equals("image/jpeg") ? "jpg" : type.substring("image/".length());
-            image = new File(directory, name + "." + extension);
             File temporary = File.createTempFile(name, ".tmp", directory);
-            try (InputStream input = response.body().byteStream(); FileOutputStream output = new FileOutputStream(temporary)) {
-                byte[] chunk = new byte[32 * 1024];
-                long readSize = 0;
-                int count;
-                while ((count = input.read(chunk)) != -1) {
-                    readSize += count;
-                    if (readSize > MAX_IMAGE_BYTES) throw new IOException("图片过大");
-                    output.write(chunk, 0, count);
-                }
-                if (readSize == 0) throw new IOException("图片内容为空");
-            } catch (Exception failure) {
-                temporary.delete();
-                throw failure;
+            try (InputStream input = response.body().byteStream()) {
+                ImageTranscoder.copyBoundedToFile(input, temporary, MAX_IMAGE_BYTES, "图片过大（最大 128 MB）");
+                boolean isCoverOrThumb = path.endsWith("/cover") || path.endsWith("/thumb");
+                image = ImageTranscoder.materializeForDisplay(
+                        temporary,
+                        directory,
+                        name,
+                        extension,
+                        isCoverOrThumb ? ImageTranscoder.LAN_COVER_MAX_DIM : ImageTranscoder.VIEW_MAX_DIM,
+                        isCoverOrThumb ? 86 : 92,
+                        false,
+                        isCoverOrThumb
+                );
+            } finally {
+                if (temporary.exists()) temporary.delete();
             }
-            if (!temporary.renameTo(image)) { temporary.delete(); throw new IOException("无法保存封面缓存"); }
         }
         synchronized (coverCacheLock) {
             image.setLastModified(System.currentTimeMillis());

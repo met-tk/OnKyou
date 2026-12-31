@@ -1,16 +1,30 @@
 import { ListOrdered, Music2, X } from 'lucide-react';
 import type { QueueItemSummary } from './api';
+import { FilePeekTrigger, type FilePeekState } from './FilePeek';
 
 interface QueueSheetProps {
   open: boolean;
   queue: QueueItemSummary[];
   currentIndex: number;
   playing: boolean;
+  activePeekId?: string | null;
+  onPeekStart?: (state: FilePeekState) => void;
+  onPeekEnd?: () => void;
   onJump: (index: number) => void;
   onClose: () => void;
 }
 
-export default function QueueSheet({ open, queue, currentIndex, playing, onJump, onClose }: QueueSheetProps) {
+export default function QueueSheet({
+  open,
+  queue,
+  currentIndex,
+  playing,
+  activePeekId = null,
+  onPeekStart,
+  onPeekEnd,
+  onJump,
+  onClose,
+}: QueueSheetProps) {
   if (!open) return null;
 
   return (
@@ -29,10 +43,19 @@ export default function QueueSheet({ open, queue, currentIndex, playing, onJump,
         <div className="sleep-sheet-body queue-list">
           {queue.length ? queue.map((item, idx) => {
             const active = idx === currentIndex;
+            const peekId = `queue:${item.workId}:${item.entryId}:${idx}`;
             return (
-              <button
-                key={`${item.workId}:${item.entryId}:${idx}`}
-                type="button"
+              <FilePeekTrigger
+                key={peekId}
+                peek={{
+                  id: peekId,
+                  name: item.title || '音轨',
+                  kind: 'audio',
+                  parent: item.artist || '',
+                }}
+                activePeekId={activePeekId}
+                onPeekStart={onPeekStart}
+                onPeekEnd={onPeekEnd}
                 className={`queue-row ${active ? 'active' : ''}`}
                 onClick={() => onJump(idx)}
               >
@@ -43,7 +66,7 @@ export default function QueueSheet({ open, queue, currentIndex, playing, onJump,
                   <strong>{item.title || '音轨'}</strong>
                   {item.artist && <small>{item.artist}</small>}
                 </span>
-              </button>
+              </FilePeekTrigger>
             );
           }) : <p className="playlist-empty">播放队列为空</p>}
         </div>

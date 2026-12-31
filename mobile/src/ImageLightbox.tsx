@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, LoaderCircle, RotateCw, X, ZoomIn, ZoomOut } from 'lucide-react';
-import { getImage, type MobileEntry } from './api';
+import { evictCachedImage, getImage, type MobileEntry } from './api';
 import MarqueeText from './MarqueeText';
 
 interface ImageLightboxProps {
@@ -147,7 +147,14 @@ function ImageLightbox({ images, index, revision, onChangeIndex, onClose }: Imag
         {!loading && error && (
           <div className="lightbox-status">
             <p>{error}</p>
-            <button type="button" className="subtitle-action" onClick={() => setReloadKey(value => value + 1)}>
+            <button
+              type="button"
+              className="subtitle-action"
+              onClick={() => {
+                evictCachedImage(current.url, revision);
+                setReloadKey(value => value + 1);
+              }}
+            >
               <RotateCw size={14} /> 重试
             </button>
           </div>
@@ -158,6 +165,7 @@ function ImageLightbox({ images, index, revision, onChangeIndex, onClose }: Imag
               src={source}
               alt={current.name}
               onError={() => {
+                evictCachedImage(current.url, revision);
                 setSource(null);
                 setError('图片解码失败或已无法读取。');
               }}
