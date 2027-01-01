@@ -151,10 +151,91 @@ export interface QueueTrack {
   path: string;
 }
 
+export const LIVE_ASR_SUBTITLE_ID = '__onkyou_live_asr__';
+
+export type LiveSubtitleChannelMode = 'dual-merge' | 'mono' | 'left' | 'right';
+
+export type CoveredRange = [number, number];
+
 export interface SubtitleCue {
   startMs: number;
   endMs: number | null;
   text: string;
+  id?: string;
+  seq?: number;
+  channel?: string;
+  translatedText?: string;
+}
+
+export interface LanLiveSubtitleStatus {
+  available: boolean;
+  enabled: boolean;
+  allowLanClients: boolean;
+  runtimeReady: boolean;
+  modelReady: boolean;
+  modelId: string;
+  sidecarState: string;
+  hardwareSummary: string;
+  reason?: string;
+  error: string;
+}
+
+export interface LanLiveSubtitleFocusRequest {
+  workId: string;
+  trackId: string;
+  enabled: boolean;
+  positionMs: number;
+  playing: boolean;
+  seek: boolean;
+  channelMode?: LiveSubtitleChannelMode;
+}
+
+export interface LanLiveSubtitleFocusResponse {
+  sessionActive: boolean;
+  status: string;
+  seq: number;
+  durationMs: number;
+  bufferedUntilMs: number;
+  progressPct: number;
+  coveredRanges: CoveredRange[];
+  complete?: boolean;
+  available?: boolean;
+  reason?: string;
+  error: string;
+}
+
+export interface LanLiveSubtitleCue {
+  id?: string;
+  seq?: number;
+  startMs: number;
+  endMs: number | null;
+  text: string;
+  channel?: string;
+  translatedText?: string;
+}
+
+export interface LanLiveSubtitleFetchResponse {
+  status: string;
+  seq: number;
+  reset: boolean;
+  cues: LanLiveSubtitleCue[];
+  coveredRanges: CoveredRange[];
+  durationMs: number;
+  bufferedUntilMs: number;
+  progressPct: number;
+  complete?: boolean;
+  available?: boolean;
+  reason?: string;
+  error: string;
+}
+
+export interface CachedLiveSubtitleEntry {
+  key: string;
+  modelId: string;
+  durationMs: number;
+  coveredRanges: CoveredRange[];
+  cues: SubtitleCue[];
+  updatedAt: number;
 }
 
 export interface MobileSubtitleOption {
@@ -264,7 +345,10 @@ interface NativeApi {
   getPlayback(): Promise<PlaybackState>;
   getFloatingLyricsState(): Promise<FloatingLyricsState>;
   setFloatingLyrics(options: { enabled?: boolean; locked?: boolean; compactContext?: 'next' | 'prev' }): Promise<FloatingLyricsState>;
-  setFloatingLyricsSubtitle(options: { workId: string; trackId: string; subtitleId: string | null }): Promise<void>;
+  setFloatingLyricsSubtitle(options: { workId: string; trackId: string; subtitleId: string | null; cues?: SubtitleCue[] }): Promise<void>;
+  lanLiveSubtitleStatus(): Promise<LanLiveSubtitleStatus>;
+  lanLiveSubtitleFocus(options: LanLiveSubtitleFocusRequest): Promise<LanLiveSubtitleFocusResponse>;
+  lanLiveSubtitleFetch(options: { workId: string; trackId: string; afterSeq: number }): Promise<LanLiveSubtitleFetchResponse>;
   requestBatteryOptimizationExemption(): Promise<FloatingLyricsState>;
   localGetLibrary(): Promise<LibraryResponse>;
   localPickRoot(): Promise<LibraryResponse>;
@@ -309,7 +393,7 @@ interface NativeApi {
 export const native = registerPlugin<NativeApi>('OnKyouMobile');
 
 export function validApiPath(path: string): boolean {
-  return /^\/v1\/(?:library|power\/(?:status|shutdown|cancel)|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+(?:\/thumb)?|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
+  return /^\/v1\/(?:library|live-subtitles\/status|power\/(?:status|shutdown|cancel)|works\/[A-Za-z0-9_-]+\/(?:entries|cover|tracks\/[A-Za-z0-9_-]+(?:\/subtitles|\/live-subtitles(?:\/focus|\?afterSeq=[0-9]{1,12})?)?|videos\/[A-Za-z0-9_-]+|images\/[A-Za-z0-9_-]+(?:\/thumb)?|subtitles\/[A-Za-z0-9_-]+))$/.test(path);
 }
 
 export function validLocalPath(path: string): boolean {
@@ -417,4 +501,364 @@ export async function fetchSubtitle(source: LibrarySource, workId: string, subti
   return source === 'local'
     ? native.localGetSubtitle({ workId, subtitleId })
     : getJson<SubtitleContentResponse>(`/v1/works/${workId}/subtitles/${subtitleId}`);
+}
+
+// ---- Mobile LAN Live Subtitles API & Local Cache ----
+
+const LIVE_SUB_ENABLED_KEY = 'onkyou.mobile.liveSubtitlesEnabled';
+const LIVE_SUB_CACHE_KEY = 'onkyou.mobile.liveSubtitlesCache.v1';
+const MAX_LIVE_SUB_CACHE_ENTRIES = 12;
+const MAX_LIVE_SUB_CACHE_CHARS = 750_000;
+const SAFE_RESOURCE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function readMobileLiveSubtitlesEnabled(): boolean {
+  try {
+    return localStorage.getItem(LIVE_SUB_ENABLED_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function writeMobileLiveSubtitlesEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(LIVE_SUB_ENABLED_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function normalizeCoveredRanges(raw: unknown): CoveredRange[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const valid: CoveredRange[] = [];
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length < 2) continue;
+    const start = Number(item[0]);
+    const end = Number(item[1]);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    const s = Math.max(0, Math.round(start));
+    const e = Math.max(s, Math.round(end));
+    if (e > s) valid.push([s, e]);
+  }
+  if (valid.length <= 1) return valid;
+  valid.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+  const merged: CoveredRange[] = [valid[0]];
+  for (let i = 1; i < valid.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = valid[i];
+    if (cur[0] <= prev[1] + 500) {
+      if (cur[1] > prev[1]) prev[1] = cur[1];
+    } else {
+      merged.push([cur[0], cur[1]]);
+    }
+  }
+  return merged;
+}
+
+export function isRangeCovered(ranges: CoveredRange[], startMs: number, endMs: number): boolean {
+  if (!ranges.length) return false;
+  const s = Math.max(0, startMs);
+  const e = Math.max(s, endMs);
+  for (const [rs, re] of ranges) {
+    if (rs <= s + 500 && re >= e - 500) return true;
+  }
+  return false;
+}
+
+function normalizeCueTextForDedup(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+export function normalizeLiveSubtitleCues(raw: unknown): SubtitleCue[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: SubtitleCue[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const text = typeof rec.text === 'string' ? rec.text.trim() : '';
+    if (!text) continue;
+    const rawStart = Number(rec.startMs);
+    if (!Number.isFinite(rawStart) || rawStart < 0) continue;
+    const startMs = Math.round(rawStart);
+    const rawEnd = rec.endMs === null || rec.endMs === undefined ? null : Number(rec.endMs);
+    const endMs = rawEnd !== null && Number.isFinite(rawEnd) ? Math.max(startMs, Math.round(rawEnd)) : null;
+    const cue: SubtitleCue = { startMs, endMs, text };
+    if (typeof rec.id === 'string' && rec.id.trim()) cue.id = rec.id.trim();
+    if (typeof rec.seq === 'number' && Number.isFinite(rec.seq)) cue.seq = Math.floor(rec.seq);
+    if (typeof rec.channel === 'string' && rec.channel.trim()) cue.channel = rec.channel.trim();
+    if (typeof rec.translatedText === 'string' && rec.translatedText.trim()) {
+      cue.translatedText = rec.translatedText.trim();
+    }
+    out.push(cue);
+  }
+  return out;
+}
+
+export function mergeLiveSubtitleCues(existing: SubtitleCue[], incoming: LanLiveSubtitleCue[]): SubtitleCue[] {
+  const normalizedIncoming = normalizeLiveSubtitleCues(incoming);
+  if (normalizedIncoming.length === 0) return existing;
+  const result = existing.slice();
+  const byId = new Map<string, number>();
+  for (let i = 0; i < result.length; i++) {
+    const id = result[i].id;
+    if (id) byId.set(id, i);
+  }
+
+  for (const cue of normalizedIncoming) {
+    if (cue.id && byId.has(cue.id)) {
+      const idx = byId.get(cue.id)!;
+      result[idx] = { ...result[idx], ...cue };
+      continue;
+    }
+    const normText = normalizeCueTextForDedup(cue.text);
+    let duplicate = false;
+    for (let i = 0; i < result.length; i++) {
+      const prev = result[i];
+      if (Math.abs(prev.startMs - cue.startMs) > 1500) continue;
+      if (normalizeCueTextForDedup(prev.text) === normText) {
+        if (!prev.translatedText && cue.translatedText) {
+          result[i] = { ...prev, translatedText: cue.translatedText };
+        }
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) continue;
+    const nextIndex = result.length;
+    result.push(cue);
+    if (cue.id) byId.set(cue.id, nextIndex);
+  }
+
+  result.sort((a, b) => (a.startMs - b.startMs)
+    || ((a.endMs ?? a.startMs) - (b.endMs ?? b.startMs))
+    || ((a.seq ?? 0) - (b.seq ?? 0)));
+  return result;
+}
+
+function clampProgressPct(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(100, Math.round(n * 10) / 10));
+}
+
+export async function fetchLanLiveSubtitleStatus(): Promise<LanLiveSubtitleStatus> {
+  const fallback: LanLiveSubtitleStatus = {
+    available: false,
+    enabled: false,
+    allowLanClients: false,
+    runtimeReady: false,
+    modelReady: false,
+    modelId: '',
+    sidecarState: 'unsupported',
+    hardwareSummary: '',
+    error: '',
+  };
+  if (!Capacitor.isNativePlatform()) return fallback;
+  try {
+    const raw = await native.lanLiveSubtitleStatus();
+    if (!raw || typeof raw !== 'object') return fallback;
+    return {
+      available: Boolean(raw.available),
+      enabled: Boolean(raw.enabled),
+      allowLanClients: Boolean(raw.allowLanClients),
+      runtimeReady: Boolean(raw.runtimeReady),
+      modelReady: Boolean(raw.modelReady),
+      modelId: typeof raw.modelId === 'string' ? raw.modelId : '',
+      sidecarState: typeof raw.sidecarState === 'string' ? raw.sidecarState : (raw.available ? 'idle' : 'unsupported'),
+      hardwareSummary: typeof raw.hardwareSummary === 'string' ? raw.hardwareSummary : '',
+      reason: typeof raw.reason === 'string' ? raw.reason : undefined,
+      error: typeof raw.error === 'string' ? raw.error : '',
+    };
+  } catch {
+    return { ...fallback, sidecarState: 'offline' };
+  }
+}
+
+export async function focusLanLiveSubtitle(options: LanLiveSubtitleFocusRequest): Promise<LanLiveSubtitleFocusResponse> {
+  const fallback: LanLiveSubtitleFocusResponse = {
+    sessionActive: false,
+    status: 'offline',
+    seq: 0,
+    durationMs: 0,
+    bufferedUntilMs: 0,
+    progressPct: 0,
+    coveredRanges: [],
+    error: '',
+  };
+  if (!Capacitor.isNativePlatform()) return { ...fallback, status: 'unsupported' };
+  if (!SAFE_RESOURCE_ID_RE.test(options.workId) || !SAFE_RESOURCE_ID_RE.test(options.trackId)) {
+    return { ...fallback, status: 'error', error: '无效的音轨标识' };
+  }
+  try {
+    const raw = await native.lanLiveSubtitleFocus({
+      workId: options.workId,
+      trackId: options.trackId,
+      enabled: Boolean(options.enabled),
+      positionMs: Math.max(0, Math.round(Number(options.positionMs) || 0)),
+      playing: Boolean(options.playing),
+      seek: Boolean(options.seek),
+      ...(options.channelMode ? { channelMode: options.channelMode } : {}),
+    });
+    if (!raw || typeof raw !== 'object') return fallback;
+    const disabledByHost = raw.available === false && raw.reason === 'disabled-by-host';
+    const rawStatus = typeof raw.status === 'string' && raw.status ? raw.status : (raw.sessionActive ? 'running' : 'idle');
+    const isComplete = !disabledByHost && (Boolean(raw.complete) || rawStatus === 'complete');
+    return {
+      sessionActive: Boolean(raw.sessionActive) && !disabledByHost,
+      status: disabledByHost ? 'disabled' : (isComplete ? 'complete' : rawStatus),
+      seq: Math.max(0, Math.floor(Number(raw.seq) || 0)),
+      durationMs: Math.max(0, Math.round(Number(raw.durationMs) || 0)),
+      bufferedUntilMs: Math.max(0, Math.round(Number(raw.bufferedUntilMs) || 0)),
+      progressPct: isComplete ? 100 : clampProgressPct(raw.progressPct),
+      coveredRanges: normalizeCoveredRanges(raw.coveredRanges),
+      complete: isComplete,
+      available: raw.available,
+      reason: raw.reason,
+      error: typeof raw.error === 'string' ? raw.error : '',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export async function fetchLanLiveSubtitle(
+  workId: string,
+  trackId: string,
+  afterSeq = 0,
+): Promise<LanLiveSubtitleFetchResponse> {
+  const safeSeq = Math.max(0, Math.floor(Number(afterSeq) || 0));
+  const fallback: LanLiveSubtitleFetchResponse = {
+    status: 'offline',
+    seq: safeSeq,
+    reset: false,
+    cues: [],
+    coveredRanges: [],
+    durationMs: 0,
+    bufferedUntilMs: 0,
+    progressPct: 0,
+    error: '',
+  };
+  if (!Capacitor.isNativePlatform()) return { ...fallback, status: 'unsupported' };
+  if (!SAFE_RESOURCE_ID_RE.test(workId) || !SAFE_RESOURCE_ID_RE.test(trackId)) {
+    return { ...fallback, status: 'error', error: '无效的音轨标识' };
+  }
+  try {
+    const raw = await native.lanLiveSubtitleFetch({ workId, trackId, afterSeq: safeSeq });
+    if (!raw || typeof raw !== 'object') return fallback;
+    const disabledByHost = raw.available === false && raw.reason === 'disabled-by-host';
+    const rawStatus = typeof raw.status === 'string' && raw.status ? raw.status : 'idle';
+    const isComplete = !disabledByHost && (Boolean(raw.complete) || rawStatus === 'complete');
+    return {
+      status: disabledByHost ? 'disabled' : (isComplete ? 'complete' : rawStatus),
+      seq: Math.max(0, Math.floor(Number(raw.seq) || safeSeq)),
+      reset: Boolean(raw.reset),
+      cues: normalizeLiveSubtitleCues(raw.cues),
+      coveredRanges: normalizeCoveredRanges(raw.coveredRanges),
+      durationMs: Math.max(0, Math.round(Number(raw.durationMs) || 0)),
+      bufferedUntilMs: Math.max(0, Math.round(Number(raw.bufferedUntilMs) || 0)),
+      progressPct: isComplete ? 100 : clampProgressPct(raw.progressPct),
+      complete: isComplete,
+      available: raw.available,
+      reason: raw.reason,
+      error: typeof raw.error === 'string' ? raw.error : '',
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function buildLiveSubtitleCacheKey(scope: string, workId: string, trackId: string): string {
+  return `${scope}:${workId}:${trackId}`;
+}
+
+function loadLiveSubtitleCacheEntries(): CachedLiveSubtitleEntry[] {
+  try {
+    const raw = localStorage.getItem(LIVE_SUB_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is CachedLiveSubtitleEntry => (
+      Boolean(item)
+      && typeof item === 'object'
+      && typeof item.key === 'string'
+      && Array.isArray(item.cues)
+    ));
+  } catch {
+    return [];
+  }
+}
+
+function persistLiveSubtitleCacheEntries(entries: CachedLiveSubtitleEntry[]): void {
+  const list = entries
+    .slice()
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, MAX_LIVE_SUB_CACHE_ENTRIES);
+  while (list.length > 0) {
+    const serialized = JSON.stringify(list);
+    if (serialized.length <= MAX_LIVE_SUB_CACHE_CHARS) {
+      try {
+        localStorage.setItem(LIVE_SUB_CACHE_KEY, serialized);
+        return;
+      } catch {
+        // Storage quota exceeded: evict oldest and retry
+      }
+    }
+    list.pop();
+  }
+  try {
+    localStorage.removeItem(LIVE_SUB_CACHE_KEY);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function readCachedLiveSubtitle(key: string, expectedModelId?: string): CachedLiveSubtitleEntry | null {
+  const entries = loadLiveSubtitleCacheEntries();
+  const idx = entries.findIndex(item => item.key === key);
+  if (idx < 0) return null;
+  const hit = entries[idx];
+  if (expectedModelId && hit.modelId && hit.modelId !== expectedModelId) {
+    return null;
+  }
+  const normalizedCues = normalizeLiveSubtitleCues(hit.cues);
+  if (normalizedCues.length === 0) return null;
+  const normalized: CachedLiveSubtitleEntry = {
+    key: hit.key,
+    modelId: typeof hit.modelId === 'string' ? hit.modelId : '',
+    durationMs: Math.max(0, Math.round(Number(hit.durationMs) || 0)),
+    coveredRanges: normalizeCoveredRanges(hit.coveredRanges),
+    cues: normalizedCues,
+    updatedAt: Date.now(),
+  };
+  entries[idx] = normalized;
+  persistLiveSubtitleCacheEntries(entries);
+  return normalized;
+}
+
+export function writeCachedLiveSubtitle(entry: Omit<CachedLiveSubtitleEntry, 'updatedAt'>): void {
+  if (!entry.key || !entry.cues.length) return;
+  const compactCues: SubtitleCue[] = entry.cues.map(cue => ({
+    startMs: Math.max(0, Math.round(cue.startMs)),
+    endMs: cue.endMs !== null && Number.isFinite(cue.endMs) ? Math.max(0, Math.round(cue.endMs)) : null,
+    text: cue.text,
+    ...(cue.channel ? { channel: cue.channel } : {}),
+    ...(cue.translatedText ? { translatedText: cue.translatedText } : {}),
+  }));
+  const entries = loadLiveSubtitleCacheEntries().filter(item => item.key !== entry.key);
+  entries.unshift({
+    key: entry.key,
+    modelId: entry.modelId || '',
+    durationMs: Math.max(0, Math.round(entry.durationMs || 0)),
+    coveredRanges: normalizeCoveredRanges(entry.coveredRanges),
+    cues: compactCues,
+    updatedAt: Date.now(),
+  });
+  persistLiveSubtitleCacheEntries(entries);
+}
+
+export function clearCachedLiveSubtitles(): void {
+  try {
+    localStorage.removeItem(LIVE_SUB_CACHE_KEY);
+  } catch {
+    // Ignore storage error
+  }
 }

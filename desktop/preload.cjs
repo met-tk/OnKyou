@@ -38,6 +38,28 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   getText: invoke('getText'),
   getTrackSubtitles: invoke('getTrackSubtitles'),
   getSubtitle: invoke('getSubtitle'),
+  getLiveAsrStatus: invoke('getLiveAsrStatus'),
+  probeLiveAsrHardware: invoke('probeLiveAsrHardware'),
+  focusLiveAsrTrack: invoke('focusLiveAsrTrack'),
+  getLiveAsrTrackDelta: invoke('getLiveAsrTrackDelta'),
+  stopLiveAsrTrack: invoke('stopLiveAsrTrack'),
+  unloadLiveAsrModel: invoke('unloadLiveAsrModel'),
+  exportLiveAsrSrt: invoke('exportLiveAsrSrt'),
+  clearLiveAsrCache: invoke('clearLiveAsrCache'),
+  downloadLiveAsrRuntime: invoke('downloadLiveAsrRuntime'),
+  cancelLiveAsrDownload: invoke('cancelLiveAsrDownload'),
+  importLiveAsrRuntime: invoke('importLiveAsrRuntime'),
+  downloadLiveAsrModel: invoke('downloadLiveAsrModel'),
+  importLiveAsrModel: invoke('importLiveAsrModel'),
+  deleteLiveAsrModel: invoke('deleteLiveAsrModel'),
+  pickLiveAsrStorageDir: invoke('pickLiveAsrStorageDir'),
+  openLiveAsrFolder: invoke('openLiveAsrFolder'),
+  onLiveAsrUpdate: callback => {
+    if (typeof callback !== 'function') throw new TypeError('实时字幕状态回调无效。');
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('onkyou:liveAsrUpdate', listener);
+    return () => ipcRenderer.removeListener('onkyou:liveAsrUpdate', listener);
+  },
   updateWork: invoke('updateWork'),
   syncMetadata: invoke('syncMetadata'),
   batchSyncMetadata: invoke('batchSyncMetadata'),

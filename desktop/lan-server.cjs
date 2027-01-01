@@ -21,6 +21,7 @@ const LAN_STREAM_HIGH_WATER_MARK = 256 * 1024;
 const WORK_ID = /^[0-9a-f]{24}$/;
 const WORK_ID_ANY = /^[0-9a-f]{24}$/i;
 const PLAYLIST_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const LIVE_ASR_CHANNEL_MODES = new Set(['dual-merge', 'mono', 'left', 'right']);
 const DEVICE_LIMIT = 16;
 const PAIR_LIFETIME_MS = 5 * 60 * 1000;
 const DEFAULT_PORT = 38271;
@@ -155,6 +156,45 @@ async function optionalBodyJson(req, maxBytes = 4096) {
   return value;
 }
 
+function sanitizeCoveredRanges(raw) {
+  if (!Array.isArray(raw)) return [];
+  const ranges = [];
+  for (const item of raw) {
+    if (!Array.isArray(item) || item.length < 2) continue;
+    const start = Number(item[0]);
+    const end = Number(item[1]);
+    if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start) {
+      ranges.push([Math.round(start), Math.round(end)]);
+    }
+  }
+  return ranges;
+}
+
+function sanitizeLiveCues(raw) {
+  if (!Array.isArray(raw)) return [];
+  const cues = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const startMs = Number(item.startMs);
+    if (!Number.isFinite(startMs) || startMs < 0) continue;
+    const rawEnd = item.endMs === null || item.endMs === undefined ? null : Number(item.endMs);
+    const endMs = rawEnd !== null && Number.isFinite(rawEnd) && rawEnd >= startMs ? Math.round(rawEnd) : null;
+    const text = typeof item.text === 'string' ? item.text : '';
+    if (!text) continue;
+    const cue = {
+      id: typeof item.id === 'string' && item.id ? item.id : `${Math.round(startMs)}-${cues.length}`,
+      seq: Number.isInteger(item.seq) && item.seq >= 0 ? item.seq : 0,
+      startMs: Math.round(startMs),
+      endMs,
+      text,
+    };
+    if (typeof item.channel === 'string' && item.channel) cue.channel = item.channel;
+    if (typeof item.translatedText === 'string' && item.translatedText) cue.translatedText = item.translatedText;
+    cues.push(cue);
+  }
+  return cues;
+}
+
 class LanServer {
   constructor(library, dataDir, options = {}) {
     if (!library || !dataDir) throw new Error('局域网服务缺少音声库或数据目录。');
@@ -162,6 +202,7 @@ class LanServer {
     this.directory = path.join(dataDir, 'lan');
     this.power = options.powerController || createPowerController();
     this.videoTranscoder = new VideoTranscoder(options.videoTools);
+    this.liveAsr = options.liveAsr || null;
     this.onLog = typeof options.onLog === 'function' ? options.onLog : null;
     this.server = null;
     this.discoverySocket = null;
@@ -459,6 +500,9 @@ class LanServer {
       if (next.length === devices.length) throw new Error('配对设备不存在。');
       return next;
     });
+    if (this.liveAsr && typeof this.liveAsr.stopClient === 'function') {
+      await this.liveAsr.stopClient(`lan:${id}`).catch(() => {});
+    }
     return this.listDevices();
   }
 
@@ -607,6 +651,342 @@ class LanServer {
       return;
     }
     json(res, 404, { error: '电源控制接口不存在。' });
+  }
+
+  getLiveAsrHostSettings() {
+    const raw = typeof this.library.getLibrary === 'function' ? this.library.getLibrary()?.settings?.liveAsr : null;
+    return {
+      enabled: raw ? raw.enabled !== false : false,
+      allowLanClients: raw ? raw.allowLanClients !== false : false,
+      modelId: typeof raw?.modelId === 'string' ? raw.modelId : '',
+      channelMode: typeof raw?.channelMode === 'string' && LIVE_ASR_CHANNEL_MODES.has(raw.channelMode) ? raw.channelMode : 'dual-merge',
+    };
+  }
+
+  async resolveWorkSiblingAudioTracks(workId, currentTrackPath) {
+    const indexed = this.getWorkEntryIndex(workId);
+    if (!indexed) return [];
+    const siblings = [];
+    for (const entry of indexed.publicEntries) {
+      if (entry.type !== 'audio' || entry.path === currentTrackPath) continue;
+      try {
+        const audioPath = await this.library.registeredPath(workId, entry.path, ['audio']);
+        siblings.push({
+          workId,
+          trackId: entry.id,
+          trackPath: entry.path,
+          audioPath,
+        });
+      } catch {
+        // 跳过单个无法访问或已被替换的音轨，不影响当前主音轨。
+      }
+    }
+    return siblings;
+  }
+
+  async handleLiveSubtitlesStatusRoute(req, res, parts) {
+    if (parts.length !== 3 || parts[2] !== 'status') {
+      json(res, 404, { error: '实时字幕接口不存在。' });
+      return;
+    }
+    if (req.method !== 'GET') {
+      json(res, 405, { error: '请求方法无效。' });
+      return;
+    }
+    const hostSettings = this.getLiveAsrHostSettings();
+    const enabled = Boolean(hostSettings.enabled);
+    const allowLanClients = Boolean(hostSettings.allowLanClients);
+    let runtimeReady = false;
+    let modelReady = false;
+    let modelId = hostSettings.modelId || '';
+    let sidecarState = 'stopped';
+    let hardwareSummary = '';
+    let errorText = '';
+    if (this.liveAsr && (typeof this.liveAsr.getLanStatus === 'function' || typeof this.liveAsr.getStatus === 'function')) {
+      try {
+        const raw = typeof this.liveAsr.getLanStatus === 'function'
+          ? await this.liveAsr.getLanStatus()
+          : await this.liveAsr.getStatus();
+        runtimeReady = Boolean(raw?.runtimeReady ?? raw?.runtime?.ready);
+        modelId = typeof raw?.modelId === 'string' && raw.modelId ? raw.modelId : modelId;
+        const matchedModel = Array.isArray(raw?.models) ? raw.models.find(item => item && item.id === modelId) : null;
+        modelReady = Boolean(raw?.modelReady ?? raw?.currentModelReady ?? matchedModel?.ready);
+        sidecarState = typeof raw?.sidecarState === 'string'
+          ? raw.sidecarState
+          : (typeof raw?.sidecar?.state === 'string' ? raw.sidecar.state : 'stopped');
+        const rawHw = typeof raw?.hardwareSummary === 'string'
+          ? raw.hardwareSummary
+          : (typeof raw?.hardware?.summary === 'string' ? raw.hardware.summary : '');
+        hardwareSummary = rawHw ? sanitizeLogText(rawHw, 160) : '';
+        errorText = typeof raw?.error === 'string' && raw.error ? sanitizeLogText(raw.error, 180) : '';
+      } catch (err) {
+        errorText = sanitizeLogText(err?.message || '无法读取实时字幕状态。', 180);
+      }
+    }
+    const available = Boolean(this.liveAsr && enabled && allowLanClients && runtimeReady && modelReady);
+    let reason;
+    if (!enabled || !allowLanClients) reason = 'disabled-by-host';
+    else if (!this.liveAsr) reason = 'service-unavailable';
+    else if (!runtimeReady) reason = 'runtime-missing';
+    else if (!modelReady) reason = 'model-missing';
+    json(res, 200, {
+      available,
+      enabled,
+      allowLanClients,
+      runtimeReady,
+      modelReady,
+      modelId,
+      sidecarState,
+      hardwareSummary,
+      error: errorText,
+      ...(reason ? { reason } : {}),
+    });
+  }
+
+  async handleTrackLiveSubtitlesRoute(req, res, url, parts, device) {
+    const workId = parts[2];
+    const trackId = parts[4];
+    const isFocus = parts.length === 7 && parts[6] === 'focus';
+    const isDelta = parts.length === 6;
+    if (!isFocus && !isDelta) {
+      json(res, 404, { error: '实时字幕接口不存在。' });
+      return;
+    }
+
+    if (isFocus) {
+      if (req.method !== 'POST') {
+        json(res, 405, { error: '请求方法无效。' });
+        return;
+      }
+      let body;
+      try {
+        body = await optionalBodyJson(req, 4096);
+      } catch (e) {
+        const status = Number.isInteger(e?.status) ? e.status : 400;
+        const extra = status === 413 ? { Connection: 'close' } : {};
+        json(res, status, { error: e?.message || '请求无效。' }, extra);
+        return;
+      }
+      if (!device || !this.devices.some(item => item.id === device.id)) {
+        json(res, 401, { error: '设备未配对或授权已撤销。' });
+        return;
+      }
+      const hostSettings = this.getLiveAsrHostSettings();
+      const clientId = `lan:${device.id}`;
+      if (!hostSettings.enabled || !hostSettings.allowLanClients) {
+        if (body.enabled === false && this.liveAsr && typeof this.liveAsr.stopClient === 'function') {
+          await this.liveAsr.stopClient(clientId).catch(() => {});
+        }
+        json(res, 403, {
+          available: false,
+          reason: 'disabled-by-host',
+          sessionActive: false,
+          status: 'disabled',
+          seq: 0,
+          durationMs: 0,
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          coveredRanges: [],
+          error: !hostSettings.enabled ? '电脑端未开启实时字幕。' : '电脑端未开启允许手机实时字幕。',
+        });
+        return;
+      }
+      const indexed = this.getWorkEntryIndex(workId);
+      const track = indexed?.byId.get(trackId);
+      if (!track || (track.type !== 'audio' && track.type !== 'video')) {
+        json(res, 404, { error: '音轨不存在。' });
+        return;
+      }
+      let audioPath;
+      try {
+        audioPath = await this.library.registeredPath(workId, track.path, ['audio', 'video']);
+      } catch {
+        json(res, 404, { error: '音轨不可用。' });
+        return;
+      }
+      if (!this.liveAsr || typeof this.liveAsr.focusTrack !== 'function') {
+        json(res, 200, {
+          available: false,
+          reason: 'service-unavailable',
+          sessionActive: false,
+          status: 'unavailable',
+          seq: 0,
+          durationMs: 0,
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          coveredRanges: [],
+          error: '电脑端实时字幕服务未就绪。',
+        });
+        return;
+      }
+      if (body.enabled === false) {
+        if (typeof this.liveAsr.stopClient === 'function') {
+          await this.liveAsr.stopClient(clientId).catch(() => {});
+        }
+        json(res, 200, {
+          sessionActive: false,
+          status: 'stopped',
+          seq: 0,
+          durationMs: 0,
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          coveredRanges: [],
+          error: '',
+        });
+        return;
+      }
+      if (body.channelMode !== undefined && (typeof body.channelMode !== 'string' || !LIVE_ASR_CHANNEL_MODES.has(body.channelMode))) {
+        json(res, 400, { error: '声道模式参数无效。' });
+        return;
+      }
+      const positionMs = Number.isFinite(body.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(body.positionMs))) : 0;
+      const durationMs = Number.isFinite(body.durationMs) && body.durationMs > 0 ? Math.min(86_400_000, Math.round(body.durationMs)) : undefined;
+      const siblingTracks = await this.resolveWorkSiblingAudioTracks(workId, track.path);
+      try {
+        const result = await this.liveAsr.focusTrack({
+          clientId,
+          workId,
+          trackId,
+          trackPath: track.path,
+          audioPath,
+          positionMs,
+          playing: Boolean(body.playing),
+          seek: Boolean(body.seek),
+          ...(body.channelMode ? { channelMode: body.channelMode } : {}),
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          siblingTracks,
+        });
+        json(res, 200, {
+          sessionActive: Boolean(result?.sessionActive),
+          status: typeof result?.status === 'string' ? result.status : 'idle',
+          seq: Number.isInteger(result?.seq) && result.seq >= 0 ? result.seq : 0,
+          durationMs: Number.isFinite(result?.durationMs) && result.durationMs >= 0 ? Math.round(result.durationMs) : 0,
+          bufferedUntilMs: Number.isFinite(result?.bufferedUntilMs) && result.bufferedUntilMs >= 0 ? Math.round(result.bufferedUntilMs) : 0,
+          progressPct: Number.isFinite(result?.progressPct) ? Math.max(0, Math.min(100, result.progressPct)) : 0,
+          coveredRanges: sanitizeCoveredRanges(result?.coveredRanges),
+          error: typeof result?.error === 'string' && result.error ? sanitizeLogText(result.error, 180) : '',
+        });
+      } catch (err) {
+        json(res, 200, {
+          available: false,
+          sessionActive: false,
+          status: 'error',
+          seq: 0,
+          durationMs: 0,
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          coveredRanges: [],
+          error: sanitizeLogText(err?.message || '电脑端实时字幕暂不可用。', 180),
+        });
+      }
+      return;
+    }
+
+    if (req.method !== 'GET') {
+      json(res, 405, { error: '请求方法无效。' });
+      return;
+    }
+    let afterSeq = 0;
+    let channelMode;
+    for (const [key, value] of url.searchParams.entries()) {
+      if (key === 'afterSeq') {
+        if (!/^\d{1,12}$/.test(value)) {
+          json(res, 400, { error: '字幕序号参数无效。' });
+          return;
+        }
+        afterSeq = Number(value);
+      } else if (key === 'channelMode') {
+        if (!LIVE_ASR_CHANNEL_MODES.has(value)) {
+          json(res, 400, { error: '声道模式参数无效。' });
+          return;
+        }
+        channelMode = value;
+      } else {
+        json(res, 400, { error: '查询参数无效。' });
+        return;
+      }
+    }
+    const hostSettings = this.getLiveAsrHostSettings();
+    if (!hostSettings.enabled || !hostSettings.allowLanClients) {
+      json(res, 403, {
+        available: false,
+        reason: 'disabled-by-host',
+        status: 'disabled',
+        seq: 0,
+        reset: false,
+        cues: [],
+        coveredRanges: [],
+        durationMs: 0,
+        bufferedUntilMs: 0,
+        progressPct: 0,
+        error: !hostSettings.enabled ? '电脑端未开启实时字幕。' : '电脑端未开启允许手机实时字幕。',
+      });
+      return;
+    }
+    const indexed = this.getWorkEntryIndex(workId);
+    const track = indexed?.byId.get(trackId);
+    if (!track || (track.type !== 'audio' && track.type !== 'video')) {
+      json(res, 404, { error: '音轨不存在。' });
+      return;
+    }
+    let audioPath;
+    try {
+      audioPath = await this.library.registeredPath(workId, track.path, ['audio', 'video']);
+    } catch {
+      json(res, 404, { error: '音轨不可用。' });
+      return;
+    }
+    if (!this.liveAsr || typeof this.liveAsr.getTrackDelta !== 'function') {
+      json(res, 200, {
+        available: false,
+        reason: 'service-unavailable',
+        status: 'unavailable',
+        seq: 0,
+        reset: false,
+        cues: [],
+        coveredRanges: [],
+        durationMs: 0,
+        bufferedUntilMs: 0,
+        progressPct: 0,
+        error: '电脑端实时字幕服务未就绪。',
+      });
+      return;
+    }
+    try {
+      const delta = await this.liveAsr.getTrackDelta({
+        clientId: `lan:${device.id}`,
+        workId,
+        trackId,
+        trackPath: track.path,
+        audioPath,
+        afterSeq,
+        ...(channelMode ? { channelMode } : {}),
+      });
+      json(res, 200, {
+        status: typeof delta?.status === 'string' ? delta.status : 'idle',
+        seq: Number.isInteger(delta?.seq) && delta.seq >= 0 ? delta.seq : 0,
+        reset: Boolean(delta?.reset),
+        cues: sanitizeLiveCues(delta?.cues),
+        coveredRanges: sanitizeCoveredRanges(delta?.coveredRanges),
+        durationMs: Number.isFinite(delta?.durationMs) && delta.durationMs >= 0 ? Math.round(delta.durationMs) : 0,
+        bufferedUntilMs: Number.isFinite(delta?.bufferedUntilMs) && delta.bufferedUntilMs >= 0 ? Math.round(delta.bufferedUntilMs) : 0,
+        progressPct: Number.isFinite(delta?.progressPct) ? Math.max(0, Math.min(100, delta.progressPct)) : 0,
+        error: typeof delta?.error === 'string' && delta.error ? sanitizeLogText(delta.error, 180) : '',
+      });
+    } catch (err) {
+      json(res, 200, {
+        available: false,
+        status: 'error',
+        seq: 0,
+        reset: false,
+        cues: [],
+        coveredRanges: [],
+        durationMs: 0,
+        bufferedUntilMs: 0,
+        progressPct: 0,
+        error: sanitizeLogText(err?.message || '无法读取实时字幕。', 180),
+      });
+    }
   }
 
   pairAllowed(address) {
@@ -812,6 +1192,14 @@ class LanServer {
     }
     if (parts[0] === 'v1' && parts[1] === 'power') {
       await this.handlePowerRoute(req, res, parts, device);
+      return;
+    }
+    if (parts[0] === 'v1' && parts[1] === 'live-subtitles') {
+      await this.handleLiveSubtitlesStatusRoute(req, res, parts);
+      return;
+    }
+    if (parts[0] === 'v1' && parts[1] === 'works' && WORK_ID.test(parts[2]) && parts[3] === 'tracks' && WORK_ID.test(parts[4]) && parts[5] === 'live-subtitles') {
+      await this.handleTrackLiveSubtitlesRoute(req, res, url, parts, device);
       return;
     }
     if (!['GET', 'HEAD'].includes(req.method)) { json(res, 405, { error: '首版仅支持浏览和收听。' }); return; }

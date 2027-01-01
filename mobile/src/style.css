@@ -664,4 +664,31 @@ button.ref-pill:active { filter: brightness(1.08); }
 }
 .mobile-update-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; padding-top: 4px; }
 .mobile-update-secondary { display: flex; align-items: center; gap: 8px; }
-@media (prefers-reduced-motion: reduce) { .file-peek-overlay, .folder-row.is-peeking, .track-row.is-peeking, .work-image-card.is-peeking, .queue-row.is-peeking { animation: none; transition: none; } }
+.cover-subtitle-badge.is-live { display: inline-grid; place-items: center; width: 28px; height: 24px; padding: 0; background: var(--raised-strong); color: var(--accent); border-color: var(--border-strong); }
+.subtitle-header-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.subtitle-icon-btn { position: relative; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--muted); transition: background-color .16s, border-color .16s, color .16s; }
+.subtitle-icon-btn:active { background: var(--raised-strong); }
+.subtitle-icon-btn.is-active { border-color: var(--accent); background: var(--raised-strong); color: var(--accent); }
+.subtitle-icon-btn.is-warning { border-color: var(--warning-border); background: var(--warning-bg); color: var(--warning-text); }
+.subtitle-icon-btn.is-error { border-color: var(--error-border); background: var(--error-bg); color: var(--error-text); }
+.subtitle-live-progress { position: relative; width: 100%; height: 3px; flex: none; background: var(--raised-strong); overflow: hidden; }
+.subtitle-live-range { position: absolute; top: 0; bottom: 0; background: var(--accent); border-radius: 999px; transition: left .24s ease-out, width .24s ease-out; }
+.subtitle-live-progress.is-active::after { content: ''; position: absolute; top: 0; bottom: 0; left: 0; width: 34%; background: linear-gradient(90deg, transparent, var(--accent), transparent); opacity: .65; animation: live-progress-sweep 1.5s ease-in-out infinite; pointer-events: none; }
+.subtitle-live-playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--text); opacity: .85; transform: translateX(-50%); pointer-events: none; }
+.subtitle-live-cta { width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--raised); color: var(--accent); transition: background-color .16s, color .16s, border-color .16s; }
+.subtitle-live-cta:active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.subtitle-line-translation { display: block; margin-top: 3px; font-size: 12px; color: var(--muted); font-weight: 400; opacity: .9; }
+.live-asr-toggle { position: relative; border: 1px solid transparent !important; }
+.live-asr-toggle.is-running { background: var(--raised-strong) !important; border-color: var(--accent) !important; color: var(--accent) !important; }
+.live-asr-toggle.is-complete, .live-asr-toggle.is-ready { background: var(--raised) !important; border-color: var(--border-strong) !important; color: var(--accent) !important; }
+.live-asr-toggle.is-muted { background: var(--raised) !important; border-color: var(--border) !important; color: var(--subtle) !important; }
+.live-asr-toggle.is-warning { background: var(--warning-bg) !important; border-color: var(--warning-border) !important; color: var(--warning-text) !important; }
+.live-asr-toggle.is-error { background: var(--error-bg) !important; border-color: var(--error-border) !important; color: var(--error-text) !important; }
+.live-asr-dot { position: absolute; top: 4px; right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--accent); pointer-events: none; }
+.live-asr-toggle.is-running .live-asr-dot, .subtitle-icon-btn.is-pulsing .live-asr-dot { animation: live-asr-pulse 1.4s ease-in-out infinite; }
+.live-asr-toggle.is-muted .live-asr-dot { background: var(--subtle); }
+.live-asr-toggle.is-warning .live-asr-dot, .subtitle-icon-btn.is-warning .live-asr-dot { background: var(--warning-text); }
+.live-asr-toggle.is-error .live-asr-dot, .subtitle-icon-btn.is-error .live-asr-dot { background: var(--error-text); }
+@keyframes live-asr-pulse { 0%, 100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.38); opacity: .45; } }
+@keyframes live-progress-sweep { 0% { transform: translateX(-110%); } 100% { transform: translateX(310%); } }
+@media (prefers-reduced-motion: reduce) { .file-peek-overlay, .folder-row.is-peeking, .track-row.is-peeking, .work-image-card.is-peeking, .queue-row.is-peeking, .live-asr-toggle.is-running .live-asr-dot, .subtitle-icon-btn.is-pulsing .live-asr-dot, .subtitle-live-progress.is-active::after { animation: none; transition: none; } }

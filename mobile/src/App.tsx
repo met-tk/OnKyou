@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUp, Calendar, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
+  ArrowDown, ArrowDownAZ, ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUp, AudioLines, Calendar, Captions, Check, CheckCheck, ChevronDown, ChevronRight,
   Clock3, Disc3, ExternalLink, Eye, EyeOff, FileText, Folder, FolderOpen, FolderPlus, Hash, Heart,
   Image as ImageIcon, ImagePlus, List, ListChecks, ListMusic, ListOrdered,
   ListPlus, LoaderCircle, LockOpen, Mic, Moon, Music2, Palette, Pause, Pencil, Play, Plus, Power,
@@ -9,10 +9,15 @@ import {
 } from 'lucide-react';
 import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
-  clearImageCache, evictCachedImage, fetchLanLibraryIfChanged, fetchLibrary, fetchSubtitle, fetchTrackSubtitles, fetchWorkEntries, getCachedImage, getImage, native,
-  type BatchSyncProgress, type FloatingLyricsState, type LibraryResponse, type LibrarySource, type LocalSettings,
-  type MobileEntry, type MobileSubtitleOption, type MobileUpdateState, type MobileWork, type Pairing,
-  type PlaybackState, type QueueItemSummary, type QueueTrack, type RemotePowerStatus, type RemoteShutdownPhase, type SubtitleContentResponse,
+  LIVE_ASR_SUBTITLE_ID, buildLiveSubtitleCacheKey, clearCachedLiveSubtitles, clearImageCache, evictCachedImage,
+  fetchLanLibraryIfChanged, fetchLanLiveSubtitle, fetchLanLiveSubtitleStatus, fetchLibrary, fetchSubtitle,
+  fetchTrackSubtitles, fetchWorkEntries, focusLanLiveSubtitle, getCachedImage, getImage, isRangeCovered,
+  mergeLiveSubtitleCues, native, readCachedLiveSubtitle, readMobileLiveSubtitlesEnabled, writeCachedLiveSubtitle,
+  writeMobileLiveSubtitlesEnabled,
+  type BatchSyncProgress, type CoveredRange, type FloatingLyricsState, type LanLiveSubtitleStatus, type LibraryResponse,
+  type LibrarySource, type LocalSettings, type MobileEntry, type MobileSubtitleOption, type MobileUpdateState,
+  type MobileWork, type Pairing, type PlaybackState, type QueueItemSummary, type QueueTrack, type RemotePowerStatus,
+  type RemoteShutdownPhase, type SubtitleContentResponse, type SubtitleCue,
 } from './api';
 import { FilePeekOverlay, FilePeekTrigger, type FilePeekState } from './FilePeek';
 import ImageLightbox from './ImageLightbox';
@@ -20,7 +25,7 @@ import MarqueeText from './MarqueeText';
 import PlaylistSheet from './PlaylistSheet';
 import QueueSheet from './QueueSheet';
 import SleepSheet, { formatSleepClock } from './SleepSheet';
-import SubtitleView from './SubtitleView';
+import SubtitleView, { type LiveSubtitlePhase, type LiveSubtitleViewState } from './SubtitleView';
 import TextPreviewModal from './TextPreviewModal';
 import UpdateSheet, { UpdateSettings } from './UpdateSheet';
 import WorkDetailHeader, { type WorkDetailMode } from './WorkDetailHeader';
@@ -188,6 +193,34 @@ const initialFloatingLyrics: FloatingLyricsState = {
   ignoringBatteryOptimizations: true,
   compactContext: 'next',
 };
+
+interface LiveSubtitleTrackState {
+  trackKey: string;
+  phase: LiveSubtitlePhase;
+  seq: number;
+  cues: SubtitleCue[];
+  coveredRanges: CoveredRange[];
+  durationMs: number;
+  bufferedUntilMs: number;
+  progressPct: number;
+  error: string;
+  fromCache: boolean;
+}
+
+function emptyLiveSubtitleSession(trackKey = ''): LiveSubtitleTrackState {
+  return {
+    trackKey,
+    phase: 'idle',
+    seq: 0,
+    cues: [],
+    coveredRanges: [],
+    durationMs: 0,
+    bufferedUntilMs: 0,
+    progressPct: 0,
+    error: '',
+    fromCache: false,
+  };
+}
 
 function formatTime(ms: number) {
   if (!Number.isFinite(ms) || ms < 0) return '0:00';
@@ -492,9 +525,12 @@ function App() {
 
   const [subtitleOpen, setSubtitleOpen] = useState(false);
   const [trackSubtitles, setTrackSubtitles] = useState<MobileSubtitleOption[]>([]);
+  const trackSubtitlesRef = useRef<MobileSubtitleOption[]>([]);
+  trackSubtitlesRef.current = trackSubtitles;
   const [selectedSubtitleId, setSelectedSubtitleId] = useState<string | null>(null);
   const selectedSubtitleIdRef = useRef<string | null>(null);
   selectedSubtitleIdRef.current = selectedSubtitleId;
+  const [subtitleOwnerKey, setSubtitleOwnerKey] = useState<string | null>(null);
   const [subtitleContent, setSubtitleContent] = useState<SubtitleContentResponse | null>(null);
   const [subtitleListLoading, setSubtitleListLoading] = useState(false);
   const [subtitleContentLoading, setSubtitleContentLoading] = useState(false);
@@ -502,7 +538,38 @@ function App() {
   const [subtitleListReloadKey, setSubtitleListReloadKey] = useState(0);
   const [subtitleContentReloadKey, setSubtitleContentReloadKey] = useState(0);
   const [floatingLyrics, setFloatingLyrics] = useState<FloatingLyricsState>(initialFloatingLyrics);
+  const floatingLyricsRef = useRef<FloatingLyricsState>(initialFloatingLyrics);
+  floatingLyricsRef.current = floatingLyrics;
   const batteryPromptedRef = useRef(false);
+
+  // LAN live subtitles state
+  const [liveSubEnabled, setLiveSubEnabled] = useState<boolean>(readMobileLiveSubtitlesEnabled);
+  const liveSubEnabledRef = useRef<boolean>(liveSubEnabled);
+  liveSubEnabledRef.current = liveSubEnabled;
+  const [liveHostStatus, setLiveHostStatus] = useState<LanLiveSubtitleStatus | null>(null);
+  const liveHostStatusRef = useRef<LanLiveSubtitleStatus | null>(null);
+  liveHostStatusRef.current = liveHostStatus;
+  const liveStatusFetchedAtRef = useRef<number>(0);
+  const [liveTriggerNonce, setLiveTriggerNonce] = useState(0);
+  const [liveSeekNonce, setLiveSeekNonce] = useState(0);
+  const liveForceFreshNonceRef = useRef<number>(0);
+  const liveManualNoticeRef = useRef<boolean>(false);
+  const [liveSession, setLiveSession] = useState<LiveSubtitleTrackState>(() => emptyLiveSubtitleSession());
+  const liveSessionRef = useRef<LiveSubtitleTrackState>(liveSession);
+  liveSessionRef.current = liveSession;
+  const activeLanFocusRef = useRef<{ workId: string; trackId: string } | null>(null);
+  const livePollWakeRef = useRef<(() => void) | null>(null);
+  const liveSeekBoostUntilRef = useRef<number>(0);
+  const lastManualSeekAtRef = useRef<number>(0);
+  const lastObservedPlaybackRef = useRef<{ trackKey: string; positionMs: number; wallMs: number; speed: number } | null>(null);
+  const externalLiveSeekRef = useRef<(targetMs: number, prevMs: number) => void>(() => {});
+  const lastFloatingSyncRef = useRef<{ key: string; subtitleId: string | null; count: number; seq: number; at: number }>({
+    key: '',
+    subtitleId: null,
+    count: -1,
+    seq: -1,
+    at: 0,
+  });
 
   const [workTab, setWorkTab] = useState<'files' | 'images'>('files');
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
@@ -1100,6 +1167,21 @@ function App() {
     }).catch(() => {});
     const playListener = native.addListener('playback', next => {
       const seq = ++playbackSeqRef.current;
+      const nowMs = Date.now();
+      const nextTrackKey = next.workId && next.entryId ? `${next.workId}:${next.entryId}` : '';
+      const prevObs = lastObservedPlaybackRef.current;
+      if (nextTrackKey && prevObs && prevObs.trackKey === nextTrackKey && !next.video) {
+        const dt = Math.max(0, nowMs - prevObs.wallMs);
+        const effSpeed = typeof next.speed === 'number' && Number.isFinite(next.speed) && next.speed > 0 ? next.speed : 1;
+        const expectedDelta = next.playing ? dt * effSpeed : 0;
+        const actualDelta = (next.positionMs ?? 0) - prevObs.positionMs;
+        if (dt < 5000 && Math.abs(actualDelta - expectedDelta) >= 2200 && nowMs - lastManualSeekAtRef.current > 600) {
+          externalLiveSeekRef.current(next.positionMs ?? 0, prevObs.positionMs);
+        }
+      }
+      lastObservedPlaybackRef.current = nextTrackKey
+        ? { trackKey: nextTrackKey, positionMs: next.positionMs ?? 0, wallMs: nowMs, speed: typeof next.speed === 'number' ? next.speed : 1 }
+        : null;
       publishPlaybackClock(next);
       if (next.queue !== undefined) {
         playbackQueueSeqRef.current += 1;
@@ -1357,9 +1439,13 @@ function App() {
   }, [playback.video, playback.workId, screen, queueSheetOpen, activePlaybackSource, pairing, localLibrary, lanLibrary]);
 
   useEffect(() => {
-    if (screen !== 'player' || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
+    const shouldTrackSubtitles = screen === 'player'
+      || floatingLyrics.enabled
+      || (activePlaybackSource === 'lan' && !playback.video && liveSubEnabled);
+    if (!shouldTrackSubtitles || !playback.workId || !playback.entryId || (activePlaybackSource === 'lan' && !pairing)) {
       if (!playback.workId || !playback.entryId) {
         subtitleOwnerRef.current = null;
+        setSubtitleOwnerKey(null);
         setTrackSubtitles([]);
         setSelectedSubtitleId(null);
         setSubtitleContent(null);
@@ -1377,10 +1463,13 @@ function App() {
     const cached = subtitleListCache.current.get(cacheKey);
     if (cached) {
       const currentManual = subtitleOwnerRef.current === ownerKey ? selectedSubtitleIdRef.current : null;
-      const keepManual = currentManual && cached.some(item => item.id === currentManual);
+      const keepManual = currentManual === LIVE_ASR_SUBTITLE_ID || (currentManual !== null && cached.some(item => item.id === currentManual));
       const nextSub = keepManual ? currentManual : (cached.find(item => item.matched)?.id ?? null);
-      const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
+      const cachedBody = nextSub && nextSub !== LIVE_ASR_SUBTITLE_ID
+        ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null
+        : null;
       subtitleOwnerRef.current = ownerKey;
+      setSubtitleOwnerKey(ownerKey);
       setTrackSubtitles(cached);
       setSelectedSubtitleId(nextSub);
       setSubtitleContent(cachedBody);
@@ -1390,6 +1479,7 @@ function App() {
     }
     let active = true;
     subtitleOwnerRef.current = null;
+    setSubtitleOwnerKey(null);
     setTrackSubtitles([]);
     setSelectedSubtitleId(null);
     setSubtitleContent(null);
@@ -1403,6 +1493,7 @@ function App() {
         const nextSub = list.find(item => item.matched)?.id ?? null;
         const cachedBody = nextSub ? subtitleContentCache.current.get(`${activePlaybackSource}:${workId}:${nextSub}`) ?? null : null;
         subtitleOwnerRef.current = ownerKey;
+        setSubtitleOwnerKey(ownerKey);
         setTrackSubtitles(list);
         setSelectedSubtitleId(nextSub);
         setSubtitleContent(cachedBody);
@@ -1415,6 +1506,7 @@ function App() {
         if (isVideoTrack && /404|不存在/i.test(rawMsg)) {
           setBoundedCache(subtitleListCache.current, cacheKey, []);
           subtitleOwnerRef.current = ownerKey;
+          setSubtitleOwnerKey(ownerKey);
           setTrackSubtitles([]);
           setSelectedSubtitleId(null);
           setSubtitleContent(null);
@@ -1426,9 +1518,13 @@ function App() {
         setSubtitleListLoading(false);
       });
     return () => { active = false; };
-  }, [screen, activePlaybackSource, pairing, playback.video, playback.workId, playback.entryId, subtitleListReloadKey]);
+  }, [screen, floatingLyrics.enabled, liveSubEnabled, activePlaybackSource, pairing, playback.video, playback.workId, playback.entryId, subtitleListReloadKey]);
 
   useEffect(() => {
+    if (selectedSubtitleId === LIVE_ASR_SUBTITLE_ID) {
+      setSubtitleContentLoading(false);
+      return;
+    }
     if (screen !== 'player' || !subtitleOpen || !playback.workId || !selectedSubtitleId || (activePlaybackSource === 'lan' && !pairing)) {
       if (!selectedSubtitleId) { setSubtitleContent(null); setSubtitleContentLoading(false); }
       return;
@@ -1464,13 +1560,42 @@ function App() {
 
   useEffect(() => {
     if (!Capacitor.isNativePlatform() || !playback.workId || !playback.entryId) return;
-    if (subtitleOwnerRef.current !== `${playback.workId}:${playback.entryId}`) return;
-    void native.setFloatingLyricsSubtitle({
-      workId: playback.workId,
-      trackId: playback.entryId,
-      subtitleId: selectedSubtitleId,
-    }).catch(() => {});
-  }, [playback.workId, playback.entryId, selectedSubtitleId]);
+    const ownerKey = `${playback.workId}:${playback.entryId}`;
+    if (subtitleOwnerRef.current !== ownerKey) return;
+    if (selectedSubtitleId !== LIVE_ASR_SUBTITLE_ID) {
+      lastFloatingSyncRef.current = { key: ownerKey, subtitleId: selectedSubtitleId, count: -1, seq: -1, at: Date.now() };
+      void native.setFloatingLyricsSubtitle({
+        workId: playback.workId,
+        trackId: playback.entryId,
+        subtitleId: selectedSubtitleId,
+      }).catch(() => {});
+      return;
+    }
+    if (liveSession.trackKey !== ownerKey) return;
+    const workId = playback.workId;
+    const trackId = playback.entryId;
+    const cues = liveSession.cues;
+    const seq = liveSession.seq;
+    const prev = lastFloatingSyncRef.current;
+    const sameTrackAndSub = prev.key === ownerKey && prev.subtitleId === LIVE_ASR_SUBTITLE_ID;
+    if (sameTrackAndSub && prev.count === cues.length && prev.seq === seq) return;
+    const pushNow = () => {
+      lastFloatingSyncRef.current = { key: ownerKey, subtitleId: LIVE_ASR_SUBTITLE_ID, count: cues.length, seq, at: Date.now() };
+      void native.setFloatingLyricsSubtitle({
+        workId,
+        trackId,
+        subtitleId: LIVE_ASR_SUBTITLE_ID,
+        cues,
+      }).catch(() => {});
+    };
+    const elapsed = Date.now() - prev.at;
+    if (!sameTrackAndSub || elapsed >= 400 || liveSession.phase === 'complete') {
+      pushNow();
+      return;
+    }
+    const timer = window.setTimeout(pushNow, Math.max(80, 400 - elapsed));
+    return () => window.clearTimeout(timer);
+  }, [playback.workId, playback.entryId, selectedSubtitleId, liveSession.trackKey, liveSession.cues, liveSession.seq, liveSession.phase]);
 
   const switchSource = (next: LibrarySource) => {
     if (next === librarySource) return;
@@ -1547,6 +1672,10 @@ function App() {
       lanRevisionRef.current = null;
       setLanLibrary(null);
       setPairing(connected);
+      setLiveHostStatus(null);
+      liveStatusFetchedAtRef.current = 0;
+      activeLanFocusRef.current = null;
+      setLiveSession(emptyLiveSubtitleSession());
       setSleepShutdownIntent(false);
       setRemotePower(null);
       setQrInput('');
@@ -1569,9 +1698,14 @@ function App() {
     powerReqSeqRef.current += 1;
     await native.disconnect();
     clearImageCache();
+    clearCachedLiveSubtitles();
     subtitleListCache.current.clear();
     subtitleContentCache.current.clear();
     workEntriesCacheRef.current.clear();
+    activeLanFocusRef.current = null;
+    liveStatusFetchedAtRef.current = 0;
+    setLiveHostStatus(null);
+    setLiveSession(emptyLiveSubtitleSession());
     savedBaseLibraryScrollRef.current = null;
     resetLibraryScroll();
     setSubtitleOpen(false);
@@ -2420,6 +2554,641 @@ function App() {
       else showToast('复制失败，请手动复制');
     });
   }, [showToast]);
+
+  // ---- LAN Live Subtitles Negotiation, Adaptive Polling & P0 Seek Preemption ----
+
+  const currentTrackKey = playback.workId && playback.entryId ? `${playback.workId}:${playback.entryId}` : '';
+  const isLanAudioTrack = activePlaybackSource === 'lan'
+    && Boolean(pairing)
+    && Boolean(playback.workId)
+    && Boolean(playback.entryId)
+    && !playback.video;
+  const trackSubtitlesResolved = Boolean(currentTrackKey) && subtitleOwnerKey === currentTrackKey;
+  const hasMatchedExternalSubtitle = useMemo(
+    () => trackSubtitles.some(item => item.matched),
+    [trackSubtitles],
+  );
+  const liveAutoEligible = isLanAudioTrack
+    && liveSubEnabled
+    && trackSubtitlesResolved
+    && !hasMatchedExternalSubtitle
+    && selectedSubtitleId === null;
+  const liveTrackWanted = isLanAudioTrack
+    && liveSubEnabled
+    && trackSubtitlesResolved
+    && (selectedSubtitleId === LIVE_ASR_SUBTITLE_ID || liveAutoEligible);
+
+  const releaseActiveLanFocus = useCallback((target?: { workId: string; trackId: string } | null) => {
+    const prev = target ?? activeLanFocusRef.current;
+    if (!prev) return;
+    if (!target || (activeLanFocusRef.current?.workId === prev.workId && activeLanFocusRef.current?.trackId === prev.trackId)) {
+      activeLanFocusRef.current = null;
+    }
+    if (!pairing) return;
+    void focusLanLiveSubtitle({
+      workId: prev.workId,
+      trackId: prev.trackId,
+      enabled: false,
+      positionMs: 0,
+      playing: false,
+      seek: false,
+    });
+  }, [pairing]);
+
+  useEffect(() => {
+    writeMobileLiveSubtitlesEnabled(liveSubEnabled);
+  }, [liveSubEnabled]);
+
+  useEffect(() => {
+    if (!isLanAudioTrack || !playback.workId || !playback.entryId || !pairing) {
+      if (activeLanFocusRef.current) {
+        releaseActiveLanFocus();
+      }
+      if (liveSessionRef.current.trackKey !== '') {
+        setLiveSession(emptyLiveSubtitleSession());
+      }
+      return;
+    }
+    const workId = playback.workId;
+    const trackId = playback.entryId;
+    const trackKey = `${workId}:${trackId}`;
+    const prevFocus = activeLanFocusRef.current;
+    if (prevFocus && (prevFocus.workId !== workId || prevFocus.trackId !== trackId)) {
+      releaseActiveLanFocus(prevFocus);
+    }
+    if (liveSessionRef.current.trackKey !== trackKey) {
+      setLiveSession(emptyLiveSubtitleSession(trackKey));
+    }
+    if (!liveSubEnabled) {
+      releaseActiveLanFocus();
+      if (selectedSubtitleIdRef.current === LIVE_ASR_SUBTITLE_ID) {
+        setSelectedSubtitleId(trackSubtitlesRef.current.find(item => item.matched)?.id ?? null);
+      }
+      setLiveSession(prev => (prev.trackKey === trackKey && prev.phase !== 'idle'
+        ? { ...prev, phase: 'idle', error: '' }
+        : prev));
+      return;
+    }
+    if (!trackSubtitlesResolved) return;
+    if (!liveTrackWanted) {
+      releaseActiveLanFocus();
+      return;
+    }
+
+    const cacheScope = pairing.deviceId || `${pairing.host}:${pairing.port}`;
+    const cacheKey = buildLiveSubtitleCacheKey(cacheScope, workId, trackId);
+    const forceFresh = liveForceFreshNonceRef.current === liveTriggerNonce && liveTriggerNonce > 0;
+    if (forceFresh) liveForceFreshNonceRef.current = 0;
+
+    if (!forceFresh && (liveSessionRef.current.trackKey !== trackKey || liveSessionRef.current.cues.length === 0)) {
+      const cached = readCachedLiveSubtitle(cacheKey, liveHostStatusRef.current?.modelId || undefined);
+      if (cached && cached.cues.length > 0) {
+        const nextDuration = cached.durationMs || playbackRef.current.durationMs || 0;
+        setLiveSession({
+          trackKey,
+          phase: 'complete',
+          seq: cached.cues.length,
+          cues: cached.cues,
+          coveredRanges: cached.coveredRanges.length > 0
+            ? cached.coveredRanges
+            : (nextDuration > 0 ? [[0, nextDuration]] : []),
+          durationMs: nextDuration,
+          bufferedUntilMs: nextDuration,
+          progressPct: 100,
+          error: '',
+          fromCache: true,
+        });
+        if (selectedSubtitleIdRef.current === null || selectedSubtitleIdRef.current === LIVE_ASR_SUBTITLE_ID) {
+          setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
+        }
+        liveManualNoticeRef.current = false;
+        return;
+      }
+    }
+
+    if (!forceFresh && liveSessionRef.current.trackKey === trackKey && liveSessionRef.current.phase === 'complete') {
+      if (selectedSubtitleIdRef.current === null) {
+        setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
+      }
+      return;
+    }
+
+    let active = true;
+    let wakeTimer: number | null = null;
+    const sleepInterruptible = (ms: number) => new Promise<void>(resolve => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (wakeTimer !== null) {
+          window.clearTimeout(wakeTimer);
+          wakeTimer = null;
+        }
+        if (livePollWakeRef.current === done) livePollWakeRef.current = null;
+        resolve();
+      };
+      livePollWakeRef.current = done;
+      wakeTimer = window.setTimeout(done, ms);
+    });
+
+    const run = async () => {
+      const notifyManual = liveManualNoticeRef.current;
+      liveManualNoticeRef.current = false;
+
+      let status = liveHostStatusRef.current;
+      const statusAge = Date.now() - liveStatusFetchedAtRef.current;
+      const shouldProbe = forceFresh
+        || !status
+        || (status.sidecarState !== 'unsupported' && (!status.available || !status.runtimeReady || !status.modelReady || statusAge > 15_000));
+
+      if (shouldProbe) {
+        setLiveSession(prev => {
+          const base = prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey);
+          return base.cues.length > 0 ? base : { ...base, phase: 'checking', error: '' };
+        });
+        status = await fetchLanLiveSubtitleStatus();
+        if (!active) return;
+        liveStatusFetchedAtRef.current = Date.now();
+        setLiveHostStatus(status);
+        liveHostStatusRef.current = status;
+      }
+
+      if (!status || status.sidecarState === 'unsupported') {
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'unsupported',
+          error: '',
+        }));
+        if (notifyManual) showToast('电脑端版本暂不支持实时字幕');
+        return;
+      }
+      if (!status.available || !status.enabled || !status.allowLanClients) {
+        const msg = status.error || '电脑端未开启局域网实时字幕';
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'disabled',
+          error: msg,
+        }));
+        if (notifyManual) showToast(msg);
+        return;
+      }
+      if (!status.runtimeReady || !status.modelReady) {
+        const msg = status.error || '电脑端尚未部署实时字幕运行时或模型';
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'disabled',
+          error: msg,
+        }));
+        if (notifyManual) showToast(msg);
+        return;
+      }
+      if (status.sidecarState === 'offline' || status.sidecarState === 'unauthorized') {
+        const msg = status.error || '当前无法连接电脑实时字幕服务';
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'offline',
+          error: msg,
+        }));
+        if (notifyManual) showToast(msg);
+        return;
+      }
+
+      // Host is ready: auto-select the virtual live subtitle track if no external track is chosen.
+      if (selectedSubtitleIdRef.current === null) {
+        setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
+      }
+
+      const initPosMs = playbackClockRef.current.positionMs;
+      const isPlayingNow = playbackRef.current.playing;
+      const seekBoostActive = Date.now() <= liveSeekBoostUntilRef.current;
+
+      const focusRes = await focusLanLiveSubtitle({
+        workId,
+        trackId,
+        enabled: true,
+        positionMs: initPosMs,
+        playing: isPlayingNow,
+        seek: forceFresh || seekBoostActive,
+      });
+      if (!active) return;
+
+      if (focusRes.status === 'unsupported') {
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'unsupported',
+          error: '',
+        }));
+        return;
+      }
+      if (focusRes.status === 'disabled' || focusRes.status === 'forbidden' || focusRes.status === 'unavailable' || focusRes.status === 'not-ready') {
+        const msg = focusRes.error || '电脑端未开启或未就绪实时字幕';
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'disabled',
+          error: msg,
+        }));
+        if (notifyManual) showToast(msg);
+        return;
+      }
+      if (focusRes.status === 'offline' || focusRes.status === 'error') {
+        const msg = focusRes.error || '实时字幕服务暂时不可用';
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: focusRes.status === 'offline' ? 'offline' : 'error',
+          error: msg,
+        }));
+        return;
+      }
+      if (!focusRes.sessionActive && focusRes.status !== 'complete') {
+        const inactivePhase: LiveSubtitlePhase = focusRes.status === 'paused'
+          ? 'paused'
+          : (focusRes.status === 'stopped' || focusRes.status === 'idle')
+            ? 'idle'
+            : 'disabled';
+        const msg = focusRes.error || (inactivePhase === 'disabled' ? '电脑端实时字幕会话未激活' : '');
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: inactivePhase,
+          error: msg,
+        }));
+        if (notifyManual && msg) showToast(msg);
+        return;
+      }
+
+      activeLanFocusRef.current = { workId, trackId };
+      let currentSeq = liveSessionRef.current.trackKey === trackKey && !forceFresh
+        ? liveSessionRef.current.seq
+        : 0;
+      let currentCues = liveSessionRef.current.trackKey === trackKey
+        ? liveSessionRef.current.cues
+        : [];
+      let currentRanges = liveSessionRef.current.trackKey === trackKey
+        ? liveSessionRef.current.coveredRanges
+        : [];
+      let currentDuration = focusRes.durationMs
+        || (liveSessionRef.current.trackKey === trackKey ? liveSessionRef.current.durationMs : 0)
+        || playbackRef.current.durationMs
+        || 0;
+      if (focusRes.coveredRanges.length > 0) currentRanges = focusRes.coveredRanges;
+
+      setLiveSession({
+        trackKey,
+        phase: focusRes.status === 'complete'
+          ? 'complete'
+          : (isPlayingNow || seekBoostActive)
+            ? (currentCues.length > 0 ? 'running' : 'buffering')
+            : 'paused',
+        seq: currentSeq,
+        cues: currentCues,
+        coveredRanges: currentRanges,
+        durationMs: currentDuration,
+        bufferedUntilMs: focusRes.bufferedUntilMs,
+        progressPct: focusRes.progressPct,
+        error: focusRes.error,
+        fromCache: false,
+      });
+
+      let lastFocusSentAt = Date.now();
+      let lastFocusPosMs = initPosMs;
+      let consecutiveFailures = 0;
+
+      while (active) {
+        const delta = await fetchLanLiveSubtitle(workId, trackId, currentSeq);
+        if (!active) return;
+
+        if (
+          delta.status === 'unsupported'
+          || delta.status === 'disabled'
+          || delta.status === 'forbidden'
+          || delta.status === 'unavailable'
+          || delta.status === 'not-ready'
+          || delta.status === 'stopped'
+        ) {
+          const nextPhase: LiveSubtitlePhase = delta.status === 'unsupported'
+            ? 'unsupported'
+            : delta.status === 'stopped'
+              ? 'idle'
+              : 'disabled';
+          setLiveSession(prev => ({
+            ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+            phase: nextPhase,
+            error: delta.error || '',
+          }));
+          return;
+        }
+        if (delta.status === 'offline' || delta.status === 'error') {
+          consecutiveFailures += 1;
+          if (consecutiveFailures >= 3) {
+            setLiveSession(prev => ({
+              ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+              phase: delta.status === 'offline' ? 'offline' : 'error',
+              error: delta.error || '连接电脑实时字幕中断',
+            }));
+            return;
+          }
+          await sleepInterruptible(900);
+          continue;
+        }
+        consecutiveFailures = 0;
+
+        if (delta.reset) {
+          currentCues = mergeLiveSubtitleCues([], delta.cues);
+          currentRanges = delta.coveredRanges;
+          currentSeq = delta.seq;
+        } else {
+          if (delta.cues.length > 0) {
+            currentCues = mergeLiveSubtitleCues(currentCues, delta.cues);
+          }
+          if (delta.coveredRanges.length > 0) {
+            currentRanges = delta.coveredRanges;
+          }
+          currentSeq = Math.max(currentSeq, delta.seq);
+        }
+        if (delta.durationMs > 0) currentDuration = delta.durationMs;
+        else if (!currentDuration && playbackRef.current.durationMs > 0) currentDuration = playbackRef.current.durationMs;
+
+        const isComplete = delta.status === 'complete';
+        const posNow = playbackClockRef.current.positionMs;
+        const playingNow = playbackRef.current.playing;
+        const stillSeekBoosted = Date.now() <= liveSeekBoostUntilRef.current;
+        const nextPhase: LiveSubtitlePhase = isComplete
+          ? 'complete'
+          : (!playingNow && !stillSeekBoosted)
+            ? 'paused'
+            : (currentCues.length > 0 || delta.bufferedUntilMs > posNow)
+              ? 'running'
+              : 'buffering';
+
+        setLiveSession({
+          trackKey,
+          phase: nextPhase,
+          seq: currentSeq,
+          cues: currentCues,
+          coveredRanges: currentRanges,
+          durationMs: currentDuration,
+          bufferedUntilMs: delta.bufferedUntilMs,
+          progressPct: isComplete ? 100 : delta.progressPct,
+          error: delta.error,
+          fromCache: false,
+        });
+
+        if (isComplete) {
+          if (currentCues.length > 0) {
+            writeCachedLiveSubtitle({
+              key: cacheKey,
+              modelId: status.modelId || '',
+              durationMs: currentDuration,
+              coveredRanges: currentRanges.length > 0
+                ? currentRanges
+                : (currentDuration > 0 ? [[0, currentDuration]] : []),
+              cues: currentCues,
+            });
+          }
+          return;
+        }
+
+        // Stop polling immediately when paused (after fetching any existing snapshot or finishing a short seek boost).
+        if (!playingNow && (!stillSeekBoosted || isRangeCovered(currentRanges, posNow, posNow + 8_000))) {
+          setLiveSession(prev => (prev.trackKey === trackKey && prev.phase !== 'complete'
+            ? { ...prev, phase: 'paused' }
+            : prev));
+          return;
+        }
+
+        const now = Date.now();
+        if (playingNow && (now - lastFocusSentAt >= 6000 || Math.abs(posNow - lastFocusPosMs) >= 15_000)) {
+          lastFocusSentAt = now;
+          lastFocusPosMs = posNow;
+          void focusLanLiveSubtitle({
+            workId,
+            trackId,
+            enabled: true,
+            positionMs: posNow,
+            playing: true,
+            seek: false,
+          });
+        }
+
+        const aheadCovered = delta.bufferedUntilMs >= posNow + 12_000
+          || isRangeCovered(currentRanges, posNow, posNow + 12_000);
+        let delayMs = aheadCovered ? 850 : 550;
+        if (document.hidden && !floatingLyricsRef.current.enabled) {
+          delayMs = 2500;
+        }
+        await sleepInterruptible(delayMs);
+      }
+    };
+
+    void run();
+    return () => {
+      active = false;
+      if (wakeTimer !== null) {
+        window.clearTimeout(wakeTimer);
+        wakeTimer = null;
+      }
+      livePollWakeRef.current = null;
+    };
+  }, [
+    isLanAudioTrack,
+    pairing,
+    playback.workId,
+    playback.entryId,
+    playback.playing,
+    liveSubEnabled,
+    trackSubtitlesResolved,
+    liveTrackWanted,
+    liveTriggerNonce,
+    liveSeekNonce,
+    releaseActiveLanFocus,
+    showToast,
+  ]);
+
+  const notifyLiveSeek = useCallback((targetMs: number, prevMs?: number) => {
+    const pb = playbackRef.current;
+    const pbSource: LibrarySource = pb.source === 'lan' || pb.source === 'local' ? pb.source : (pairing ? 'lan' : 'local');
+    if (pbSource !== 'lan' || pb.video || !pb.workId || !pb.entryId || !pairing) return;
+    if (!liveSubEnabledRef.current) return;
+    if (selectedSubtitleIdRef.current !== LIVE_ASR_SUBTITLE_ID) return;
+    const trackKey = `${pb.workId}:${pb.entryId}`;
+    const sess = liveSessionRef.current;
+    if (sess.trackKey !== trackKey) return;
+    if (sess.phase === 'complete' || sess.phase === 'unsupported' || sess.phase === 'disabled') return;
+    const baseMs = prevMs !== undefined ? prevMs : playbackClockRef.current.positionMs;
+    if (Math.abs(targetMs - baseMs) < 2000) return;
+
+    const workId = pb.workId;
+    const trackId = pb.entryId;
+    const safeTargetMs = Math.max(0, Math.round(targetMs));
+    lastManualSeekAtRef.current = Date.now();
+    liveSeekBoostUntilRef.current = Date.now() + 8000;
+
+    // Preserve all historical sparse cues & coveredRanges while preempting PC GPU to P0 at new target.
+    const targetCovered = isRangeCovered(sess.coveredRanges, safeTargetMs, safeTargetMs + 6000);
+    if (!targetCovered) {
+      setLiveSession(prev => (prev.trackKey === trackKey && prev.phase !== 'complete'
+        ? { ...prev, phase: 'buffering' }
+        : prev));
+    }
+    void focusLanLiveSubtitle({
+      workId,
+      trackId,
+      enabled: true,
+      positionMs: safeTargetMs,
+      playing: pb.playing,
+      seek: true,
+    }).then(res => {
+      if (liveSessionRef.current.trackKey !== trackKey) return;
+      if (res.coveredRanges.length > 0 || res.bufferedUntilMs > 0 || res.progressPct > 0) {
+        setLiveSession(prev => (prev.trackKey !== trackKey ? prev : {
+          ...prev,
+          coveredRanges: res.coveredRanges.length > 0 ? res.coveredRanges : prev.coveredRanges,
+          bufferedUntilMs: res.bufferedUntilMs || prev.bufferedUntilMs,
+          progressPct: res.status === 'complete' ? 100 : (res.progressPct || prev.progressPct),
+          durationMs: res.durationMs || prev.durationMs,
+        }));
+      }
+    });
+
+    if (livePollWakeRef.current) {
+      livePollWakeRef.current();
+    } else {
+      setLiveSeekNonce(n => n + 1);
+    }
+  }, [pairing]);
+
+  externalLiveSeekRef.current = notifyLiveSeek;
+
+  const handlePlayerSeek = useCallback((nextMs: number) => {
+    const prevMs = playbackClockRef.current.positionMs;
+    const duration = playbackRef.current.durationMs;
+    const clamped = duration > 0 ? Math.max(0, Math.min(duration, nextMs)) : Math.max(0, nextMs);
+    lastManualSeekAtRef.current = Date.now();
+    void control('seek', clamped);
+    playbackRef.current = { ...playbackRef.current, positionMs: clamped };
+    setPlayback(previous => ({ ...previous, positionMs: clamped }));
+    publishPlaybackClock(playbackRef.current);
+    notifyLiveSeek(clamped, prevMs);
+  }, [notifyLiveSeek, publishPlaybackClock]);
+
+  const toggleMobileLiveSubtitles = useCallback(() => {
+    const next = !liveSubEnabledRef.current;
+    setLiveSubEnabled(next);
+    writeMobileLiveSubtitlesEnabled(next);
+    if (!next) {
+      releaseActiveLanFocus();
+      if (selectedSubtitleIdRef.current === LIVE_ASR_SUBTITLE_ID) {
+        setSelectedSubtitleId(trackSubtitlesRef.current.find(item => item.matched)?.id ?? null);
+      }
+      setLiveSession(prev => ({ ...prev, phase: 'idle', error: '' }));
+      showToast('已关闭电脑实时字幕');
+      return;
+    }
+    liveManualNoticeRef.current = true;
+    liveForceFreshNonceRef.current = liveTriggerNonce + 1;
+    setLiveTriggerNonce(n => n + 1);
+  }, [liveTriggerNonce, releaseActiveLanFocus, showToast]);
+
+  const triggerLiveSubtitles = useCallback(() => {
+    if (!isLanAudioTrack) return;
+    if (!liveSubEnabledRef.current) {
+      setLiveSubEnabled(true);
+      writeMobileLiveSubtitlesEnabled(true);
+    }
+    setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
+    liveManualNoticeRef.current = true;
+    liveSeekBoostUntilRef.current = Date.now() + 8000;
+    liveForceFreshNonceRef.current = liveTriggerNonce + 1;
+    setLiveTriggerNonce(n => n + 1);
+  }, [isLanAudioTrack, liveTriggerNonce]);
+
+  const displaySubtitles = useMemo<MobileSubtitleOption[]>(() => {
+    if (!isLanAudioTrack) return trackSubtitles;
+    const showLiveOption = liveSubEnabled
+      || liveSession.cues.length > 0
+      || selectedSubtitleId === LIVE_ASR_SUBTITLE_ID;
+    if (!showLiveOption || liveHostStatus?.sidecarState === 'unsupported') return trackSubtitles;
+    const liveOption: MobileSubtitleOption = {
+      id: LIVE_ASR_SUBTITLE_ID,
+      path: LIVE_ASR_SUBTITLE_ID,
+      name: '电脑实时字幕',
+      parent: '',
+      extension: '.live',
+      format: 'LIVE',
+      label: '电脑实时字幕',
+      matched: !hasMatchedExternalSubtitle,
+      score: 0,
+      url: '',
+    };
+    return hasMatchedExternalSubtitle ? [...trackSubtitles, liveOption] : [liveOption, ...trackSubtitles];
+  }, [isLanAudioTrack, trackSubtitles, liveSubEnabled, liveSession.cues.length, selectedSubtitleId, liveHostStatus?.sidecarState, hasMatchedExternalSubtitle]);
+
+  const liveSubtitleContentObj = useMemo<SubtitleContentResponse>(() => ({
+    id: LIVE_ASR_SUBTITLE_ID,
+    path: LIVE_ASR_SUBTITLE_ID,
+    name: '电脑实时字幕',
+    format: 'LIVE',
+    timed: true,
+    cues: liveSession.trackKey === currentTrackKey ? liveSession.cues : [],
+  }), [liveSession.trackKey, liveSession.cues, currentTrackKey]);
+
+  const displaySubtitleContent = selectedSubtitleId === LIVE_ASR_SUBTITLE_ID
+    ? liveSubtitleContentObj
+    : subtitleContent;
+
+  const liveSubtitleViewState = useMemo<LiveSubtitleViewState>(() => ({
+    lanEligible: isLanAudioTrack,
+    mobileEnabled: liveSubEnabled,
+    isLiveSelected: selectedSubtitleId === LIVE_ASR_SUBTITLE_ID,
+    hostStatus: liveHostStatus,
+    phase: liveSession.trackKey === currentTrackKey ? liveSession.phase : 'idle',
+    progressPct: liveSession.trackKey === currentTrackKey ? liveSession.progressPct : 0,
+    coveredRanges: liveSession.trackKey === currentTrackKey ? liveSession.coveredRanges : [],
+    durationMs: (liveSession.trackKey === currentTrackKey ? liveSession.durationMs : 0) || playback.durationMs || 0,
+    bufferedUntilMs: liveSession.trackKey === currentTrackKey ? liveSession.bufferedUntilMs : 0,
+    message: liveSession.trackKey === currentTrackKey ? liveSession.error : '',
+    onToggleMobileEnabled: toggleMobileLiveSubtitles,
+    onTriggerLive: triggerLiveSubtitles,
+  }), [
+    isLanAudioTrack,
+    liveSubEnabled,
+    selectedSubtitleId,
+    liveHostStatus,
+    liveSession,
+    currentTrackKey,
+    playback.durationMs,
+    toggleMobileLiveSubtitles,
+    triggerLiveSubtitles,
+  ]);
+
+  const liveCurrentPhase = liveSession.trackKey === currentTrackKey ? liveSession.phase : 'idle';
+  const playerLiveToggleState = !liveSubEnabled
+    ? 'off'
+    : liveCurrentPhase === 'checking' || liveCurrentPhase === 'buffering' || liveCurrentPhase === 'running'
+      ? 'running'
+      : liveCurrentPhase === 'complete'
+        ? 'complete'
+        : liveCurrentPhase === 'error'
+          ? 'error'
+          : liveCurrentPhase === 'disabled' || liveCurrentPhase === 'offline'
+            ? 'warning'
+            : liveCurrentPhase === 'unsupported'
+              ? 'muted'
+              : 'ready';
+  const playerLiveToggleLabel = !liveSubEnabled
+    ? '开启电脑实时字幕'
+    : liveCurrentPhase === 'complete'
+      ? '关闭电脑实时字幕（整轨已完成）'
+      : liveCurrentPhase === 'checking' || liveCurrentPhase === 'buffering' || liveCurrentPhase === 'running'
+        ? `关闭电脑实时字幕（转录中 ${Math.round(liveSession.progressPct)}%）`
+        : liveCurrentPhase === 'paused'
+          ? '关闭电脑实时字幕（已暂停）'
+          : liveCurrentPhase === 'unsupported'
+            ? '电脑端版本暂不支持实时字幕，点击关闭'
+            : liveCurrentPhase === 'disabled' || liveCurrentPhase === 'offline' || liveCurrentPhase === 'error'
+              ? `关闭电脑实时字幕（${liveSession.error || '电脑端未就绪'}）`
+              : hasMatchedExternalSubtitle && selectedSubtitleId !== LIVE_ASR_SUBTITLE_ID
+                ? '关闭电脑实时字幕（当前使用外挂字幕）'
+                : '关闭电脑实时字幕';
 
   const applyPlaylistLibrary = (next: LibraryResponse) => {
     if (librarySource === 'local') setLocalLibrary(next);
@@ -3713,11 +4482,26 @@ function App() {
                 <div><strong>{pairing ? online ? '已连接' : '已配对' : '尚未连接'}</strong>{pairing && <small>{pairing.host}:{pairing.port}</small>}</div>
               </div>
               {pairing ? (
-                <div className="connection-actions">
-                  <button onClick={() => void refreshSource('lan')} disabled={refreshing}><RotateCw size={17} className={refreshing ? 'spin' : ''} />刷新电脑音声库</button>
-                  <button onClick={() => { setError(''); goToScreen('connection'); }}><ScanLine size={17} />重新扫码</button>
-                  <button className="destructive" onClick={() => void disconnect().catch(failure => setError(errorMessage(failure)))}><Unplug size={17} />断开这台电脑</button>
-                </div>
+                <>
+                  <div className="setting-row">
+                    <span>电脑实时字幕</span>
+                    <button
+                      type="button"
+                      className={`icon-chip-btn ${liveSubEnabled ? 'active' : ''}`}
+                      aria-label={liveSubEnabled ? '关闭电脑实时字幕' : '开启电脑实时字幕'}
+                      title={liveSubEnabled ? '关闭电脑实时字幕' : '开启电脑实时字幕'}
+                      aria-pressed={liveSubEnabled}
+                      onClick={toggleMobileLiveSubtitles}
+                    >
+                      <AudioLines size={17} />
+                    </button>
+                  </div>
+                  <div className="connection-actions">
+                    <button onClick={() => void refreshSource('lan')} disabled={refreshing}><RotateCw size={17} className={refreshing ? 'spin' : ''} />刷新电脑音声库</button>
+                    <button onClick={() => { setError(''); goToScreen('connection'); }}><ScanLine size={17} />重新扫码</button>
+                    <button className="destructive" onClick={() => void disconnect().catch(failure => setError(errorMessage(failure)))}><Unplug size={17} />断开这台电脑</button>
+                  </div>
+                </>
               ) : (
                 <button className="connect-action" onClick={() => goToScreen('connection')}><ScanLine size={18} />连接电脑<ChevronRight size={17} /></button>
               )}
@@ -4042,18 +4826,26 @@ function App() {
           <div className={`player-art ${subtitleOpen ? 'is-subtitle' : ''}`}>
             {subtitleOpen ? (
               <SubtitleView
-                subtitles={trackSubtitles}
+                subtitles={displaySubtitles}
                 selectedId={selectedSubtitleId}
-                content={subtitleContent}
+                content={displaySubtitleContent}
                 loading={subtitleListLoading || subtitleContentLoading}
                 error={subtitleError}
                 positionMs={seekPosition ?? playback.positionMs}
+                trackKey={currentTrackKey}
+                liveState={liveSubtitleViewState}
                 onSelectSubtitle={id => {
-                  if (id !== selectedSubtitleId) setSubtitleContent(null);
+                  if (id !== selectedSubtitleId && id !== LIVE_ASR_SUBTITLE_ID) setSubtitleContent(null);
+                  if (id === LIVE_ASR_SUBTITLE_ID && !liveSubEnabledRef.current) {
+                    setLiveSubEnabled(true);
+                    writeMobileLiveSubtitlesEnabled(true);
+                  }
                   setSelectedSubtitleId(id);
                 }}
                 onRetry={() => {
-                  if (!selectedSubtitleId) {
+                  if (selectedSubtitleId === LIVE_ASR_SUBTITLE_ID) {
+                    triggerLiveSubtitles();
+                  } else if (!selectedSubtitleId) {
                     if (playback.workId && playback.entryId) subtitleListCache.current.delete(`${activePlaybackSource}:${playback.workId}:${playback.entryId}`);
                     setSubtitleListReloadKey(key => key + 1);
                   } else {
@@ -4061,20 +4853,21 @@ function App() {
                     setSubtitleContentReloadKey(key => key + 1);
                   }
                 }}
-                onSeek={ms => {
-                  void control('seek', ms);
-                  setPlayback(previous => ({ ...previous, positionMs: ms }));
-                }}
+                onSeek={handlePlayerSeek}
                 onExit={() => setSubtitleOpen(false)}
               />
             ) : (
               <>
-                <button className="art-seek" aria-label="后退十五秒" onClick={() => control('seek', Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
+                <button className="art-seek" aria-label="后退十五秒" onClick={() => handlePlayerSeek(Math.max(0, playback.positionMs - 15000))}><RotateCcw size={24} /><span>15</span></button>
                 <button type="button" className="player-cover-trigger" aria-label="查看滚动字幕" onClick={() => setSubtitleOpen(true)}>
                   <Cover path={playerCoverPath} title={playback.title} revision={activePlaybackRevision} fallback={playback.video ? 'video' : 'disc'} />
-                  {trackSubtitles.some(item => item.matched) && <span className="cover-subtitle-badge">字幕</span>}
+                  {trackSubtitles.some(item => item.matched) ? (
+                    <span className="cover-subtitle-badge">字幕</span>
+                  ) : isLanAudioTrack && selectedSubtitleId === LIVE_ASR_SUBTITLE_ID && (liveCurrentPhase === 'running' || liveCurrentPhase === 'buffering' || liveCurrentPhase === 'complete' || liveCurrentPhase === 'paused') ? (
+                    <span className="cover-subtitle-badge is-live" aria-hidden="true"><AudioLines size={12} /></span>
+                  ) : null}
                 </button>
-                <button className="art-seek" aria-label="前进十五秒" onClick={() => control('seek', playback.durationMs > 0 ? Math.min(playback.durationMs, playback.positionMs + 15000) : playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
+                <button className="art-seek" aria-label="前进十五秒" onClick={() => handlePlayerSeek(playback.durationMs > 0 ? Math.min(playback.durationMs, playback.positionMs + 15000) : playback.positionMs + 15000)}><RotateCw size={24} /><span>15</span></button>
               </>
             )}
           </div>
@@ -4103,15 +4896,13 @@ function App() {
               onPointerCancel={() => setSeekPosition(null)}
               onPointerUp={event => {
                 const nextMs = Math.max(0, Math.min(Math.max(1, playback.durationMs), Number(event.currentTarget.value)));
-                void control('seek', nextMs);
-                setPlayback(previous => ({ ...previous, positionMs: nextMs }));
+                handlePlayerSeek(nextMs);
                 setSeekPosition(null);
               }}
               onKeyUp={event => {
                 if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) {
                   const nextMs = Math.max(0, Math.min(Math.max(1, playback.durationMs), Number(event.currentTarget.value)));
-                  void control('seek', nextMs);
-                  setPlayback(previous => ({ ...previous, positionMs: nextMs }));
+                  handlePlayerSeek(nextMs);
                   setSeekPosition(null);
                 }
               }}
@@ -4169,11 +4960,25 @@ function App() {
               type="button"
               className={`player-icon-extra ${floatingLyrics.enabled ? 'active' : ''}`}
               aria-label={floatingLyrics.enabled ? '关闭桌面歌词' : '开启桌面歌词'}
+              title={floatingLyrics.enabled ? '关闭桌面歌词' : '开启桌面歌词'}
               aria-pressed={floatingLyrics.enabled}
               onClick={() => void toggleFloatingLyrics()}
             >
               <Captions size={18} />
             </button>
+            {isLanAudioTrack && (
+              <button
+                type="button"
+                className={`player-icon-extra live-asr-toggle is-${playerLiveToggleState}`}
+                aria-label={playerLiveToggleLabel}
+                title={playerLiveToggleLabel}
+                aria-pressed={liveSubEnabled}
+                onClick={toggleMobileLiveSubtitles}
+              >
+                <AudioLines size={18} />
+                {liveSubEnabled && <span className="live-asr-dot" aria-hidden="true" />}
+              </button>
+            )}
             <button
               type="button"
               className="player-icon-extra"

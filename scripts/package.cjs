@@ -30,7 +30,9 @@ const desktopFiles = [
   'main.cjs', 'preload.cjs', 'audio-focus.cjs', 'library.cjs', 'updater.cjs', 'apply-update.ps1',
   'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'power.cjs', 'storage.cjs',
   'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js', 'video-transcode.cjs',
+  'live-asr-manifest.cjs', 'live-asr-cache.cjs', 'live-asr-manager.cjs', 'live-asr-scheduler.cjs', 'live-asr-service.cjs',
 ];
+const sidecarFiles = ['onkyou_asr_server.py'];
 
 const licenseFiles = [
   ['electron/LICENSE', 'Electron-package.txt'],
@@ -77,6 +79,11 @@ async function validateInputs() {
   assert.throws(() => target('other-project'), /拒绝操作/);
   await checkPlainPath(root);
   for (const file of [...desktopFiles, 'AudioFocus.cs']) await fs.access(path.join(root, 'desktop', file));
+  for (const file of sidecarFiles) {
+    const sidecarFile = path.join(root, 'sidecar', file);
+    await fs.access(sidecarFile);
+    await checkPlainPath(sidecarFile);
+  }
   for (const file of ['scripts/build-audio-focus.cjs', 'docs/FFMPEG.md', 'README.md', 'THIRD_PARTY_NOTICES.md']) await fs.access(path.join(root, file));
   for (const [source] of licenseFiles) await fs.access(path.join(root, 'node_modules', source));
 }
@@ -112,6 +119,8 @@ async function packageApp() {
     await fs.cp(path.join(root, 'dist'), path.join(appDirectory, 'dist'), { recursive: true });
     for (const file of desktopFiles) await fs.copyFile(path.join(root, 'desktop', file), path.join(appDirectory, 'desktop', file));
     await fs.copyFile(audioFocusExe, path.join(appDirectory, 'desktop', 'OnKyou.AudioFocus.exe'));
+    await fs.mkdir(path.join(appDirectory, 'sidecar'), { recursive: true });
+    for (const file of sidecarFiles) await fs.copyFile(path.join(root, 'sidecar', file), path.join(appDirectory, 'sidecar', file));
     await fs.mkdir(path.join(appDirectory, 'node_modules'));
     await fs.cp(path.join(root, 'node_modules', 'node-forge'), path.join(appDirectory, 'node_modules', 'node-forge'), { recursive: true, dereference: true });
     await fs.writeFile(path.join(appDirectory, 'package.json'), JSON.stringify({ name: manifest.name, version: manifest.version, description: manifest.description, private: true, main: 'desktop/main.cjs' }, null, 2) + '\n');
@@ -165,6 +174,7 @@ async function packageApp() {
 `;
     await fs.writeFile(path.join(stagedApp, 'README.txt'), '\uFEFF' + readme.replace(/\n/g, '\r\n'), 'utf8');
     assert.deepEqual(await fs.readdir(path.join(appDirectory, 'node_modules')), ['node-forge']);
+    assert.deepEqual(await fs.readdir(path.join(appDirectory, 'sidecar')), sidecarFiles);
     assert.equal(await exists(path.join(stagedApp, 'data')), false);
     // 显式使用 Windows PowerShell 自带模块，避免继承 PowerShell 7 的模块搜索路径。
     const command = "$ErrorActionPreference = 'Stop'\n[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\nImport-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Archive/Microsoft.PowerShell.Archive.psd1') -ErrorAction Stop\nCompress-Archive -LiteralPath $env:ONKYOU_PACKAGE_SOURCE -DestinationPath $env:ONKYOU_PACKAGE_ZIP -CompressionLevel Optimal";

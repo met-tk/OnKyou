@@ -125,12 +125,16 @@ public final class FloatingLyricsService extends Service {
     private static final int GLOW_SHADOW = 0xB8000000;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
+    static final String LIVE_ASR_SUBTITLE_ID = "__onkyou_live_asr__";
+    private static final int MAX_LIVE_OVERRIDE_CUES = 20_000;
     private static volatile FloatingLyricsService runningInstance;
     private static volatile StateListener stateListener;
     private static final Object OVERRIDE_LOCK = new Object();
     private static String overrideWorkId;
     private static String overrideTrackId;
     private static String overrideSubtitleId;
+    private static boolean overrideIsLive;
+    private static List<Cue> overrideLiveCues = Collections.emptyList();
 
     static void setStateListener(@Nullable StateListener listener) {
         stateListener = listener;
@@ -217,15 +221,75 @@ public final class FloatingLyricsService extends Service {
     }
 
     static void setSubtitleOverride(Context context, String workId, String trackId, @Nullable String subtitleId) {
+        setSubtitleOverride(context, workId, trackId, subtitleId, null);
+    }
+
+    static void setSubtitleOverride(
+            Context context,
+            String workId,
+            String trackId,
+            @Nullable String subtitleId,
+            @Nullable JSONArray liveCuesJson
+    ) {
+        boolean isLive = LIVE_ASR_SUBTITLE_ID.equals(subtitleId);
+        List<Cue> parsedLive = isLive ? parseLiveCuesArray(liveCuesJson) : Collections.emptyList();
         synchronized (OVERRIDE_LOCK) {
             overrideWorkId = workId;
             overrideTrackId = trackId;
             overrideSubtitleId = subtitleId;
+            overrideIsLive = isLive;
+            overrideLiveCues = parsedLive;
         }
         FloatingLyricsService svc = runningInstance;
         if (svc != null) {
             MAIN_HANDLER.post(() -> svc.handleExternalSubtitleOverride(workId, trackId));
         }
+    }
+
+    static void clearLiveSubtitleOverride() {
+        String prevWorkId;
+        String prevTrackId;
+        boolean hadLive;
+        synchronized (OVERRIDE_LOCK) {
+            hadLive = overrideIsLive;
+            prevWorkId = overrideWorkId;
+            prevTrackId = overrideTrackId;
+            if (hadLive) {
+                overrideWorkId = null;
+                overrideTrackId = null;
+                overrideSubtitleId = null;
+                overrideIsLive = false;
+                overrideLiveCues = Collections.emptyList();
+            }
+        }
+        if (hadLive) {
+            FloatingLyricsService svc = runningInstance;
+            if (svc != null && prevWorkId != null && prevTrackId != null) {
+                MAIN_HANDLER.post(() -> svc.handleExternalSubtitleOverride(prevWorkId, prevTrackId));
+            }
+        }
+    }
+
+    private static List<Cue> parseLiveCuesArray(@Nullable JSONArray arr) {
+        if (arr == null || arr.length() == 0) {
+            return Collections.emptyList();
+        }
+        int limit = Math.min(arr.length(), MAX_LIVE_OVERRIDE_CUES);
+        List<Cue> list = new ArrayList<>(limit);
+        for (int i = 0; i < limit; i++) {
+            JSONObject obj = arr.optJSONObject(i);
+            if (obj == null) continue;
+            long startMs = Math.max(0L, obj.optLong("startMs", 0L));
+            long endMs = obj.isNull("endMs") ? -1L : obj.optLong("endMs", -1L);
+            String text = obj.optString("text", "").trim();
+            if (text.isEmpty()) continue;
+            String translated = obj.optString("translatedText", "").trim();
+            if (!translated.isEmpty() && !translated.equals(text)) {
+                text = text + "\n" + translated;
+            }
+            list.add(new Cue(startMs, endMs, text));
+        }
+        return list.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(list);
     }
 
     private static SharedPreferences prefs(Context context) {
@@ -1113,12 +1177,24 @@ public final class FloatingLyricsService extends Service {
     private void loadSubtitlesForTrack(String workId, String entryId, String source) {
         final long epoch = subtitleLoadEpoch.incrementAndGet();
         final String selectedOverride;
+        final boolean useLiveOverride;
+        final List<Cue> liveOverrideCues;
         synchronized (OVERRIDE_LOCK) {
             if (workId.equals(overrideWorkId) && entryId.equals(overrideTrackId)) {
                 selectedOverride = overrideSubtitleId;
+                useLiveOverride = overrideIsLive && LIVE_ASR_SUBTITLE_ID.equals(overrideSubtitleId);
+                liveOverrideCues = useLiveOverride ? overrideLiveCues : Collections.emptyList();
             } else {
                 selectedOverride = null;
+                useLiveOverride = false;
+                liveOverrideCues = Collections.emptyList();
             }
+        }
+        if (useLiveOverride) {
+            currentTimed = !liveOverrideCues.isEmpty();
+            currentCues = liveOverrideCues;
+            refreshLyricsDisplay();
+            return;
         }
         String cacheKey = source + ":" + workId + ":" + entryId + ":" + (selectedOverride == null ? "auto" : selectedOverride);
         ParsedSubtitle cached = subtitleCache.get(cacheKey);

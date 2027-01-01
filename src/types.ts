@@ -103,6 +103,239 @@ export interface DesktopLyricsCursorEvent {
   inside: boolean;
 }
 
+export type LiveAsrModelSource = 'huggingface' | 'hf-mirror';
+export type LiveAsrDevice = 'auto' | 'cuda' | 'cpu';
+export type LiveAsrChannelMode = 'dual-merge' | 'mono' | 'left' | 'right';
+export type LiveAsrPreloadMode = 'full-track' | 'lookahead';
+
+export interface LiveAsrSettings {
+  enabled: boolean;
+  autoStartNoSubtitle: boolean;
+  allowLanClients: boolean;
+  modelId: string;
+  modelSource: LiveAsrModelSource;
+  device: LiveAsrDevice;
+  channelMode: LiveAsrChannelMode;
+  preloadMode: LiveAsrPreloadMode;
+  vadThreshold: number;
+  vadSpeechPadMs: number;
+  vadMinSilenceMs: number;
+  noSpeechThreshold: number;
+  idleUnloadMinutes: number;
+  customStorageDir: string;
+}
+
+export interface LiveAsrHardwareInfo {
+  hasNvidia: boolean;
+  gpuName: string;
+  vramMb: number;
+  driverVersion: string;
+  recommendedComputeType: string;
+  recommendedModelId: string;
+  cudaSupported: boolean;
+  summary: string;
+}
+
+export interface LiveAsrModelState {
+  id: string;
+  name: string;
+  description?: string;
+  repo?: string;
+  repoId?: string;
+  license?: string;
+  backend?: string;
+  computeType?: string;
+  forbidInitialPrompt?: boolean;
+  recommendedVramGb?: number;
+  recommendedVramMb?: number;
+  minVramMb?: number;
+  approxSizeMb?: number;
+  estimatedSizeBytes?: number;
+  sizeLabel?: string;
+  defaultTag?: string;
+  recommended?: boolean;
+  installed?: boolean;
+  ready?: boolean;
+  active?: boolean;
+  sizeBytes?: number;
+  missingFiles?: string[];
+  isDefault?: boolean;
+  isActive?: boolean;
+  tags?: string[];
+}
+
+export interface LiveAsrRuntimeState {
+  installed?: boolean;
+  ready?: boolean;
+  version?: string;
+  variant?: string;
+  backend?: string;
+  cuda?: boolean;
+  dir?: string;
+  executable?: string;
+  missing?: string[];
+  missingFiles?: string[];
+  hasDownloadUrl?: boolean;
+  error?: string;
+}
+
+export interface LiveAsrDownloadState {
+  active: boolean;
+  kind?: 'runtime' | 'model' | null;
+  targetId?: string | null;
+  fileName?: string;
+  fileIndex?: number;
+  fileCount?: number;
+  receivedBytes?: number;
+  totalBytes?: number;
+  percent?: number | null;
+  phase?: string;
+  message?: string;
+  error?: string;
+}
+
+export interface LiveAsrStorageInfo {
+  baseDir?: string;
+  rootDir?: string;
+  runtimeDir?: string;
+  modelsDir?: string;
+  cacheDir?: string;
+  isCustom?: boolean;
+  customStorageDir?: string;
+  cacheCount?: number;
+  cacheFiles?: number;
+  cacheBytes?: number;
+}
+
+export interface LiveAsrStatus {
+  available?: boolean;
+  enabled: boolean;
+  autoStartNoSubtitle?: boolean;
+  allowLanClients?: boolean;
+  runtimeReady: boolean;
+  modelReady: boolean;
+  modelId: string;
+  modelSource?: LiveAsrModelSource;
+  device?: LiveAsrDevice;
+  channelMode?: LiveAsrChannelMode;
+  preloadMode?: LiveAsrPreloadMode;
+  sidecarState: 'stopped' | 'starting' | 'idle' | 'loading' | 'running' | 'busy' | 'error' | 'circuit-open' | string;
+  modelLoaded?: boolean;
+  loadedModelId?: string | null;
+  activeDevice?: string | null;
+  activeComputeType?: string | null;
+  busy?: boolean;
+  activeClients?: number;
+  fallbackNotice?: string;
+  degradedNotice?: string;
+  error?: string;
+  hardware?: LiveAsrHardwareInfo | null;
+  hardwareSummary?: string;
+  runtime?: LiveAsrRuntimeState;
+  models?: LiveAsrModelState[];
+  download?: LiveAsrDownloadState | null;
+  storage?: LiveAsrStorageInfo;
+  storageDir?: string;
+  isCustomStorage?: boolean;
+  settings?: LiveAsrSettings;
+  hostMode?: 'daemon' | 'local' | string;
+}
+
+export type LiveAsrRange = [number, number];
+
+export interface LiveAsrCue {
+  id?: string;
+  seq?: number;
+  startMs: number;
+  endMs: number | null;
+  text: string;
+  channel?: string;
+  translatedText?: string;
+}
+
+export interface LiveAsrFocusRequest {
+  workId: string;
+  trackPath: string;
+  positionMs: number;
+  playing: boolean;
+  seek?: boolean;
+  enabled?: boolean;
+  channelMode?: LiveAsrChannelMode;
+  durationMs?: number;
+}
+
+export interface LiveAsrDeltaRequest {
+  workId: string;
+  trackPath: string;
+  afterSeq?: number;
+  channelMode?: LiveAsrChannelMode;
+}
+
+export interface LiveAsrTrackSnapshot {
+  sessionActive?: boolean;
+  cacheKey?: string;
+  workId?: string;
+  trackPath?: string;
+  status: string;
+  seq: number;
+  complete?: boolean;
+  durationMs: number;
+  bufferedUntilMs: number;
+  progressPct: number;
+  coveredRanges: LiveAsrRange[];
+  cues?: LiveAsrCue[];
+  channelMode?: LiveAsrChannelMode;
+  modelId?: string;
+  error?: string;
+}
+
+export interface LiveAsrTrackDelta {
+  cacheKey?: string;
+  trackKey?: string;
+  workId?: string;
+  trackPath?: string;
+  status: string;
+  seq: number;
+  reset: boolean;
+  complete?: boolean;
+  cues: LiveAsrCue[];
+  coveredRanges: LiveAsrRange[];
+  durationMs: number;
+  bufferedUntilMs: number;
+  progressPct: number;
+  channelMode?: LiveAsrChannelMode;
+  modelId?: string;
+  error?: string;
+}
+
+export interface LiveAsrExportSrtRequest {
+  workId: string;
+  trackPath: string;
+  mode?: 'dialog' | 'work-dir';
+  channelMode?: LiveAsrChannelMode;
+}
+
+export interface LiveAsrExportSrtResult {
+  exported: boolean;
+  canceled?: boolean;
+  fileName?: string;
+  path?: string;
+  cueCount?: number;
+  error?: string;
+}
+
+export interface LiveAsrUpdateEvent {
+  type: 'status' | 'download' | 'track' | 'error' | string;
+  status?: LiveAsrStatus;
+  sidecar?: Partial<Pick<LiveAsrStatus, 'sidecarState' | 'loadedModelId' | 'activeDevice' | 'activeComputeType' | 'fallbackNotice' | 'error' | 'busy'>>;
+  download?: LiveAsrDownloadState | null;
+  track?: Partial<LiveAsrTrackDelta> & { workId?: string; trackPath?: string; cacheKey?: string; trackKey?: string };
+  delta?: LiveAsrTrackDelta;
+  workId?: string;
+  trackPath?: string;
+  error?: string;
+}
+
 export interface Settings {
   volume: number; playbackRate: number; repeat: 'off' | 'all' | 'one'; shuffle: boolean;
   playback: { workId: string; trackPath: string; currentTime: number } | null;
@@ -118,6 +351,7 @@ export interface Settings {
   recentSearches?: string[];
   organizer?: OrganizerSettings;
   desktopLyrics?: DesktopLyricsSettings;
+  liveAsr?: LiveAsrSettings;
 }
 export type UpdateMode = 'installed' | 'portable' | 'dev';
 export type UpdatePhase = 'idle' | 'checking' | 'available' | 'up-to-date' | 'downloading' | 'verifying' | 'extracting' | 'installing' | 'error';
@@ -144,9 +378,13 @@ export interface UpdateState {
   error: string;
 }
 export interface SubtitleCue {
+  id?: string;
+  seq?: number;
   startMs: number;
   endMs: number | null;
   text: string;
+  channel?: string;
+  translatedText?: string;
 }
 export interface TrackSubtitleOption {
   path: string;
@@ -375,5 +613,22 @@ export interface LibraryAPI {
   cancelUpdate?(): Promise<UpdateState>;
   openUpdateRelease?(): Promise<void>;
   onUpdateState?(callback: (state: UpdateState) => void): () => void;
+  getLiveAsrStatus?(): Promise<LiveAsrStatus>;
+  probeLiveAsrHardware?(): Promise<LiveAsrHardwareInfo | LiveAsrStatus>;
+  focusLiveAsrTrack?(request: LiveAsrFocusRequest): Promise<LiveAsrTrackSnapshot>;
+  getLiveAsrTrackDelta?(request: LiveAsrDeltaRequest): Promise<LiveAsrTrackDelta>;
+  stopLiveAsrTrack?(options?: { unload?: boolean }): Promise<{ ok?: boolean } | LiveAsrStatus>;
+  unloadLiveAsrModel?(): Promise<LiveAsrStatus | { ok?: boolean }>;
+  exportLiveAsrSrt?(request: LiveAsrExportSrtRequest): Promise<LiveAsrExportSrtResult>;
+  clearLiveAsrCache?(): Promise<{ cleared?: boolean; removedFiles?: number } | LiveAsrStatus>;
+  downloadLiveAsrRuntime?(): Promise<LiveAsrStatus>;
+  cancelLiveAsrDownload?(): Promise<LiveAsrStatus | { cancelled?: boolean }>;
+  importLiveAsrRuntime?(): Promise<LiveAsrStatus | null>;
+  downloadLiveAsrModel?(modelId: string): Promise<LiveAsrStatus>;
+  importLiveAsrModel?(modelId: string): Promise<LiveAsrStatus | null>;
+  deleteLiveAsrModel?(modelId: string): Promise<LiveAsrStatus>;
+  pickLiveAsrStorageDir?(): Promise<string | null>;
+  openLiveAsrFolder?(target?: 'root' | 'runtime' | 'models' | 'cache'): Promise<void>;
+  onLiveAsrUpdate?(callback: (event: LiveAsrUpdateEvent) => void): () => void;
 }
 declare global { interface Window { onkyou?: LibraryAPI } }

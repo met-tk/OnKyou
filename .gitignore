@@ -20,3 +20,7 @@ mobile/android/**/build/
 mobile/android/local.properties
 mobile/android/.idea/
 mobile/android/*.iml
+.tools/live-asr*
+.cache/live-asr*
+sidecar/__pycache__/
+sidecar/*.pyc

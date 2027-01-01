@@ -7,6 +7,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { LibraryStore, atomicReplaceFile } = require('./library.cjs');
 const { LanServer, sanitizeLogText } = require('./lan-server.cjs');
+const { LiveAsrService } = require('./live-asr-service.cjs');
 const { plainPath, APP_ID } = require('./storage.cjs');
 const { pipePathForDataDir, daemonMetaPath } = require('./sync-client.cjs');
 
@@ -147,7 +148,27 @@ async function main() {
     readOnly: true,
     onStateWritten: () => { lastFileSignature = readFileSignatureSync(); },
   });
-  const lanServer = new LanServer(library, dataDir, { onLog: logEvent });
+  const formatLiveAsrLogError = (context, error) => {
+    const parts = [];
+    if (context !== undefined && context !== null && String(context).trim()) {
+      parts.push(String(context).trim());
+    }
+    if (error !== undefined && error !== null) {
+      parts.push(error instanceof Error ? error.message : String(error));
+    }
+    return sanitizeLogText(parts.join('：') || '实时字幕运行异常', 240);
+  };
+  const liveAsr = new LiveAsrService({
+    dataDir,
+    getSettings: () => library.getLibrary().settings?.liveAsr,
+    logError: (context, error) => logEvent({ event: 'live_asr.error', error: formatLiveAsrLogError(context, error) }),
+    onUpdate: event => {
+      if (event?.type === 'error' && event.error) {
+        logEvent({ event: 'live_asr.error', error: sanitizeLogText(event.error) });
+      }
+    },
+  });
+  const lanServer = new LanServer(library, dataDir, { onLog: logEvent, liveAsr });
   let preferredHost = 'auto';
   let lastError = '';
   let retryTimer = null;
@@ -212,12 +233,19 @@ async function main() {
     }
   };
 
+  const syncLiveAsrSettings = async () => {
+    if (typeof liveAsr.updateSettings === 'function') {
+      await Promise.resolve(liveAsr.updateSettings(library.getLibrary().settings?.liveAsr)).catch(() => {});
+    }
+  };
+
   const checkLibraryChanged = async () => {
     if (shuttingDown) return;
     const signature = await readFileSignature();
     if (signature && signature !== lastFileSignature) {
       lastFileSignature = signature;
       await library.reloadFromDisk({ returnLibrary: false }).catch(() => {});
+      await syncLiveAsrSettings();
       logEvent({ event: 'library.reloaded', trigger: 'watch' });
     }
   };
@@ -225,6 +253,7 @@ async function main() {
   const initPromise = Promise.all([library.init(), lanServer.loadPersisted()]).then(async () => {
     preferredHost = syncDesiredHost();
     lastFileSignature = await readFileSignature();
+    await syncLiveAsrSettings();
     await startLanWithRetry(preferredHost);
     try {
       watcher = fs.watch(dataDir, { persistent: false }, (_eventType, filename) => {
@@ -242,7 +271,7 @@ async function main() {
   });
 
   const handleCommand = async (method, params) => {
-    if (method === 'ping') return { pid: process.pid, startedAt, videoProfiles: true };
+    if (method === 'ping') return { pid: process.pid, startedAt, videoProfiles: true, liveAsr: true };
     await initPromise;
     if (method === 'getStatus') {
       return {
@@ -283,9 +312,38 @@ async function main() {
       }
       lastFileSignature = await readFileSignature();
       preferredHost = syncDesiredHost();
+      await syncLiveAsrSettings();
       logEvent({ event: 'library.reloaded', trigger: 'ipc' });
       return { reloaded: true };
     }
+    if (method === 'liveAsrStatus') return liveAsr.getStatus();
+    if (method === 'liveAsrProbe') return liveAsr.probeHardware();
+    if (method === 'liveAsrFocus') return liveAsr.focusTrack(params && typeof params === 'object' ? params : {});
+    if (method === 'liveAsrDelta') return liveAsr.getTrackDelta(params && typeof params === 'object' ? params : {});
+    if (method === 'liveAsrStop') {
+      const clientId = typeof params?.clientId === 'string' && params.clientId ? params.clientId : 'desktop';
+      return liveAsr.stopClient(clientId, { unload: params?.unload === true });
+    }
+    if (method === 'liveAsrUnload') return liveAsr.unloadModel();
+    if (method === 'liveAsrExportSrt') return liveAsr.exportSrt(params && typeof params === 'object' ? params : {});
+    if (method === 'liveAsrClearCache') return liveAsr.clearCache();
+    if (method === 'liveAsrDownloadRuntime') return liveAsr.downloadRuntime(params && typeof params === 'object' ? params : {});
+    if (method === 'liveAsrCancelDownload') return liveAsr.cancelDownload();
+    if (method === 'liveAsrImportRuntime') return liveAsr.importRuntime(typeof params === 'string' ? params : params?.dirPath);
+    if (method === 'liveAsrDownloadModel') {
+      const modelId = typeof params === 'string' ? params : params?.modelId;
+      const opts = params && typeof params === 'object' && typeof params.source === 'string' ? { source: params.source } : {};
+      return liveAsr.downloadModel(modelId, opts);
+    }
+    if (method === 'liveAsrImportModel') return liveAsr.importModel(params?.modelId, params?.dirPath);
+    if (method === 'liveAsrDeleteModel') return liveAsr.deleteModel(typeof params === 'string' ? params : params?.modelId);
+    if (method === 'liveAsrNotifySettings') {
+      await library.reloadFromDisk({ returnLibrary: false }).catch(() => {});
+      lastFileSignature = await readFileSignature();
+      const nextSettings = params?.settings || library.getLibrary().settings?.liveAsr;
+      return liveAsr.updateSettings(nextSettings);
+    }
+    if (method === 'liveAsrStoragePaths') return liveAsr.getStoragePaths();
     throw new Error('不支持的控制命令。');
   };
 
@@ -305,6 +363,7 @@ async function main() {
       });
     }
     await lanServer.stop().catch(() => {});
+    await liveAsr.dispose().catch(() => {});
     logEvent({ event: 'daemon.shutdown', exitCode });
     await logEvent.flush(800);
     try {
@@ -330,7 +389,7 @@ async function main() {
     socket.on('data', chunk => {
       if (handled) return;
       totalSize += chunk.length;
-      if (totalSize > 64 * 1024) {
+      if (totalSize > 512 * 1024) {
         handled = true;
         socket.destroy();
         return;
@@ -353,6 +412,13 @@ async function main() {
       if (!req || typeof req !== 'object' || !verifyToken(req.token, token)) {
         reply({ ok: false, error: '控制令牌无效。' });
         return;
+      }
+      if (['liveAsrImportRuntime', 'liveAsrImportModel', 'liveAsrDownloadRuntime', 'liveAsrDownloadModel'].includes(req.method)) {
+        socket.setTimeout(0);
+      } else if (['liveAsrFocus', 'liveAsrProbe', 'liveAsrExportSrt', 'liveAsrUnload', 'liveAsrClearCache', 'liveAsrDeleteModel', 'start'].includes(req.method)) {
+        socket.setTimeout(60_000);
+      } else {
+        socket.setTimeout(15_000);
       }
       if (req.method === 'stop') {
         if (!socket.destroyed) {

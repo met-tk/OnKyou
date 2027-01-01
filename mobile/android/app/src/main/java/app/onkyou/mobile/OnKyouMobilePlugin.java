@@ -68,6 +68,9 @@ public final class OnKyouMobilePlugin extends Plugin {
     private static final String CREATOR_URL = "https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0";
     private static final long MAX_IMAGE_BYTES = ImageTranscoder.MAX_INPUT_IMAGE_BYTES;
     private static final long MAX_IMAGE_CACHE_BYTES = ImageTranscoder.MAX_IMAGE_CACHE_BYTES;
+    private static final long MAX_LIVE_SUBTITLE_JSON_BYTES = 4L * 1024L * 1024L;
+    private static final long MAX_LIVE_SUBTITLE_SEQ = 999_999_999_999L;
+    private static final java.util.regex.Pattern SAFE_ID_PATTERN = java.util.regex.Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
     private static final long REDISCOVER_COOLDOWN_MS = 5_000L;
     private static final int REQ_POST_NOTIFICATIONS = 4103;
     private final ExecutorService io = Executors.newFixedThreadPool(6);
@@ -269,6 +272,7 @@ public final class OnKyouMobilePlugin extends Plugin {
     @PluginMethod public void disconnect(PluginCall call) {
         handler.post(() -> {
             dropLanPlayback();
+            FloatingLyricsService.clearLiveSubtitleOverride();
             PlaybackService.clearRemoteShutdownState();
             LanClient stale;
             synchronized (this) {
@@ -912,8 +916,244 @@ public final class OnKyouMobilePlugin extends Plugin {
         String workId = call.getString("workId", "");
         String trackId = call.getString("trackId", "");
         String subtitleId = call.getString("subtitleId", null);
-        FloatingLyricsService.setSubtitleOverride(getContext(), workId, trackId, subtitleId);
+        JSArray cues = call.getArray("cues");
+        FloatingLyricsService.setSubtitleOverride(getContext(), workId, trackId, subtitleId, cues);
         call.resolve();
+    }
+
+    // ---- LAN Live Subtitles Methods ----
+
+    private static boolean isValidResourceId(String value) {
+        return value != null && SAFE_ID_PATTERN.matcher(value).matches();
+    }
+
+    private static String readBoundedJsonBody(Response response, long maxBytes) throws IOException {
+        if (response.body() == null) return "{}";
+        long contentLength = response.body().contentLength();
+        if (contentLength > maxBytes) {
+            throw new IOException("实时字幕响应体积超出限制");
+        }
+        try (InputStream in = response.body().byteStream()) {
+            java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(
+                    contentLength > 0 && contentLength <= 65536 ? (int) contentLength : 4096
+            );
+            byte[] buf = new byte[8192];
+            long total = 0L;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("实时字幕响应体积超出限制");
+                }
+                out.write(buf, 0, n);
+            }
+            return total == 0L ? "{}" : out.toString(StandardCharsets.UTF_8.name());
+        }
+    }
+
+    private static JSObject unavailableLiveStatus(String sidecarState, String reason, String error) {
+        return new JSObject()
+                .put("available", false)
+                .put("enabled", false)
+                .put("allowLanClients", false)
+                .put("runtimeReady", false)
+                .put("modelReady", false)
+                .put("modelId", "")
+                .put("sidecarState", sidecarState)
+                .put("hardwareSummary", "")
+                .put("reason", reason)
+                .put("error", error == null ? "" : error);
+    }
+
+    private static JSObject inactiveLiveFocus(String status, String error) {
+        return new JSObject()
+                .put("sessionActive", false)
+                .put("status", status)
+                .put("seq", 0)
+                .put("durationMs", 0)
+                .put("bufferedUntilMs", 0)
+                .put("progressPct", 0)
+                .put("coveredRanges", new JSArray())
+                .put("error", error == null ? "" : error);
+    }
+
+    private static JSObject emptyLiveFetch(String status, long seq, String error) {
+        return new JSObject()
+                .put("status", status)
+                .put("seq", Math.max(0L, seq))
+                .put("reset", false)
+                .put("cues", new JSArray())
+                .put("coveredRanges", new JSArray())
+                .put("durationMs", 0)
+                .put("bufferedUntilMs", 0)
+                .put("progressPct", 0)
+                .put("error", error == null ? "" : error);
+    }
+
+    @PluginMethod public void lanLiveSubtitleStatus(PluginCall call) {
+        io.execute(() -> {
+            final long requestEpoch;
+            synchronized (this) {
+                requestEpoch = pairingEpoch;
+            }
+            JSONObject pairing = new PairingStore(getContext()).load();
+            if (pairing == null) {
+                call.resolve(unavailableLiveStatus("offline", "unpaired", ""));
+                return;
+            }
+            try (Response response = executeGetWithReconnect("/v1/live-subtitles/status")) {
+                String raw = readBoundedJsonBody(response, 512L * 1024L);
+                JSONObject data = new JSONObject(raw);
+                boolean epochMatched;
+                synchronized (this) {
+                    epochMatched = pairingEpoch == requestEpoch;
+                }
+                if (!epochMatched) {
+                    call.resolve(unavailableLiveStatus("offline", "stale", ""));
+                    return;
+                }
+                call.resolve(toJsObject(data));
+            } catch (LanClient.HttpStatusException statusFailure) {
+                if (statusFailure.status == 404) {
+                    call.resolve(unavailableLiveStatus("unsupported", "unsupported", ""));
+                } else if (statusFailure.status == 403) {
+                    call.resolve(unavailableLiveStatus("disabled", "disabled-by-host", "电脑端未开启局域网实时字幕"));
+                } else if (statusFailure.status == 401) {
+                    call.resolve(unavailableLiveStatus("unauthorized", "unauthorized", "设备授权已失效"));
+                } else {
+                    String msg = statusFailure.getMessage() == null ? "" : statusFailure.getMessage();
+                    call.resolve(unavailableLiveStatus("error", "http-error", msg));
+                }
+            } catch (Exception failure) {
+                call.resolve(unavailableLiveStatus("offline", "offline", ""));
+            }
+        });
+    }
+
+    @PluginMethod public void lanLiveSubtitleFocus(PluginCall call) {
+        String workId = call.getString("workId", "");
+        String trackId = call.getString("trackId", "");
+        if (!isValidResourceId(workId) || !isValidResourceId(trackId)) {
+            call.resolve(inactiveLiveFocus("error", "无效的音轨标识"));
+            return;
+        }
+        String path = "/v1/works/" + workId + "/tracks/" + trackId + "/live-subtitles/focus";
+        if (!LanClient.validPath(path)) {
+            call.resolve(inactiveLiveFocus("error", "无效的实时字幕地址"));
+            return;
+        }
+        boolean enabled = Boolean.TRUE.equals(call.getBoolean("enabled", true));
+        Double rawPos = call.getDouble("positionMs", 0.0);
+        long positionMs = (rawPos != null && Double.isFinite(rawPos)) ? Math.max(0L, Math.round(rawPos)) : 0L;
+        boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
+        boolean seek = Boolean.TRUE.equals(call.getBoolean("seek", false));
+        String channelMode = call.getString("channelMode", null);
+        JSONObject payload;
+        try {
+            payload = new JSONObject()
+                    .put("enabled", enabled)
+                    .put("positionMs", positionMs)
+                    .put("playing", playing)
+                    .put("seek", seek);
+            if ("dual-merge".equals(channelMode) || "mono".equals(channelMode)
+                    || "left".equals(channelMode) || "right".equals(channelMode)) {
+                payload.put("channelMode", channelMode);
+            }
+        } catch (Exception err) {
+            call.resolve(inactiveLiveFocus("error", "请求参数无效"));
+            return;
+        }
+        io.execute(() -> {
+            final long requestEpoch;
+            synchronized (this) {
+                requestEpoch = pairingEpoch;
+            }
+            JSONObject pairing = new PairingStore(getContext()).load();
+            if (pairing == null) {
+                call.resolve(inactiveLiveFocus("offline", ""));
+                return;
+            }
+            try (Response response = executeJsonWithReconnect("POST", path, payload)) {
+                String raw = readBoundedJsonBody(response, 1024L * 1024L);
+                JSONObject data = new JSONObject(raw);
+                boolean epochMatched;
+                synchronized (this) {
+                    epochMatched = pairingEpoch == requestEpoch;
+                }
+                if (!epochMatched) {
+                    call.resolve(inactiveLiveFocus("offline", ""));
+                    return;
+                }
+                call.resolve(toJsObject(data));
+            } catch (LanClient.HttpStatusException statusFailure) {
+                if (statusFailure.status == 404) {
+                    call.resolve(inactiveLiveFocus("unsupported", ""));
+                } else if (statusFailure.status == 403) {
+                    String msg = statusFailure.getMessage() != null && !statusFailure.getMessage().isEmpty()
+                            ? statusFailure.getMessage()
+                            : "电脑端未开启局域网实时字幕";
+                    call.resolve(inactiveLiveFocus("disabled", msg));
+                } else {
+                    String msg = statusFailure.getMessage() == null ? "实时字幕请求失败" : statusFailure.getMessage();
+                    call.resolve(inactiveLiveFocus("error", msg));
+                }
+            } catch (Exception failure) {
+                call.resolve(inactiveLiveFocus("offline", ""));
+            }
+        });
+    }
+
+    @PluginMethod public void lanLiveSubtitleFetch(PluginCall call) {
+        String workId = call.getString("workId", "");
+        String trackId = call.getString("trackId", "");
+        Double rawSeq = call.getDouble("afterSeq", 0.0);
+        long safeSeq = (rawSeq != null && Double.isFinite(rawSeq))
+                ? Math.max(0L, Math.min(MAX_LIVE_SUBTITLE_SEQ, (long) Math.floor(rawSeq)))
+                : 0L;
+        if (!isValidResourceId(workId) || !isValidResourceId(trackId)) {
+            call.resolve(emptyLiveFetch("error", safeSeq, "无效的音轨标识"));
+            return;
+        }
+        String path = "/v1/works/" + workId + "/tracks/" + trackId + "/live-subtitles?afterSeq=" + safeSeq;
+        if (!LanClient.validPath(path)) {
+            call.resolve(emptyLiveFetch("error", safeSeq, "无效的实时字幕地址"));
+            return;
+        }
+        io.execute(() -> {
+            final long requestEpoch;
+            synchronized (this) {
+                requestEpoch = pairingEpoch;
+            }
+            JSONObject pairing = new PairingStore(getContext()).load();
+            if (pairing == null) {
+                call.resolve(emptyLiveFetch("offline", safeSeq, ""));
+                return;
+            }
+            try (Response response = executeGetWithReconnect(path)) {
+                String raw = readBoundedJsonBody(response, MAX_LIVE_SUBTITLE_JSON_BYTES);
+                JSONObject data = new JSONObject(raw);
+                boolean epochMatched;
+                synchronized (this) {
+                    epochMatched = pairingEpoch == requestEpoch;
+                }
+                if (!epochMatched) {
+                    call.resolve(emptyLiveFetch("offline", safeSeq, ""));
+                    return;
+                }
+                call.resolve(toJsObject(data));
+            } catch (LanClient.HttpStatusException statusFailure) {
+                if (statusFailure.status == 404) {
+                    call.resolve(emptyLiveFetch("unsupported", safeSeq, ""));
+                } else if (statusFailure.status == 403) {
+                    call.resolve(emptyLiveFetch("disabled", safeSeq, "电脑端未开启局域网实时字幕"));
+                } else {
+                    String msg = statusFailure.getMessage() == null ? "实时字幕拉取失败" : statusFailure.getMessage();
+                    call.resolve(emptyLiveFetch("error", safeSeq, msg));
+                }
+            } catch (Exception failure) {
+                call.resolve(emptyLiveFetch("offline", safeSeq, ""));
+            }
+        });
     }
 
     @PluginMethod public void requestBatteryOptimizationExemption(PluginCall call) {

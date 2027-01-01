@@ -1,24 +1,41 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FileEntry, LibraryAPI, Settings, Work } from './types';
-import { defaultSettings } from './defaults';
+import { defaultLiveAsr, defaultSettings } from './defaults';
 
 export type SleepMode = 'off' | 'timer' | 'track';
+
+export interface UsePlayerOptions {
+  onSeek?: (seconds: number) => void;
+}
 
 export const timeLabel = (value: number) => {
   if (!Number.isFinite(value)) return '0:00';
   const seconds = Math.max(0, Math.floor(value));
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 };
-export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, onError: (message: string) => void) {
+export function usePlayer(
+  api: LibraryAPI | null,
+  onWork: (work: Work) => void,
+  onError: (message: string) => void,
+  options?: UsePlayerOptions,
+) {
   const audio = useRef<HTMLAudioElement | null>(null);
   if (!audio.current) audio.current = new Audio();
   const [work, setWork] = useState<Work | null>(null), [queue, setQueue] = useState<FileEntry[]>([]), [index, setIndex] = useState(0);
   const [playing, setPlaying] = useState(false), [position, setPosition] = useState(0), [duration, setDuration] = useState(0);
+  const [seekNonce, setSeekNonce] = useState(0), [lastSeekTime, setLastSeekTime] = useState(0);
   const [settings, setSettings] = useState<Settings>(defaultSettings);
   const [sleepMode, setSleepMode] = useState<SleepMode>('off');
   const [sleepUntil, setSleepUntil] = useState<number | null>(null);
   const [sleepRemaining, setSleepRemaining] = useState(0);
   const [sleepRemainingMs, setSleepRemainingMs] = useState(0);
+  const onSeekRef = useRef(options?.onSeek);
+  onSeekRef.current = options?.onSeek;
+  const emitSeek = (seconds: number) => {
+    setLastSeekTime(seconds);
+    setSeekNonce(n => n + 1);
+    onSeekRef.current?.(seconds);
+  };
   const latest = useRef({ api, work, queue, index, settings, sleepMode });
   latest.current = { api, work, queue, index, settings, sleepMode };
   const pendingSeek = useRef(0), playToken = useRef(0);
@@ -69,8 +86,8 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
       setSleepUntil(null);
       return;
     }
-    if (ended && s.settings.repeat === 'one') { element.currentTime = 0; void element.play(); return; }
-    if (direction < 0 && element.currentTime > 3) { element.currentTime = 0; return; }
+    if (ended && s.settings.repeat === 'one') { element.currentTime = 0; setPosition(0); emitSeek(0); void element.play(); return; }
+    if (direction < 0 && element.currentTime > 3) { element.currentTime = 0; setPosition(0); emitSeek(0); return; }
     let at = s.index + direction;
     if (s.settings.shuffle && s.queue.length > 1) at = (s.index + 1 + Math.floor(Math.random() * (s.queue.length - 1))) % s.queue.length;
     if (ended && at >= s.queue.length && s.settings.repeat === 'off') { setPlaying(false); savePosition(); return; }
@@ -105,7 +122,11 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
     audio.current!.pause(); audio.current!.removeAttribute('src'); audio.current!.load(); setWork(null); setQueue([]); setPosition(0); setDuration(0);
     void api?.getLibrary().then(async library => {
       if (!valid) return;
-      setSettings({ ...defaultSettings, ...library.settings });
+      setSettings({
+        ...defaultSettings,
+        ...library.settings,
+        liveAsr: { ...defaultLiveAsr, ...(library.settings.liveAsr || {}) },
+      });
       const saved = library.settings.playback;
       const savedWork = library.works.find(w => w.id === saved?.workId);
       if (saved && savedWork) {
@@ -147,6 +168,7 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
     audio.current!.currentTime = target;
     setPosition(target);
     savePosition();
+    emitSeek(target);
   };
   // Read the live position so consecutive jumps also work between timeupdate events.
   const seekBy = (seconds: number) => seek(audio.current!.currentTime + seconds);
@@ -161,7 +183,7 @@ export function usePlayer(api: LibraryAPI | null, onWork: (work: Work) => void, 
     return () => { ['play', 'pause', 'previoustrack', 'nexttrack'].forEach(action => navigator.mediaSession.setActionHandler(action as MediaSessionAction, null)); };
   }, [work, index, queue]);
   return {
-    work, queue, index, playing, position, duration, settings, start, next, toggle, seek, seekBy, patchSettings, stop,
+    work, queue, index, playing, position, duration, seekNonce, lastSeekTime, settings, start, next, toggle, seek, seekBy, patchSettings, stop,
     sleepMode, sleepRemaining, sleepRemainingMs, sleepUntil,
     setSleep: (minutes: number) => {
       const safe = Math.floor(minutes);

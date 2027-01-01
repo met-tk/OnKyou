@@ -4,11 +4,12 @@ const { app, BrowserWindow, dialog, globalShortcut, ipcMain, nativeImage, net, p
 const fs = require('node:fs');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
-const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl, createElectronFetch } = require('./library.cjs');
-const { prepareStorage } = require('./storage.cjs');
+const { LibraryStore, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, dlsiteUrl, mediaUrl, within, createElectronFetch } = require('./library.cjs');
+const { prepareStorage, plainPath } = require('./storage.cjs');
+const { LiveAsrService } = require('./live-asr-service.cjs');
 const { createUpdater, activeUpdateWorker, cleanupStaleUpdates, trustedReleasePageUrl } = require('./updater.cjs');
 const { version: APP_VERSION } = require('../package.json');
-const { getHosts, readPersistedDevices, revokePersistedDevice } = require('./lan-server.cjs');
+const { getHosts, readPersistedDevices, revokePersistedDevice, sanitizeLogText } = require('./lan-server.cjs');
 const { createPowerController } = require('./power.cjs');
 const { SyncDaemonClient } = require('./sync-client.cjs');
 const { guiPipePath, acquireGuiLock } = require('./single-instance.cjs');
@@ -84,6 +85,8 @@ function getOpenAtLogin() {
 
 const DRAG_MODES = new Set(['move', 'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']);
 const ALLOWED_LYRICS_COMMANDS = new Set(['toggle-play', 'prev-track', 'next-track', 'seek', 'select-subtitle']);
+const ALLOWED_LIVE_ASR_CHANNELS = new Set(['dual-merge', 'mono', 'left', 'right']);
+const ALLOWED_LIVE_ASR_FOLDERS = new Set(['root', 'runtime', 'models', 'cache']);
 
 // Electron 的工作区和窗口尺寸均使用 DIP。仅在首次显示前定窗，后续缩放交给用户。
 function videoWindowBounds(area, ratio) {
@@ -111,8 +114,31 @@ function startMainProcess() {
   let lastOsCursor = { x: Number.NaN, y: Number.NaN };
   let lyricsDragSession = null;
   let library = null;
+  let electronFetch = null;
   let updater = null;
   let guiLock = null;
+  let localLiveAsr = null;
+  let daemonAsrPollTimer = null;
+  let daemonAsrPollInFlight = false;
+  let lastDaemonAsrStatusJson = '';
+  let daemonAsrFastUntil = 0;
+  const authorizedLiveAsrStorageDirs = new Set();
+  const canonicalStorageDirKey = dir => (process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir));
+  const attachLiveAsrHostMode = (status, hostMode) => (
+    status && typeof status === 'object' && !Array.isArray(status)
+      ? { ...status, hostMode }
+      : status
+  );
+  const formatLiveAsrLogError = (context, error) => {
+    const parts = [];
+    if (context !== undefined && context !== null && String(context).trim()) {
+      parts.push(String(context).trim());
+    }
+    if (error !== undefined && error !== null) {
+      parts.push(error instanceof Error ? error.message : String(error));
+    }
+    return sanitizeLogText(parts.join('：') || '实时字幕运行异常', 240);
+  };
   const localPower = createPowerController();
   let readyToQuit = false;
   let markGuiReady;
@@ -135,6 +161,138 @@ function startMainProcess() {
       mainWindow.webContents.send('onkyou:libraryChanged');
     }
   };
+  const emitLiveAsrUpdate = event => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isCrashed()) {
+      mainWindow.webContents.send('onkyou:liveAsrUpdate', event);
+    }
+  };
+  function getLocalLiveAsr() {
+    if (!localLiveAsr) {
+      localLiveAsr = new LiveAsrService({
+        dataDir,
+        getSettings: () => library.getLibrary().settings?.liveAsr,
+        fetch: electronFetch || undefined,
+        logError: (context, error) => console.error('[live-asr]', formatLiveAsrLogError(context, error)),
+        onUpdate: event => {
+          if (event && typeof event === 'object' && event.status && typeof event.status === 'object') {
+            emitLiveAsrUpdate({ ...event, status: attachLiveAsrHostMode(event.status, 'local') });
+          } else {
+            emitLiveAsrUpdate(event);
+          }
+        },
+      });
+    }
+    return localLiveAsr;
+  }
+  async function disposeLocalLiveAsr() {
+    if (!localLiveAsr) return;
+    const instance = localLiveAsr;
+    localLiveAsr = null;
+    await instance.dispose().catch(() => {});
+  }
+  function stopDaemonLiveAsrPolling() {
+    if (daemonAsrPollTimer) {
+      clearTimeout(daemonAsrPollTimer);
+      daemonAsrPollTimer = null;
+    }
+    lastDaemonAsrStatusJson = '';
+  }
+  function scheduleDaemonLiveAsrPoll(delayMs = 500) {
+    if (readyToQuit || !mainWindow || mainWindow.isDestroyed()) {
+      stopDaemonLiveAsrPolling();
+      return;
+    }
+    if (daemonAsrPollTimer) clearTimeout(daemonAsrPollTimer);
+    daemonAsrPollTimer = setTimeout(() => {
+      daemonAsrPollTimer = null;
+      void pollDaemonLiveAsrStatus();
+    }, delayMs);
+  }
+  function bumpDaemonLiveAsrPolling(durationMs = 15_000) {
+    daemonAsrFastUntil = Math.max(daemonAsrFastUntil, Date.now() + durationMs);
+    scheduleDaemonLiveAsrPoll(350);
+  }
+  async function pollDaemonLiveAsrStatus() {
+    if (readyToQuit || daemonAsrPollInFlight || !mainWindow || mainWindow.isDestroyed()) return;
+    daemonAsrPollInFlight = true;
+    try {
+      const status = attachLiveAsrHostMode(await syncClient.liveAsrStatus(), 'daemon');
+      const serialized = JSON.stringify(status);
+      const dlPhase = status?.download?.phase;
+      const activeDownload = Boolean(
+        status?.download?.active
+        || dlPhase === 'downloading'
+        || dlPhase === 'extracting'
+        || dlPhase === 'verifying'
+        || dlPhase === 'importing',
+      );
+      if (serialized !== lastDaemonAsrStatusJson) {
+        lastDaemonAsrStatusJson = serialized;
+        emitLiveAsrUpdate({
+          type: activeDownload ? 'download' : 'status',
+          status,
+          download: status?.download,
+        });
+      }
+      const sidecarState = status?.sidecarState || status?.sidecar?.state;
+      const activeSidecar = ['starting', 'loading', 'running', 'busy', 'transcribing'].includes(sidecarState);
+      if (activeDownload) {
+        scheduleDaemonLiveAsrPoll(350);
+      } else if (activeSidecar || Date.now() < daemonAsrFastUntil) {
+        scheduleDaemonLiveAsrPoll(1000);
+      } else if (library?.getLibrary().settings?.liveAsr?.enabled) {
+        scheduleDaemonLiveAsrPoll(4000);
+      }
+    } catch (error) {
+      if (error?.code === 'DAEMON_OFFLINE') {
+        stopDaemonLiveAsrPolling();
+      } else {
+        scheduleDaemonLiveAsrPoll(4000);
+      }
+    } finally {
+      daemonAsrPollInFlight = false;
+    }
+  }
+  async function withLiveAsr(daemonCall, localCall, { fastPoll = false } = {}) {
+    const daemonOnline = await syncClient.isRunning();
+    if (daemonOnline) {
+      await disposeLocalLiveAsr();
+      if (fastPoll) bumpDaemonLiveAsrPolling(30_000);
+      try {
+        const result = await daemonCall();
+        if (fastPoll) bumpDaemonLiveAsrPolling(15_000);
+        else if (!daemonAsrPollTimer) scheduleDaemonLiveAsrPoll(1000);
+        return result;
+      } catch (error) {
+        if (error?.code !== 'DAEMON_OFFLINE') throw error;
+        stopDaemonLiveAsrPolling();
+      }
+    } else {
+      stopDaemonLiveAsrPolling();
+    }
+    return localCall(getLocalLiveAsr());
+  }
+  async function resolveDesktopAudioTrack(workId, trackPath) {
+    if (typeof workId !== 'string' || !workId || typeof trackPath !== 'string' || !trackPath) {
+      throw new Error('音轨参数无效。');
+    }
+    const audioPath = await library.registeredPath(workId, trackPath, ['audio']);
+    return { workId, trackPath, audioPath };
+  }
+  async function resolveDesktopSiblingAudioTracks(workId, currentTrackPath) {
+    const entries = await library.getEntries(workId).catch(() => []);
+    const siblings = [];
+    for (const entry of entries) {
+      if (!entry || entry.type !== 'audio' || entry.path === currentTrackPath) continue;
+      try {
+        const audioPath = await library.registeredPath(workId, entry.path, ['audio']);
+        siblings.push({ workId, trackPath: entry.path, audioPath });
+      } catch {
+        // 跳过单个无法访问的音频文件。
+      }
+    }
+    return siblings;
+  }
   const audioFocus = createAudioFocus({
     dataDir, packaged: app.isPackaged, testMode,
     onChange: state => {
@@ -483,6 +641,7 @@ function startMainProcess() {
           if (!win.isDestroyed()) win.show();
         });
         win.on('closed', () => {
+          stopDaemonLiveAsrPolling();
           if (mainWindow === win) {
             mainWindow = null;
             void audioFocus.set(false);
@@ -651,10 +810,12 @@ function startMainProcess() {
       const targetHost = host || 'auto';
       const wasEnabled = Boolean(library.getLibrary().settings.backgroundSync);
       await library.saveSettings({ lanHost: targetHost });
+      await disposeLocalLiveAsr();
       try {
         const status = await syncClient.ensureRunning({ host: targetHost });
         await library.saveSettings({ backgroundSync: true, lanHost: targetHost });
         applyLoginItem(true);
+        bumpDaemonLiveAsrPolling(5000);
         return status.lanStatus;
       } catch (error) {
         if (!wasEnabled) await syncClient.stop().catch(() => {});
@@ -669,13 +830,16 @@ function startMainProcess() {
       await library.saveSettings(patch);
       applyLoginItem(enabled);
       if (enabled) {
+        await disposeLocalLiveAsr();
         await syncClient.ensureRunning({ host: syncDesiredHost() });
+        bumpDaemonLiveAsrPolling(5000);
       } else {
         // 若存在尚未执行的远程关机倒计时，关闭后台服务前先安全取消，避免页面失去取消入口。
         const current = await syncClient.getStatus().catch(() => null);
         if (current?.powerStatus?.pending) {
           await syncClient.cancelRemoteShutdown().catch(() => localPower.cancelShutdown().catch(() => {}));
         }
+        stopDaemonLiveAsrPolling();
         await syncClient.stop();
       }
       return getBackgroundSyncStatus();
@@ -738,6 +902,255 @@ function startMainProcess() {
     handle('getText', (id, relative) => library.getText(id, relative));
     handle('getTrackSubtitles', (id, trackPath) => library.getTrackSubtitles(id, trackPath));
     handle('getSubtitle', (id, relative) => library.getSubtitle(id, relative));
+    handle('getLiveAsrStatus', () => withLiveAsr(
+      async () => attachLiveAsrHostMode(await syncClient.liveAsrStatus(), 'daemon'),
+      async svc => attachLiveAsrHostMode(await svc.getStatus(), 'local'),
+    ));
+    handle('probeLiveAsrHardware', () => withLiveAsr(
+      () => syncClient.liveAsrProbe(),
+      svc => svc.probeHardware(),
+      { fastPoll: true },
+    ));
+    handle('focusLiveAsrTrack', async req => {
+      if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('实时字幕焦点参数无效。');
+      if (req.enabled === false) {
+        await withLiveAsr(
+          () => syncClient.liveAsrStop({ clientId: 'desktop' }),
+          svc => svc.stopClient('desktop'),
+        );
+        return {
+          sessionActive: false,
+          status: 'stopped',
+          seq: 0,
+          durationMs: 0,
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          coveredRanges: [],
+          error: '',
+        };
+      }
+      const { workId, trackPath, audioPath } = await resolveDesktopAudioTrack(req.workId, req.trackPath);
+      if (req.channelMode !== undefined && (typeof req.channelMode !== 'string' || !ALLOWED_LIVE_ASR_CHANNELS.has(req.channelMode))) {
+        throw new Error('声道模式参数无效。');
+      }
+      const positionMs = Number.isFinite(req.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(req.positionMs))) : 0;
+      const durationMs = Number.isFinite(req.durationMs) && req.durationMs > 0 ? Math.min(86_400_000, Math.round(req.durationMs)) : undefined;
+      const siblingTracks = await resolveDesktopSiblingAudioTracks(workId, trackPath);
+      const payload = {
+        clientId: 'desktop',
+        workId,
+        trackPath,
+        audioPath,
+        positionMs,
+        playing: Boolean(req.playing),
+        seek: Boolean(req.seek),
+        ...(req.channelMode ? { channelMode: req.channelMode } : {}),
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        siblingTracks,
+      };
+      return withLiveAsr(
+        () => syncClient.liveAsrFocus(payload),
+        svc => svc.focusTrack(payload),
+        { fastPoll: true },
+      );
+    });
+    handle('getLiveAsrTrackDelta', async req => {
+      if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('实时字幕增量参数无效。');
+      const { workId, trackPath, audioPath } = await resolveDesktopAudioTrack(req.workId, req.trackPath);
+      if (req.channelMode !== undefined && (typeof req.channelMode !== 'string' || !ALLOWED_LIVE_ASR_CHANNELS.has(req.channelMode))) {
+        throw new Error('声道模式参数无效。');
+      }
+      const afterSeq = Number.isInteger(req.afterSeq) && req.afterSeq >= 0 ? req.afterSeq : 0;
+      const positionMs = Number.isFinite(req.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(req.positionMs))) : undefined;
+      const lastTrackKey = typeof req.lastTrackKey === 'string' && req.lastTrackKey.length <= 128 ? req.lastTrackKey : undefined;
+      const payload = {
+        clientId: 'desktop',
+        workId,
+        trackPath,
+        audioPath,
+        afterSeq,
+        ...(positionMs !== undefined ? { positionMs } : {}),
+        ...(lastTrackKey ? { lastTrackKey } : {}),
+        ...(req.channelMode ? { channelMode: req.channelMode } : {}),
+      };
+      return withLiveAsr(
+        () => syncClient.liveAsrDelta(payload),
+        svc => svc.getTrackDelta(payload),
+      );
+    });
+    handle('stopLiveAsrTrack', async options => {
+      const unload = Boolean(options && typeof options === 'object' && options.unload === true);
+      return withLiveAsr(
+        () => syncClient.liveAsrStop({ clientId: 'desktop', unload }),
+        svc => svc.stopClient('desktop', { unload }),
+        { fastPoll: true },
+      );
+    });
+    handle('unloadLiveAsrModel', () => withLiveAsr(
+      async () => attachLiveAsrHostMode(await syncClient.liveAsrUnload(), 'daemon'),
+      async svc => attachLiveAsrHostMode(await svc.unloadModel(), 'local'),
+      { fastPoll: true },
+    ));
+    handle('exportLiveAsrSrt', async req => {
+      if (!req || typeof req !== 'object' || Array.isArray(req)) throw new Error('导出字幕参数无效。');
+      const { workId, trackPath, audioPath } = await resolveDesktopAudioTrack(req.workId, req.trackPath);
+      if (req.channelMode !== undefined && (typeof req.channelMode !== 'string' || !ALLOWED_LIVE_ASR_CHANNELS.has(req.channelMode))) {
+        throw new Error('声道模式参数无效。');
+      }
+      const mode = req.mode === 'work-dir' ? 'work-dir' : 'save-dialog';
+      const trackName = path.basename(trackPath, path.extname(trackPath)) || 'live-subtitles';
+      const workDir = await library.pathToShow(workId);
+      plainPath(workDir);
+      let targetPath;
+      if (mode === 'work-dir') {
+        const audioDir = path.dirname(audioPath);
+        if (!within(workDir, audioDir)) throw new Error('导出路径超出作品目录边界。');
+        plainPath(audioDir);
+        const preferredPath = path.join(audioDir, `${trackName}.srt`);
+        targetPath = fs.existsSync(preferredPath) ? path.join(audioDir, `${trackName}.live.srt`) : preferredPath;
+        if (!within(workDir, targetPath)) throw new Error('导出路径超出作品目录边界。');
+        plainPath(targetPath);
+      } else {
+        const defaultPath = path.join(path.dirname(audioPath), `${trackName}.srt`);
+        const chosen = await dialog.showSaveDialog(mainWindow, {
+          title: '导出实时字幕 (.srt)',
+          buttonLabel: '导出字幕',
+          defaultPath,
+          filters: [{ name: 'SRT 字幕文件', extensions: ['srt'] }],
+        });
+        if (chosen.canceled || !chosen.filePath) {
+          return { exported: false, canceled: true };
+        }
+        targetPath = chosen.filePath.toLowerCase().endsWith('.srt') ? chosen.filePath : `${chosen.filePath}.srt`;
+        plainPath(targetPath);
+      }
+      const exportPayload = {
+        workId,
+        trackPath,
+        audioPath,
+        workDir,
+        trackName,
+        targetPath,
+        cacheParams: {
+          ...(req.channelMode ? { channelMode: req.channelMode } : {}),
+        },
+      };
+      const result = await withLiveAsr(
+        () => syncClient.liveAsrExportSrt(exportPayload),
+        svc => svc.exportSrt(exportPayload),
+      );
+      return {
+        exported: Boolean(result?.exported ?? true),
+        canceled: false,
+        fileName: (typeof result?.fileName === 'string' && result.fileName)
+          ? result.fileName
+          : path.basename(result?.path || result?.targetPath || targetPath),
+        cueCount: Number.isInteger(result?.cueCount) ? result.cueCount : 0,
+      };
+    });
+    handle('clearLiveAsrCache', () => withLiveAsr(
+      () => syncClient.liveAsrClearCache(),
+      svc => svc.clearCache(),
+      { fastPoll: true },
+    ));
+    handle('downloadLiveAsrRuntime', () => withLiveAsr(
+      async () => attachLiveAsrHostMode(await syncClient.liveAsrDownloadRuntime({}), 'daemon'),
+      async svc => attachLiveAsrHostMode(await svc.downloadRuntime(), 'local'),
+      { fastPoll: true },
+    ));
+    handle('cancelLiveAsrDownload', () => withLiveAsr(
+      async () => attachLiveAsrHostMode(await syncClient.liveAsrCancelDownload(), 'daemon'),
+      async svc => attachLiveAsrHostMode(await svc.cancelDownload(), 'local'),
+      { fastPoll: true },
+    ));
+    handle('importLiveAsrRuntime', async () => {
+      const chosen = await dialog.showOpenDialog(mainWindow, {
+        title: '选择本地便携运行时目录',
+        buttonLabel: '导入运行时',
+        properties: ['openDirectory'],
+      });
+      if (chosen.canceled || !chosen.filePaths[0]) return null;
+      const dirPath = path.resolve(chosen.filePaths[0]);
+      plainPath(dirPath);
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrImportRuntime({ dirPath }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.importRuntime(dirPath), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('downloadLiveAsrModel', async arg => {
+      const modelId = typeof arg === 'string' ? arg.trim() : (typeof arg?.modelId === 'string' ? arg.modelId.trim() : '');
+      if (!modelId) throw new Error('模型标识无效。');
+      const source = typeof arg?.source === 'string' && ['huggingface', 'hf-mirror'].includes(arg.source) ? arg.source : undefined;
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrDownloadModel({ modelId, ...(source ? { source } : {}) }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.downloadModel(modelId, source ? { source } : {}), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('importLiveAsrModel', async modelId => {
+      if (typeof modelId !== 'string' || !modelId.trim()) throw new Error('模型标识无效。');
+      const id = modelId.trim();
+      const chosen = await dialog.showOpenDialog(mainWindow, {
+        title: '选择本地模型目录',
+        buttonLabel: '导入模型',
+        properties: ['openDirectory'],
+      });
+      if (chosen.canceled || !chosen.filePaths[0]) return null;
+      const dirPath = path.resolve(chosen.filePaths[0]);
+      plainPath(dirPath);
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrImportModel({ modelId: id, dirPath }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.importModel(id, dirPath), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('deleteLiveAsrModel', async modelId => {
+      if (typeof modelId !== 'string' || !modelId.trim()) throw new Error('模型标识无效。');
+      const id = modelId.trim();
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrDeleteModel({ modelId: id }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.deleteModel(id), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('pickLiveAsrStorageDir', async () => {
+      const chosen = await dialog.showOpenDialog(mainWindow, {
+        title: '选择实时字幕存储目录',
+        buttonLabel: '选择此目录',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      if (chosen.canceled || !chosen.filePaths[0]) return null;
+      const dirPath = path.resolve(chosen.filePaths[0]);
+      plainPath(dirPath);
+      if (authorizedLiveAsrStorageDirs.size >= 64) {
+        const oldest = authorizedLiveAsrStorageDirs.values().next().value;
+        if (oldest !== undefined) authorizedLiveAsrStorageDirs.delete(oldest);
+      }
+      authorizedLiveAsrStorageDirs.add(canonicalStorageDirKey(dirPath));
+      return dirPath;
+    });
+    handle('openLiveAsrFolder', async (target = 'root') => {
+      const kind = ALLOWED_LIVE_ASR_FOLDERS.has(target) ? target : 'root';
+      const paths = await withLiveAsr(
+        () => syncClient.liveAsrStoragePaths(),
+        svc => svc.getStoragePaths(),
+      );
+      const targetDir = kind === 'root'
+        ? (paths?.rootDir || paths?.storageDir || paths?.baseDir)
+        : kind === 'runtime'
+          ? paths?.runtimeDir
+          : kind === 'models'
+            ? paths?.modelsDir
+            : paths?.cacheDir;
+      if (typeof targetDir !== 'string' || !targetDir) throw new Error('无法定位实时字幕存储目录。');
+      plainPath(targetDir);
+      await fs.promises.mkdir(targetDir, { recursive: true });
+      plainPath(targetDir);
+      const openErr = await shell.openPath(targetDir);
+      if (openErr) throw new Error(`无法打开目录：${openErr}`);
+      return { opened: true };
+    });
     handle('updateWork', notifyDaemonAfter((id, patch) => library.updateWork(id, patch)));
     handle('syncMetadata', notifyDaemonAfter((id, options) => library.syncMetadata(id, null, options)));
     handle('batchSyncMetadata', notifyDaemonAfter(workIds => library.batchSyncMetadata(progress => {
@@ -800,12 +1213,39 @@ function startMainProcess() {
       return chosen.canceled || !chosen.filePaths[0] ? null : library.setCover(id, chosen.filePaths[0]);
     }));
     handle('saveSettings', async patch => {
+      if (patch && typeof patch === 'object' && !Array.isArray(patch) && patch.liveAsr && typeof patch.liveAsr === 'object' && !Array.isArray(patch.liveAsr) && 'customStorageDir' in patch.liveAsr) {
+        const rawDir = patch.liveAsr.customStorageDir;
+        if (typeof rawDir !== 'string') throw new Error('实时字幕存储目录无效。');
+        const trimmedDir = rawDir.trim();
+        if (trimmedDir) {
+          if (!path.isAbsolute(trimmedDir) || trimmedDir.length > 512 || /[\x00-\x1f\x7f]/.test(trimmedDir)) {
+            throw new Error('实时字幕存储目录必须是有效的绝对路径。');
+          }
+          const resolvedDir = path.resolve(trimmedDir);
+          plainPath(resolvedDir);
+          const requestedKey = canonicalStorageDirKey(resolvedDir);
+          const currentSaved = library.getLibrary().settings?.liveAsr?.customStorageDir || '';
+          const savedKey = currentSaved ? canonicalStorageDirKey(currentSaved) : '';
+          if (requestedKey !== savedKey && !authorizedLiveAsrStorageDirs.has(requestedKey)) {
+            throw new Error('实时字幕存储目录必须通过系统目录选择框授权。');
+          }
+        }
+      }
       const updated = await library.saveSettings(patch);
       if (patch && 'autoCheckUpdates' in patch) {
         updater.configureAutoCheck({ enabled: !testMode && updated.autoCheckUpdates });
       }
-      if (patch && ('lanHost' in patch || 'remoteShutdownEnabled' in patch || 'remoteShutdownDelaySec' in patch)) {
+      if (patch && ('lanHost' in patch || 'remoteShutdownEnabled' in patch || 'remoteShutdownDelaySec' in patch || 'liveAsr' in patch)) {
         await syncClient.notifyLibraryChanged();
+      }
+      if (patch && 'liveAsr' in patch) {
+        if (await syncClient.isRunning()) {
+          await disposeLocalLiveAsr();
+          await syncClient.liveAsrNotifySettings(updated.liveAsr).catch(() => {});
+          bumpDaemonLiveAsrPolling(5000);
+        } else if (localLiveAsr) {
+          await Promise.resolve(localLiveAsr.updateSettings(updated.liveAsr)).catch(() => {});
+        }
       }
       if (patch && 'theme' in patch) {
         latestLyricsPayload.theme = updated.theme;
@@ -986,7 +1426,7 @@ function startMainProcess() {
     await cleanupStaleUpdates(dataDir);
     void audioFocus.recover();
 
-    const electronFetch = createElectronFetch(net);
+    electronFetch = createElectronFetch(net);
     updater = createUpdater({
       dataDir,
       currentVersion: APP_VERSION,
@@ -1092,7 +1532,10 @@ function startMainProcess() {
 
     if (library.getLibrary().settings.backgroundSync) {
       applyLoginItem(true);
-      void syncClient.ensureRunning({ host: syncDesiredHost() }).catch(console.error);
+      await disposeLocalLiveAsr();
+      void syncClient.ensureRunning({ host: syncDesiredHost() }).then(() => {
+        bumpDaemonLiveAsrPolling(5000);
+      }).catch(console.error);
     }
     updater.configureAutoCheck({ enabled: !testMode && initialSettings.autoCheckUpdates !== false, defer: updateFailed });
   }).catch(error => {
@@ -1105,13 +1548,14 @@ function startMainProcess() {
 
   app.on('before-quit', event => {
     updater?.dispose();
+    stopDaemonLiveAsrPolling();
     closeLyricsWindow(true);
     if (readyToQuit) return;
-    if (!library && !guiLock) return;
+    if (!library && !guiLock && !localLiveAsr) return;
     event.preventDefault();
     readyToQuit = true;
     // 退出桌面端绝不关闭后台同步守护进程；仅在偏好设置关闭后才停止同步服务。
-    Promise.allSettled([library?.writeQueue, library?.cacheWriteQueue, library?.fpCacheWriteQueue, library?.logWriteQueue, audioFocus.shutdown()])
+    Promise.allSettled([library?.writeQueue, library?.cacheWriteQueue, library?.fpCacheWriteQueue, library?.logWriteQueue, disposeLocalLiveAsr(), audioFocus.shutdown()])
       .then(() => guiLock?.close()).catch(console.error).finally(() => app.quit());
   });
   app.on('will-quit', () => {

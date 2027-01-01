@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, Captions, Check, ChevronRight, Clock3, Copy, Disc3, Eye, EyeOff, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Mic, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCcw, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Tag, Tags, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
-import type { BackgroundSyncStatus, DeleteWorksMode, DesktopLyricsCommand, DesktopLyricsCompactContext, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
-import { defaultDesktopLyrics, emptyLibrary, formatIpcError } from './defaults';
+import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, AudioLines, Captions, Check, ChevronRight, Clock3, Copy, Disc3, Eye, EyeOff, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Mic, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCcw, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Tag, Tags, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
+import type { BackgroundSyncStatus, DeleteWorksMode, DesktopLyricsCommand, DesktopLyricsCompactContext, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, LiveAsrChannelMode, LiveAsrCue, LiveAsrRange, LiveAsrSettings, LiveAsrStatus, LiveAsrTrackDelta, LiveAsrTrackSnapshot, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
+import { defaultDesktopLyrics, defaultLiveAsr, emptyLibrary, formatIpcError, LIVE_ASR_SUBTITLE_PATH } from './defaults';
 import AudioFocusButton from './AudioFocusButton';
 import FolderTree from './FolderTree';
 import TrackSubtitle from './TrackSubtitle';
@@ -10,6 +10,7 @@ import PlaylistDialog from './PlaylistDialog';
 import { DeleteWorksDialog, HiddenWorksModal } from './LibraryActionDialogs';
 import LanSettings from './LanSettings';
 import OrganizerSettingsSection from './OrganizerSettingsSection';
+import LiveAsrSettingsSection from './LiveAsrSettingsSection';
 import OrganizeModal from './OrganizeModal';
 import DuplicateModal from './DuplicateModal';
 import UpdateDialog, { UpdateSettings } from './UpdateDialog';
@@ -53,6 +54,77 @@ const setBoundedCache = <K, V>(cache: Map<K, V>, key: K, value: V, limit = 40) =
 };
 const CREATOR_URL = 'https://space.bilibili.com/24340298?spm_id_from=333.1007.0.0';
 const playbackRateOptions = [.5, .75, 1, 1.25, 1.5, 2].map(rate => ({ value: String(rate), label: rate + '×' }));
+const LIVE_ASR_CHANNEL_CYCLE: LiveAsrChannelMode[] = ['dual-merge', 'mono', 'left', 'right'];
+const LIVE_ASR_CHANNEL_NAMES: Record<LiveAsrChannelMode, string> = {
+  'dual-merge': '双声道分别识别',
+  mono: '混合单声道',
+  left: '仅左声道',
+  right: '仅右声道',
+};
+interface LiveAsrTrackSession {
+  trackKey: string;
+  workId: string;
+  trackPath: string;
+  channelMode: LiveAsrChannelMode;
+  status: string;
+  seq: number;
+  complete: boolean;
+  durationMs: number;
+  bufferedUntilMs: number;
+  progressPct: number;
+  coveredRanges: LiveAsrRange[];
+  cues: LiveAsrCue[];
+  error: string;
+}
+const EMPTY_LIVE_ASR_SESSION: LiveAsrTrackSession = {
+  trackKey: '',
+  workId: '',
+  trackPath: '',
+  channelMode: 'dual-merge',
+  status: 'idle',
+  seq: 0,
+  complete: false,
+  durationMs: 0,
+  bufferedUntilMs: 0,
+  progressPct: 0,
+  coveredRanges: [],
+  cues: [],
+  error: '',
+};
+function cueIdentity(cue: LiveAsrCue): string {
+  if (cue.id) return `id:${cue.id}`;
+  return `ts:${cue.startMs}:${cue.endMs ?? ''}:${cue.channel ?? ''}:${cue.text}`;
+}
+function sortLiveAsrCues(cues: LiveAsrCue[]): LiveAsrCue[] {
+  return [...cues].sort((a, b) => (
+    (a.startMs - b.startMs)
+    || ((a.seq ?? 0) - (b.seq ?? 0))
+    || ((a.endMs ?? Number.MAX_SAFE_INTEGER) - (b.endMs ?? Number.MAX_SAFE_INTEGER))
+    || String(a.id || '').localeCompare(String(b.id || ''))
+  ));
+}
+function mergeLiveAsrCues(existing: LiveAsrCue[], incoming: LiveAsrCue[], reset: boolean): LiveAsrCue[] {
+  if (reset) {
+    if (!incoming.length) return existing.length ? [] : existing;
+    const dedup = new Map<string, LiveAsrCue>();
+    for (const cue of incoming) dedup.set(cueIdentity(cue), cue);
+    return sortLiveAsrCues([...dedup.values()]);
+  }
+  if (!incoming.length) return existing;
+  const merged = new Map<string, LiveAsrCue>();
+  for (const cue of existing) merged.set(cueIdentity(cue), cue);
+  let changed = false;
+  for (const cue of incoming) {
+    const key = cueIdentity(cue);
+    const prev = merged.get(key);
+    if (!prev || prev.text !== cue.text || prev.endMs !== cue.endMs || prev.startMs !== cue.startMs || prev.channel !== cue.channel || prev.translatedText !== cue.translatedText) {
+      merged.set(key, cue);
+      changed = true;
+    }
+  }
+  if (!changed) return existing;
+  return sortLiveAsrCues([...merged.values()]);
+}
 function IconButton({ label, children, active, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & { label: string; children: ReactNode; active?: boolean }) {
   return <button {...props} title={props.title ?? label} aria-label={label} className={`icon-button ${active ? 'active' : ''} ${props.className || ''}`}>{children}</button>;
 }
@@ -172,9 +244,10 @@ export default function App() {
   const [hiddenModalOpen, setHiddenModalOpen] = useState(false), [deleteWorksOpen, setDeleteWorksOpen] = useState(false);
   const deleteSubmitRef = useRef(false);
   const [draggedWorkId, setDraggedWorkId] = useState<string | null>(null), [dropTargetId, setDropTargetId] = useState<string | null>(null);
-  const [busy, setBusy] = useState(''), [toast, setToast] = useState(''), [queueOpen, setQueueOpen] = useState(false);
+  const [busy, setBusy] = useState(''), [toast, setToast] = useState(''), [toastAction, setToastAction] = useState<{ label: string; onClick: () => void } | null>(null), [queueOpen, setQueueOpen] = useState(false);
   const [detailView, setDetailView] = useState<DetailView | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const pendingScrollToLiveAsrRef = useRef(false);
   const [sleepOpen, setSleepOpen] = useState(false), [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const [organizeWorkIds, setOrganizeWorkIds] = useState<string[] | null | undefined>(undefined);
   const [duplicateReport, setDuplicateReport] = useState<DuplicateReport>({ groups: [], ignoredGroups: [] });
@@ -185,9 +258,20 @@ export default function App() {
   const [updateCheckError, setUpdateCheckError] = useState('');
   const [libraryZoom, setLibraryZoom] = useState(1), [zoomHud, setZoomHud] = useState('');
   const [trackSubtitles, setTrackSubtitles] = useState<TrackSubtitleOption[]>([]), [selectedSubtitlePath, setSelectedSubtitlePath] = useState<string | null>(null);
+  const [subtitleListForKey, setSubtitleListForKey] = useState('');
   const [subtitleContent, setSubtitleContent] = useState<SubtitleContent | null>(null), [subtitleListLoading, setSubtitleListLoading] = useState(false), [subtitleContentLoading, setSubtitleContentLoading] = useState(false), [subtitleError, setSubtitleError] = useState('');
   const [subtitleReloadKey, setSubtitleReloadKey] = useState(0);
   const [desktopLyrics, setDesktopLyrics] = useState<DesktopLyricsSettings>(defaultDesktopLyrics);
+  const [liveAsrStatus, setLiveAsrStatus] = useState<LiveAsrStatus | null>(null);
+  const [liveAsrSession, setLiveAsrSession] = useState<LiveAsrTrackSession>(EMPTY_LIVE_ASR_SESSION);
+  const [liveAsrExporting, setLiveAsrExporting] = useState(false);
+  const liveAsrSessionRef = useRef<LiveAsrTrackSession>(EMPTY_LIVE_ASR_SESSION);
+  liveAsrSessionRef.current = liveAsrSession;
+  const liveAsrSeekHandlerRef = useRef<(seconds: number) => void>(() => {});
+  const liveAsrSeekTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const liveAsrLastSeekAtRef = useRef(0);
+  const liveAsrDeltaInFlightRef = useRef(false);
+  const liveAsrWasTranscribingRef = useRef(false);
   const [searchOpen, setSearchOpen] = useState(false), [searchActiveIndex, setSearchActiveIndex] = useState(-1);
   const [searchPanelMode, setSearchPanelMode] = useState<'history' | 'facets'>('history');
   const [draftFilter, setDraftFilter] = useState<StructuredSearchFilter>(EMPTY_STRUCTURED_FILTER);
@@ -201,7 +285,12 @@ export default function App() {
   const lastSideNavigation = useRef<{ direction: 'back' | 'forward'; at: number } | null>(null);
   const autoPromptedVersionRef = useRef('');
   const autoCheckUpdates = library.settings.autoCheckUpdates !== false;
-  const notify = useCallback((message: unknown) => { setToast(formatIpcError(message)); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 6500); }, []);
+  const notify = useCallback((message: unknown, action?: { label: string; onClick: () => void } | null) => {
+    setToast(formatIpcError(message));
+    setToastAction(action ?? null);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => { setToast(''); setToastAction(null); }, 6500);
+  }, []);
   const refreshBgSync = useCallback(async () => {
     if (!api?.getBackgroundSyncStatus) return;
     try { setBgSync(await api.getBackgroundSyncStatus()); } catch { /* ignore */ }
@@ -328,7 +417,10 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [view, refreshBgSync]);
   const updateWork = useCallback((work: Work) => setLibrary(current => ({ ...current, works: current.works.map(w => w.id === work.id ? work : w) })), []);
-  const player = usePlayer(api, updateWork, notify);
+  const handlePlayerSeek = useCallback((seconds: number) => {
+    liveAsrSeekHandlerRef.current(seconds);
+  }, []);
+  const player = usePlayer(api, updateWork, notify, { onSeek: handlePlayerSeek });
   const applyPage = useCallback((page: Page) => {
     const nextFilter: StructuredSearchFilter = { tags: [...(page.tags ?? [])], cvs: [...(page.cvs ?? [])] };
     setView(page.view); setSelected(page.selected); setPlaylistId(page.playlistId); setActiveRootId(page.rootId || null);
@@ -734,7 +826,240 @@ export default function App() {
   const currentTrack = player.queue[player.index] || null;
   const desktopLyricsEnabled = desktopLyrics.enabled;
   const playingDetail = !!currentWork && !!currentTrack && activeWork?.id === currentWork.id;
-  const needsSubtitles = desktopLyricsEnabled || (playingDetail && detailView?.tab === 'subtitles');
+  const liveAsrSettings = useMemo<LiveAsrSettings>(
+    () => ({ ...defaultLiveAsr, ...(library.settings.liveAsr || {}) }),
+    [library.settings.liveAsr],
+  );
+  const liveAsrSupported = Boolean(api?.getLiveAsrStatus && api?.focusLiveAsrTrack && api?.getLiveAsrTrackDelta);
+  const liveAsrTrackActive = Boolean(liveAsrSupported && liveAsrSettings.enabled && currentWork && currentTrack);
+  const needsSubtitles = desktopLyricsEnabled || (playingDetail && detailView?.tab === 'subtitles') || liveAsrTrackActive;
+  const currentTrackKey = currentWork && currentTrack ? `${currentWork.id}:${currentTrack.path}` : '';
+  const subtitleListSettled = Boolean(currentTrackKey && subtitleListForKey === currentTrackKey);
+  const hasMatchedExternalSubtitle = useMemo(() => trackSubtitles.some(item => item.matched), [trackSubtitles]);
+  const liveAsrRuntimeReady = Boolean(liveAsrStatus?.runtimeReady ?? liveAsrStatus?.runtime?.installed ?? liveAsrStatus?.runtime?.ready);
+  const liveAsrModelReady = Boolean(liveAsrStatus?.modelReady);
+  const liveAsrEngineReady = liveAsrRuntimeReady && liveAsrModelReady;
+
+  const effectiveTrackSubtitles = useMemo<TrackSubtitleOption[]>(() => {
+    if (!liveAsrSupported || !currentTrack) return trackSubtitles;
+    const virtualOption: TrackSubtitleOption = {
+      path: LIVE_ASR_SUBTITLE_PATH,
+      name: '本地实时字幕',
+      parent: '',
+      extension: '.srt',
+      format: 'live-asr',
+      label: '本地实时字幕',
+      matched: !hasMatchedExternalSubtitle && liveAsrSettings.enabled && liveAsrSettings.autoStartNoSubtitle,
+      score: 0,
+    };
+    return [...trackSubtitles, virtualOption];
+  }, [liveAsrSupported, currentTrack, trackSubtitles, hasMatchedExternalSubtitle, liveAsrSettings.enabled, liveAsrSettings.autoStartNoSubtitle]);
+
+  const liveAsrSubtitleContent = useMemo<SubtitleContent | null>(() => {
+    if (selectedSubtitlePath !== LIVE_ASR_SUBTITLE_PATH || !currentTrack) return null;
+    return {
+      path: LIVE_ASR_SUBTITLE_PATH,
+      name: `${stripExtension(currentTrack.name)} · 本地实时字幕`,
+      format: 'live-asr',
+      timed: true,
+      cues: liveAsrSession.cues,
+    };
+  }, [selectedSubtitlePath, currentTrack?.path, currentTrack?.name, liveAsrSession.cues]);
+
+  const effectiveSubtitleContent = selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH
+    ? liveAsrSubtitleContent
+    : subtitleContent;
+
+  const openLiveAsrSettings = useCallback(() => {
+    pendingScrollToLiveAsrRef.current = true;
+    openPage({ view: 'settings', selected: null, playlistId: null, rootId: null });
+  }, [openPage]);
+
+  useEffect(() => {
+    if (view !== 'settings' || !pendingScrollToLiveAsrRef.current) return;
+    pendingScrollToLiveAsrRef.current = false;
+    const timer = window.setTimeout(() => {
+      document.getElementById('live-asr-settings')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [view]);
+
+  const refreshLiveAsrStatus = useCallback(async () => {
+    if (!api?.getLiveAsrStatus) return null;
+    try {
+      const next = await api.getLiveAsrStatus();
+      setLiveAsrStatus(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, [api]);
+
+  const saveLiveAsrSettings = useCallback(async (next: LiveAsrSettings) => {
+    if (!api) return;
+    const updated = await api.saveSettings({ liveAsr: next });
+    setLibrary(current => ({ ...current, settings: updated }));
+    if (!next.enabled) {
+      void api.stopLiveAsrTrack?.({ unload: true }).catch(() => {});
+    }
+  }, [api]);
+
+  const applyLiveAsrDelta = useCallback((
+    workId: string,
+    trackPath: string,
+    channelMode: LiveAsrChannelMode,
+    modelId: string,
+    delta: Partial<LiveAsrTrackDelta>,
+  ) => {
+    const key = `${workId}:${trackPath}:${channelMode}:${modelId}`;
+    setLiveAsrSession(prev => {
+      const sameKey = prev.trackKey === key;
+      const base = sameKey ? prev : {
+        ...EMPTY_LIVE_ASR_SESSION,
+        trackKey: key,
+        workId,
+        trackPath,
+        channelMode,
+      };
+      const incomingCues = Array.isArray(delta.cues) ? delta.cues : [];
+      const nextCues = mergeLiveAsrCues(base.cues, incomingCues, Boolean(delta.reset));
+      const nextSeq = typeof delta.seq === 'number' && Number.isFinite(delta.seq)
+        ? (delta.reset ? delta.seq : Math.max(base.seq, delta.seq))
+        : base.seq;
+      const nextStatus = typeof delta.status === 'string' && delta.status ? delta.status : base.status;
+      const nextComplete = typeof delta.complete === 'boolean' ? delta.complete : (nextStatus === 'complete' ? true : base.complete);
+      const nextDuration = typeof delta.durationMs === 'number' && Number.isFinite(delta.durationMs) && delta.durationMs > 0
+        ? delta.durationMs
+        : base.durationMs;
+      const nextBuffered = typeof delta.bufferedUntilMs === 'number' && Number.isFinite(delta.bufferedUntilMs)
+        ? delta.bufferedUntilMs
+        : base.bufferedUntilMs;
+      const nextPct = typeof delta.progressPct === 'number' && Number.isFinite(delta.progressPct)
+        ? delta.progressPct
+        : base.progressPct;
+      const nextRanges = Array.isArray(delta.coveredRanges) ? delta.coveredRanges : base.coveredRanges;
+      const nextError = typeof delta.error === 'string' ? delta.error : (delta.status === 'error' ? base.error : '');
+      if (
+        sameKey
+        && nextCues === base.cues
+        && nextSeq === base.seq
+        && nextStatus === base.status
+        && nextComplete === base.complete
+        && nextDuration === base.durationMs
+        && nextBuffered === base.bufferedUntilMs
+        && nextPct === base.progressPct
+        && nextRanges === base.coveredRanges
+        && nextError === base.error
+      ) {
+        return prev;
+      }
+      return {
+        ...base,
+        status: nextStatus,
+        seq: nextSeq,
+        complete: nextComplete,
+        durationMs: nextDuration,
+        bufferedUntilMs: nextBuffered,
+        progressPct: nextPct,
+        coveredRanges: nextRanges,
+        cues: nextCues,
+        error: nextError,
+      };
+    });
+  }, []);
+
+  const applyLiveAsrSnapshot = useCallback((
+    workId: string,
+    trackPath: string,
+    channelMode: LiveAsrChannelMode,
+    modelId: string,
+    snapshot: LiveAsrTrackSnapshot,
+  ) => {
+    applyLiveAsrDelta(workId, trackPath, channelMode, modelId, {
+      status: snapshot.status,
+      seq: snapshot.cues ? snapshot.seq : undefined,
+      complete: snapshot.complete ?? snapshot.status === 'complete',
+      durationMs: snapshot.durationMs,
+      bufferedUntilMs: snapshot.bufferedUntilMs,
+      progressPct: snapshot.progressPct,
+      coveredRanges: snapshot.coveredRanges,
+      cues: snapshot.cues,
+      reset: false,
+      error: snapshot.error || '',
+    });
+  }, [applyLiveAsrDelta]);
+
+  const liveAsrEventTargetRef = useRef({
+    workId: '',
+    trackPath: '',
+    channelMode: 'dual-merge' as LiveAsrChannelMode,
+    modelId: defaultLiveAsr.modelId,
+  });
+  liveAsrEventTargetRef.current = {
+    workId: currentWork?.id || '',
+    trackPath: currentTrack?.path || '',
+    channelMode: liveAsrSettings.channelMode,
+    modelId: liveAsrSettings.modelId,
+  };
+
+  useEffect(() => {
+    if (!api?.getLiveAsrStatus) return;
+    let active = true;
+    const unsubscribe = api.onLiveAsrUpdate?.(event => {
+      if (!active || !event) return;
+      if (event.status) {
+        setLiveAsrStatus(event.status);
+      } else if (event.sidecar || event.download !== undefined) {
+        setLiveAsrStatus(prev => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            ...(event.sidecar ? {
+              sidecarState: event.sidecar.sidecarState ?? prev.sidecarState,
+              loadedModelId: event.sidecar.loadedModelId !== undefined ? event.sidecar.loadedModelId : prev.loadedModelId,
+              activeDevice: event.sidecar.activeDevice !== undefined ? event.sidecar.activeDevice : prev.activeDevice,
+              activeComputeType: event.sidecar.activeComputeType !== undefined ? event.sidecar.activeComputeType : prev.activeComputeType,
+              fallbackNotice: event.sidecar.fallbackNotice !== undefined ? event.sidecar.fallbackNotice : prev.fallbackNotice,
+              busy: event.sidecar.busy !== undefined ? event.sidecar.busy : prev.busy,
+              error: event.sidecar.error !== undefined ? event.sidecar.error : prev.error,
+            } : {}),
+            ...(event.download !== undefined ? { download: event.download } : {}),
+          };
+        });
+      }
+      const deltaPayload = event.delta ?? event.track;
+      const target = liveAsrEventTargetRef.current;
+      const evWorkId = event.workId || deltaPayload?.workId || '';
+      const evTrackPath = event.trackPath || deltaPayload?.trackPath || '';
+      const evChannelMode = event.track?.channelMode || deltaPayload?.channelMode || '';
+      const evModelId = event.track?.modelId || deltaPayload?.modelId || '';
+      if (
+        deltaPayload
+        && target.workId
+        && target.trackPath
+        && (!evWorkId || evWorkId === target.workId)
+        && (!evTrackPath || evTrackPath === target.trackPath)
+        && (!evChannelMode || evChannelMode === target.channelMode)
+        && (!evModelId || evModelId === target.modelId)
+      ) {
+        applyLiveAsrDelta(target.workId, target.trackPath, target.channelMode, target.modelId, deltaPayload);
+      }
+    });
+    void refreshLiveAsrStatus();
+    return () => {
+      active = false;
+      unsubscribe?.();
+    };
+  }, [api, refreshLiveAsrStatus, applyLiveAsrDelta]);
+
+  useEffect(() => {
+    if (!api?.getLiveAsrStatus) return;
+    const fast = view === 'settings' && Boolean(liveAsrStatus?.download?.active);
+    if (view !== 'settings' && !liveAsrStatus?.download?.active) return;
+    const timer = window.setInterval(() => void refreshLiveAsrStatus(), fast ? 1500 : 5000);
+    return () => window.clearInterval(timer);
+  }, [api, view, liveAsrStatus?.download?.active, refreshLiveAsrStatus]);
+
   const openPlayingWork = () => {
     if (!currentWork) return;
     // Re-selecting the current page should reset its tab and directory without pushing history.
@@ -752,6 +1077,7 @@ export default function App() {
     if (!needsSubtitles || !api || !currentWork || !currentTrack) {
       if (!currentWork || !currentTrack) {
         setTrackSubtitles([]);
+        setSubtitleListForKey('');
         setSelectedSubtitlePath(null);
         setSubtitleContent(null);
         setSubtitleError('');
@@ -763,11 +1089,22 @@ export default function App() {
     const workId = currentWork.id;
     const trackPath = currentTrack.path;
     const cacheKey = `${workId}:${trackPath}`;
+    const pickDefaultSubtitle = (list: TrackSubtitleOption[]) => {
+      const matchedExt = list.find(item => item.matched)?.path ?? null;
+      if (matchedExt) return matchedExt;
+      if (liveAsrSupported && liveAsrSettings.enabled && liveAsrSettings.autoStartNoSubtitle) {
+        return LIVE_ASR_SUBTITLE_PATH;
+      }
+      return null;
+    };
     const cached = subtitleListCache.current.get(cacheKey);
     if (cached) {
-      const nextSub = cached.find(item => item.matched)?.path ?? null;
-      const cachedBody = nextSub ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null : null;
+      const nextSub = pickDefaultSubtitle(cached);
+      const cachedBody = nextSub && nextSub !== LIVE_ASR_SUBTITLE_PATH
+        ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null
+        : null;
       setTrackSubtitles(cached);
+      setSubtitleListForKey(cacheKey);
       setSelectedSubtitlePath(nextSub);
       setSubtitleContent(cachedBody);
       setSubtitleError('');
@@ -776,6 +1113,7 @@ export default function App() {
     }
     let active = true;
     setTrackSubtitles([]);
+    setSubtitleListForKey('');
     setSelectedSubtitlePath(null);
     setSubtitleContent(null);
     setSubtitleError('');
@@ -784,23 +1122,39 @@ export default function App() {
       .then(list => {
         if (!active) return;
         setBoundedCache(subtitleListCache.current, cacheKey, list);
-        const nextSub = list.find(item => item.matched)?.path ?? null;
-        const cachedBody = nextSub ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null : null;
+        const nextSub = pickDefaultSubtitle(list);
+        const cachedBody = nextSub && nextSub !== LIVE_ASR_SUBTITLE_PATH
+          ? subtitleContentCache.current.get(`${workId}:${nextSub}`) ?? null
+          : null;
         setTrackSubtitles(list);
+        setSubtitleListForKey(cacheKey);
         setSelectedSubtitlePath(nextSub);
         setSubtitleContent(cachedBody);
         setSubtitleListLoading(false);
       })
       .catch(error => {
         if (!active) return;
+        setSubtitleListForKey(cacheKey);
         setSubtitleError(error instanceof Error ? error.message : String(error));
         setSubtitleListLoading(false);
       });
     return () => { active = false; };
   }, [needsSubtitles, api, currentWork?.id, currentTrack?.path, subtitleReloadKey]);
+
+  // 无外挂字幕且用户在播放中途开启实时字幕时，自动切换到虚拟实时字幕轨
   useEffect(() => {
-    if (!needsSubtitles || !api || !currentWork || !selectedSubtitlePath) {
-      if (!selectedSubtitlePath) { setSubtitleContent(null); setSubtitleContentLoading(false); }
+    if (!subtitleListSettled || !liveAsrSupported) return;
+    if (!selectedSubtitlePath && !hasMatchedExternalSubtitle && liveAsrSettings.enabled && liveAsrSettings.autoStartNoSubtitle) {
+      setSelectedSubtitlePath(LIVE_ASR_SUBTITLE_PATH);
+    }
+  }, [subtitleListSettled, liveAsrSupported, selectedSubtitlePath, hasMatchedExternalSubtitle, liveAsrSettings.enabled, liveAsrSettings.autoStartNoSubtitle]);
+
+  useEffect(() => {
+    if (!needsSubtitles || !api || !currentWork || !selectedSubtitlePath || selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH) {
+      if (!selectedSubtitlePath || selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH) {
+        setSubtitleContent(null);
+        setSubtitleContentLoading(false);
+      }
       return;
     }
     const workId = currentWork.id;
@@ -831,6 +1185,272 @@ export default function App() {
     return () => { active = false; };
   }, [needsSubtitles, api, currentWork?.id, selectedSubtitlePath, subtitleReloadKey]);
 
+  // 音轨、声道策略或模型切换时重置当前实时字幕会话缓存，避免跨轨或跨模型混淆
+  const activeLiveAsrKey = currentWork && currentTrack
+    ? `${currentWork.id}:${currentTrack.path}:${liveAsrSettings.channelMode}:${liveAsrSettings.modelId}`
+    : '';
+  useEffect(() => {
+    if (!activeLiveAsrKey) {
+      setLiveAsrSession(EMPTY_LIVE_ASR_SESSION);
+      return;
+    }
+    setLiveAsrSession(prev => (
+      prev.trackKey === activeLiveAsrKey
+        ? prev
+        : {
+          ...EMPTY_LIVE_ASR_SESSION,
+          trackKey: activeLiveAsrKey,
+          workId: currentWork!.id,
+          trackPath: currentTrack!.path,
+          channelMode: liveAsrSettings.channelMode,
+        }
+    ));
+  }, [activeLiveAsrKey, currentWork?.id, currentTrack?.path, liveAsrSettings.channelMode]);
+
+  const shouldTranscribeLiveAsr = Boolean(
+    liveAsrSupported
+    && liveAsrSettings.enabled
+    && liveAsrEngineReady
+    && currentWork
+    && currentTrack
+    && subtitleListSettled
+    && selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH,
+  );
+
+  const playerPositionRef = useRef(0);
+  playerPositionRef.current = player.position;
+  const playerDurationRef = useRef(0);
+  playerDurationRef.current = player.duration;
+  const playerPlayingRef = useRef(false);
+  playerPlayingRef.current = player.playing;
+
+  const pullLiveAsrDelta = useCallback(async (workId: string, trackPath: string, channelMode: LiveAsrChannelMode, modelId: string) => {
+    if (!api?.getLiveAsrTrackDelta || liveAsrDeltaInFlightRef.current) return;
+    const expectedKey = `${workId}:${trackPath}:${channelMode}:${modelId}`;
+    liveAsrDeltaInFlightRef.current = true;
+    try {
+      const curSession = liveAsrSessionRef.current;
+      const afterSeq = curSession.trackKey === expectedKey ? curSession.seq : 0;
+      const delta = await api.getLiveAsrTrackDelta({ workId, trackPath, afterSeq, channelMode });
+      const target = liveAsrEventTargetRef.current;
+      if (target.workId !== workId || target.trackPath !== trackPath || target.channelMode !== channelMode || target.modelId !== modelId) {
+        return;
+      }
+      applyLiveAsrDelta(workId, trackPath, channelMode, modelId, delta);
+    } catch {
+      // 忽略瞬时轮询失败，下次自动重试
+    } finally {
+      liveAsrDeltaInFlightRef.current = false;
+    }
+  }, [api, applyLiveAsrDelta]);
+
+  const dispatchLiveAsrFocus = useCallback(async (opts: { seek: boolean; positionMs: number; playing?: boolean }) => {
+    if (!api?.focusLiveAsrTrack || !currentWork || !currentTrack) return;
+    const workId = currentWork.id;
+    const trackPath = currentTrack.path;
+    const channelMode = liveAsrSettings.channelMode;
+    const modelId = liveAsrSettings.modelId;
+    try {
+      const snapshot = await api.focusLiveAsrTrack({
+        workId,
+        trackPath,
+        positionMs: Math.max(0, Math.round(opts.positionMs)),
+        playing: opts.playing ?? playerPlayingRef.current,
+        seek: opts.seek,
+        enabled: true,
+        channelMode,
+        durationMs: playerDurationRef.current > 0 ? Math.round(playerDurationRef.current * 1000) : undefined,
+      });
+      const target = liveAsrEventTargetRef.current;
+      if (target.workId !== workId || target.trackPath !== trackPath || target.channelMode !== channelMode || target.modelId !== modelId) return;
+      applyLiveAsrSnapshot(workId, trackPath, channelMode, modelId, snapshot);
+      const curSeq = liveAsrSessionRef.current.trackKey === `${workId}:${trackPath}:${channelMode}:${modelId}`
+        ? liveAsrSessionRef.current.seq
+        : 0;
+      if (!snapshot.cues?.length && (snapshot.seq > curSeq || curSeq === 0)) {
+        void pullLiveAsrDelta(workId, trackPath, channelMode, modelId);
+      }
+    } catch (error) {
+      applyLiveAsrDelta(workId, trackPath, channelMode, modelId, {
+        status: 'error',
+        error: formatIpcError(error),
+      });
+    }
+  }, [api, currentWork, currentTrack, liveAsrSettings.channelMode, liveAsrSettings.modelId, applyLiveAsrSnapshot, applyLiveAsrDelta, pullLiveAsrDelta]);
+
+  // 毫秒级 Seek P0 抢占：首次点击/跳转立即下发 seek: true，连续拖动进度条 90ms 合并防抖
+  liveAsrSeekHandlerRef.current = (seconds: number) => {
+    if (!shouldTranscribeLiveAsr) return;
+    const positionMs = Math.max(0, Math.round(seconds * 1000));
+    const now = performance.now();
+    clearTimeout(liveAsrSeekTimerRef.current);
+    if (now - liveAsrLastSeekAtRef.current >= 90) {
+      liveAsrLastSeekAtRef.current = now;
+      void dispatchLiveAsrFocus({ seek: true, positionMs });
+    } else {
+      liveAsrSeekTimerRef.current = setTimeout(() => {
+        liveAsrLastSeekAtRef.current = performance.now();
+        void dispatchLiveAsrFocus({ seek: true, positionMs });
+      }, 90);
+    }
+  };
+  useEffect(() => () => clearTimeout(liveAsrSeekTimerRef.current), []);
+
+  // 聚焦当前实时字幕音轨，并在退出实时字幕或关闭开关时立刻释放后台任务
+  useEffect(() => {
+    if (!shouldTranscribeLiveAsr) {
+      if (liveAsrWasTranscribingRef.current) {
+        liveAsrWasTranscribingRef.current = false;
+        clearTimeout(liveAsrSeekTimerRef.current);
+        void api?.stopLiveAsrTrack?.({ unload: false }).catch(() => {});
+      }
+      return;
+    }
+    liveAsrWasTranscribingRef.current = true;
+    void dispatchLiveAsrFocus({
+      seek: false,
+      positionMs: Math.round(playerPositionRef.current * 1000),
+      playing: player.playing,
+    });
+  }, [
+    shouldTranscribeLiveAsr,
+    api,
+    currentWork?.id,
+    currentTrack?.path,
+    player.playing,
+    liveAsrSettings.channelMode,
+    liveAsrSettings.modelId,
+    liveAsrSettings.preloadMode,
+    subtitleReloadKey,
+    dispatchLiveAsrFocus,
+  ]);
+
+  // 自适应增量拉取：完结即停止轮询，识别中 650ms 拉取增量 seq
+  useEffect(() => {
+    if (!shouldTranscribeLiveAsr || !currentWork || !currentTrack) return;
+    if (liveAsrSession.complete && liveAsrSession.status === 'complete') return;
+    const workId = currentWork.id;
+    const trackPath = currentTrack.path;
+    const channelMode = liveAsrSettings.channelMode;
+    const modelId = liveAsrSettings.modelId;
+    const intervalMs = player.playing ? 650 : 1400;
+    const timer = window.setInterval(() => {
+      if (liveAsrSessionRef.current.complete && liveAsrSessionRef.current.status === 'complete') return;
+      void pullLiveAsrDelta(workId, trackPath, channelMode, modelId);
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [
+    shouldTranscribeLiveAsr,
+    currentWork?.id,
+    currentTrack?.path,
+    liveAsrSettings.channelMode,
+    liveAsrSettings.modelId,
+    liveAsrSession.complete,
+    liveAsrSession.status,
+    player.playing,
+    pullLiveAsrDelta,
+  ]);
+
+  const toggleLiveAsrMaster = useCallback(async () => {
+    if (!api) return;
+    const nextEnabled = !liveAsrSettings.enabled;
+    const nextSettings: LiveAsrSettings = { ...liveAsrSettings, enabled: nextEnabled };
+    try {
+      const updated = await api.saveSettings({ liveAsr: nextSettings });
+      setLibrary(current => ({ ...current, settings: updated }));
+      if (!nextEnabled) {
+        clearTimeout(liveAsrSeekTimerRef.current);
+        void api.stopLiveAsrTrack?.({ unload: true }).catch(() => {});
+        void refreshLiveAsrStatus();
+        if (!liveAsrEngineReady) {
+          notify('已关闭本地实时字幕（尚未部署运行时或模型，点击右侧图标可前往偏好设置）', {
+            label: '前往实时字幕设置',
+            onClick: () => { setToast(''); setToastAction(null); openLiveAsrSettings(); },
+          });
+        } else {
+          notify('已关闭本地实时字幕，已停止后台转录并释放显存');
+        }
+        return;
+      }
+      const latestStatus = await refreshLiveAsrStatus() ?? liveAsrStatus;
+      const ready = Boolean((latestStatus?.runtimeReady ?? latestStatus?.runtime?.installed) && latestStatus?.modelReady);
+      if (!ready) {
+        notify('已开启本地实时字幕，尚未下载运行时或模型，点击右侧图标前往偏好设置部署', {
+          label: '前往实时字幕设置',
+          onClick: () => { setToast(''); setToastAction(null); openLiveAsrSettings(); },
+        });
+      } else {
+        if (!hasMatchedExternalSubtitle && currentTrack && !selectedSubtitlePath) {
+          setSelectedSubtitlePath(LIVE_ASR_SUBTITLE_PATH);
+        }
+        notify('已开启本地实时字幕');
+      }
+    } catch (error) {
+      notify(error);
+    }
+  }, [api, liveAsrSettings, liveAsrStatus, liveAsrEngineReady, hasMatchedExternalSubtitle, currentTrack, selectedSubtitlePath, refreshLiveAsrStatus, openLiveAsrSettings, notify]);
+
+  const cycleLiveAsrChannelMode = useCallback(() => {
+    if (!api) return;
+    const idx = LIVE_ASR_CHANNEL_CYCLE.indexOf(liveAsrSettings.channelMode);
+    const nextMode = LIVE_ASR_CHANNEL_CYCLE[(idx + 1) % LIVE_ASR_CHANNEL_CYCLE.length];
+    void saveLiveAsrSettings({ ...liveAsrSettings, channelMode: nextMode })
+      .then(() => notify(`声道识别策略已切换为：${LIVE_ASR_CHANNEL_NAMES[nextMode]}`))
+      .catch(notify);
+  }, [api, liveAsrSettings, saveLiveAsrSettings, notify]);
+
+  const exportLiveAsrSrt = useCallback(async () => {
+    if (!api?.exportLiveAsrSrt || !currentWork || !currentTrack || liveAsrExporting) return;
+    setLiveAsrExporting(true);
+    try {
+      const res = await api.exportLiveAsrSrt({
+        workId: currentWork.id,
+        trackPath: currentTrack.path,
+        mode: 'dialog',
+        channelMode: liveAsrSettings.channelMode,
+      });
+      if (res?.exported) {
+        const namePart = res.fileName ? `：${res.fileName}` : '';
+        const countPart = res.cueCount ? `（${res.cueCount} 句）` : '';
+        notify(`已导出实时字幕${namePart}${countPart}`);
+      } else if (res && !res.canceled && res.error) {
+        notify(res.error);
+      }
+    } catch (error) {
+      notify(error);
+    } finally {
+      setLiveAsrExporting(false);
+    }
+  }, [api, currentWork, currentTrack, liveAsrSettings.channelMode, liveAsrExporting, notify]);
+
+  const liveAsrIndicatorState = useMemo<'off' | 'running' | 'ready' | 'setup' | 'downloading' | 'error'>(() => {
+    if (!liveAsrSettings.enabled) return 'off';
+    if (liveAsrStatus?.download?.active) return 'downloading';
+    if (liveAsrStatus && !liveAsrEngineReady) return 'setup';
+    if (
+      liveAsrStatus?.error
+      || liveAsrStatus?.sidecarState === 'circuit-open'
+      || liveAsrStatus?.sidecarState === 'error'
+      || (selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH && liveAsrSession.error)
+    ) return 'error';
+    if (
+      (shouldTranscribeLiveAsr && ['starting', 'transcribing', 'running', 'buffering', 'loading'].includes(liveAsrSession.status))
+      || ['running', 'busy', 'loading', 'starting'].includes(liveAsrStatus?.sidecarState || '')
+    ) {
+      return 'running';
+    }
+    return 'ready';
+  }, [liveAsrSettings.enabled, liveAsrStatus, liveAsrEngineReady, selectedSubtitlePath, liveAsrSession.error, liveAsrSession.status, shouldTranscribeLiveAsr]);
+
+  const liveAsrButtonLabel = useMemo(() => {
+    if (!liveAsrSettings.enabled) return '开启本地实时字幕';
+    if (liveAsrIndicatorState === 'downloading') return '本地实时字幕：正在下载组件（点击可关闭实时字幕）';
+    if (liveAsrIndicatorState === 'setup') return '本地实时字幕：尚未下载运行时或模型（点击关闭，右键前往设置）';
+    if (liveAsrIndicatorState === 'error') return '本地实时字幕：运行异常（点击关闭，右键前往设置）';
+    if (liveAsrIndicatorState === 'running') return '本地实时字幕：正在识别中（点击立即关闭释放显卡）';
+    return '关闭本地实时字幕';
+  }, [liveAsrSettings.enabled, liveAsrIndicatorState]);
+
   const lyricsSyncTimerRef = useRef<number>(0);
   const lyricsMetaKeyRef = useRef('');
   useEffect(() => {
@@ -842,10 +1462,11 @@ export default function App() {
       player.settings.playbackRate,
       player.settings.theme,
       selectedSubtitlePath ?? '',
-      subtitleContent?.path ?? '',
-      subtitleContent?.cues.length ?? 0,
+      effectiveSubtitleContent?.path ?? '',
+      effectiveSubtitleContent?.cues.length ?? 0,
+      selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH ? liveAsrSession.seq : 0,
       subtitleListLoading || subtitleContentLoading ? '1' : '0',
-      trackSubtitles.length,
+      effectiveTrackSubtitles.length,
     ].join('|');
     const now = performance.now();
     const metaChanged = metaKey !== lyricsMetaKeyRef.current;
@@ -864,9 +1485,9 @@ export default function App() {
       playbackRate: player.settings.playbackRate,
       syncTimestamp: Date.now(),
       theme: player.settings.theme,
-      subtitles: trackSubtitles,
+      subtitles: effectiveTrackSubtitles,
       selectedSubtitlePath,
-      content: subtitleContent,
+      content: effectiveSubtitleContent,
       loading: subtitleListLoading || subtitleContentLoading,
     });
   }, [
@@ -882,9 +1503,10 @@ export default function App() {
     player.duration,
     player.settings.playbackRate,
     player.settings.theme,
-    trackSubtitles,
+    effectiveTrackSubtitles,
     selectedSubtitlePath,
-    subtitleContent,
+    effectiveSubtitleContent,
+    liveAsrSession.seq,
     subtitleListLoading,
     subtitleContentLoading,
   ]);
@@ -893,13 +1515,13 @@ export default function App() {
     toggle: player.toggle,
     next: player.next,
     seek: player.seek,
-    subtitles: trackSubtitles,
+    subtitles: effectiveTrackSubtitles,
   });
   lyricsCmdRef.current = {
     toggle: player.toggle,
     next: player.next,
     seek: player.seek,
-    subtitles: trackSubtitles,
+    subtitles: effectiveTrackSubtitles,
   };
   useEffect(() => api?.onDesktopLyricsCommand?.((command: DesktopLyricsCommand) => {
     const cur = lyricsCmdRef.current;
@@ -948,14 +1570,48 @@ export default function App() {
 
   const subtitlePanel = playingDetail ? (
     <TrackSubtitle
-      subtitles={trackSubtitles} selectedPath={selectedSubtitlePath} content={subtitleContent}
-      loading={subtitleListLoading || subtitleContentLoading} error={subtitleError}
-      positionMs={player.position * 1000} onSeek={player.seek} onSelectSubtitle={setSelectedSubtitlePath}
+      subtitles={effectiveTrackSubtitles}
+      selectedPath={selectedSubtitlePath}
+      content={effectiveSubtitleContent}
+      loading={subtitleListLoading || subtitleContentLoading}
+      error={subtitleError}
+      positionMs={player.position * 1000}
+      onSeek={player.seek}
+      onSelectSubtitle={setSelectedSubtitlePath}
       onRetry={() => {
+        if (selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH) {
+          void refreshLiveAsrStatus();
+          setSubtitleReloadKey(key => key + 1);
+          return;
+        }
         subtitleListCache.current.delete(currentWork.id + ':' + currentTrack.path);
         if (selectedSubtitlePath) subtitleContentCache.current.delete(currentWork.id + ':' + selectedSubtitlePath);
         setSubtitleReloadKey(key => key + 1);
       }}
+      liveAsr={liveAsrSupported ? {
+        supported: liveAsrSupported,
+        enabled: liveAsrSettings.enabled,
+        runtimeReady: liveAsrRuntimeReady,
+        modelReady: liveAsrModelReady,
+        status: liveAsrSession.status,
+        progressPct: liveAsrSession.progressPct,
+        durationMs: liveAsrSession.durationMs || Math.round(player.duration * 1000),
+        bufferedUntilMs: liveAsrSession.bufferedUntilMs,
+        coveredRanges: liveAsrSession.coveredRanges,
+        channelMode: liveAsrSettings.channelMode,
+        exporting: liveAsrExporting,
+        error: liveAsrSession.error || liveAsrStatus?.error || '',
+        onCycleChannelMode: cycleLiveAsrChannelMode,
+        onExportSrt: api?.exportLiveAsrSrt ? () => void exportLiveAsrSrt() : undefined,
+        onEnableLiveAsr: () => {
+          void saveLiveAsrSettings({ ...liveAsrSettings, enabled: true }).then(() => {
+            setSelectedSubtitlePath(LIVE_ASR_SUBTITLE_PATH);
+            void refreshLiveAsrStatus();
+          }).catch(notify);
+        },
+        onOpenLiveAsrSettings: openLiveAsrSettings,
+        onSelectLiveAsr: () => setSelectedSubtitlePath(LIVE_ASR_SUBTITLE_PATH),
+      } : undefined}
     />
   ) : null;
 
@@ -998,7 +1654,7 @@ export default function App() {
       <div className="scroll-content" ref={contentRef}>
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
-        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p>{(library.ignoredWorks?.length ?? 0) > 0 && <div className="ignored-works-section"><div className="ignored-works-head"><h2>已隐藏的作品 ({library.ignoredWorks!.length})</h2>{api?.restoreIgnoredWorks && library.ignoredWorks!.length > 1 && <IconButton label="全部恢复显示" disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { const allIds = (library.ignoredWorks || []).map(item => item.id); setLibrary(await api.restoreIgnoredWorks!(allIds)); void refreshDuplicates(); notify('已恢复全部已隐藏作品'); })}><RotateCcw size={16} /></IconButton>}</div><div className="ignored-works-list">{library.ignoredWorks!.map(item => <div className="ignored-work-row" key={item.id}><div><strong>{item.title}</strong><small>{[item.rjId, item.path].filter(Boolean).join(' · ')}</small></div><div className="ignored-work-actions">{api?.showIgnoredInFolder && <IconButton label={`打开 ${item.title} 所在文件夹`} disabled={!!busy} onClick={() => void api.showIgnoredInFolder!(item.id).catch(err => notify(err))}><FolderOpen size={16} /></IconButton>}{api?.restoreIgnoredWorks && <IconButton label={`恢复显示 ${item.title}`} disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { setLibrary(await api.restoreIgnoredWorks!(item.id)); void refreshDuplicates(); notify(`已恢复「${item.title}」`); })}><RotateCcw size={16} /></IconButton>}</div></div>)}</div></div>}</section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div>{api?.updateDesktopLyricsSettings && <div className="setting-row"><div><h3>桌面歌词双行显示</h3><p>控制精简双行模式下显示「当前句 + 下一句」或防剧透的「上一句 + 当前句」。</p></div><SelectMenu label="桌面歌词双行显示" value={desktopLyrics.compactContext || 'next'} options={[{ value: 'next', label: '当前句 + 下一句' }, { value: 'prev', label: '上一句 + 当前句' }]} onChange={value => changeDesktopLyricsCompactContext(value === 'prev' ? 'prev' : 'next')} /></div>}<OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} /><h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
+        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p>{(library.ignoredWorks?.length ?? 0) > 0 && <div className="ignored-works-section"><div className="ignored-works-head"><h2>已隐藏的作品 ({library.ignoredWorks!.length})</h2>{api?.restoreIgnoredWorks && library.ignoredWorks!.length > 1 && <IconButton label="全部恢复显示" disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { const allIds = (library.ignoredWorks || []).map(item => item.id); setLibrary(await api.restoreIgnoredWorks!(allIds)); void refreshDuplicates(); notify('已恢复全部已隐藏作品'); })}><RotateCcw size={16} /></IconButton>}</div><div className="ignored-works-list">{library.ignoredWorks!.map(item => <div className="ignored-work-row" key={item.id}><div><strong>{item.title}</strong><small>{[item.rjId, item.path].filter(Boolean).join(' · ')}</small></div><div className="ignored-work-actions">{api?.showIgnoredInFolder && <IconButton label={`打开 ${item.title} 所在文件夹`} disabled={!!busy} onClick={() => void api.showIgnoredInFolder!(item.id).catch(err => notify(err))}><FolderOpen size={16} /></IconButton>}{api?.restoreIgnoredWorks && <IconButton label={`恢复显示 ${item.title}`} disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { setLibrary(await api.restoreIgnoredWorks!(item.id)); void refreshDuplicates(); notify(`已恢复「${item.title}」`); })}><RotateCcw size={16} /></IconButton>}</div></div>)}</div></div>}</section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div>{api?.updateDesktopLyricsSettings && <div className="setting-row"><div><h3>桌面歌词双行显示</h3><p>控制精简双行模式下显示「当前句 + 下一句」或防剧透的「上一句 + 当前句」。</p></div><SelectMenu label="桌面歌词双行显示" value={desktopLyrics.compactContext || 'next'} options={[{ value: 'next', label: '当前句 + 下一句' }, { value: 'prev', label: '上一句 + 当前句' }]} onChange={value => changeDesktopLyricsCompactContext(value === 'prev' ? 'prev' : 'next')} /></div>}<OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} />{liveAsrSupported && <LiveAsrSettingsSection api={api} value={liveAsrSettings} status={liveAsrStatus} onSave={saveLiveAsrSettings} onRefreshStatus={refreshLiveAsrStatus} onStatusChange={setLiveAsrStatus} notify={notify} />}<h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
 <div className="setting-row"><div><h3>允许已配对手机远程关机</h3><p>{remoteShutdownEnabled ? `已开启：已配对手机在睡眠定时结束时，可通知本机在延迟 ${remoteShutdownDelaySec} 秒后自动关机（倒计时内可取消；倒计时结束后系统会强制关闭未保存应用）。` : '默认关闭。开启后，已配对的手机可在睡眠定时结束时通过局域网通知本机延迟关机。'}</p>{bgSync?.powerStatus?.pending && <div className="remote-power-alert" role="status"><Power size={14} /><span>已收到{bgSync.powerStatus.requestedBy ? `「${bgSync.powerStatus.requestedBy}」` : '手机'}关机指令，约 {bgSync.powerStatus.remainingSec} 秒后关机。</span><button type="button" className="button danger" disabled={remotePowerBusy} onClick={() => void cancelPendingRemoteShutdown()}>取消关机</button></div>}</div><button type="button" role="switch" className={`toggle-switch ${remoteShutdownEnabled ? 'is-on' : ''}`} aria-checked={remoteShutdownEnabled} aria-label="允许已配对手机远程关机" disabled={!api || remotePowerBusy || bgSync?.powerStatus?.supported === false} onClick={() => void toggleRemoteShutdown(!remoteShutdownEnabled)}><span className="toggle-thumb" /></button></div>
 <div className="setting-row"><div><h3>远程关机延迟时间</h3><p>电脑收到手机关机指令后的缓冲倒计时，便于在误触发时及时取消；倒计时结束后 Windows 将自动关闭未保存应用并关机。</p></div><SelectMenu label="远程关机延迟时间" value={String(remoteShutdownDelaySec)} options={remoteShutdownDelayOptions} disabled={!api || !remoteShutdownEnabled || remotePowerBusy} onChange={value => void changeRemoteShutdownDelay(Number(value))} /></div>
           {api?.checkForUpdates && <UpdateSettings
@@ -1129,7 +1785,7 @@ export default function App() {
       </div>
     </main>
     {queueOpen && <aside className="queue-panel" aria-label="播放队列"><div className="queue-heading"><h2>播放队列 <small>{player.queue.length}</small></h2><IconButton label="关闭队列" onClick={() => setQueueOpen(false)}><X size={19} /></IconButton></div>{player.queue.length ? <><p className="queue-album">{currentWork?.title}</p><div className="queue-tracks">{player.queue.map((track, i) => <button key={track.path} className={i === player.index ? 'queue-track selected' : 'queue-track'} onClick={() => player.jump(i)}><span>{i === player.index && player.playing ? <span className="equalizer"><i /><i /><i /></span> : String(i + 1).padStart(2, '0')}</span><div><strong>{stripExtension(track.name)}</strong><small>{track.parent || '根目录'}</small></div>{i === player.index && <Volume2 size={15} />}</button>)}</div></> : <div className="inline-empty"><ListMusic size={34} /><p>开始播放后，音轨会出现在这里。</p></div>}</aside>}
-    <footer className="player-bar"><div className="now-playing">{currentWork ? <><button type="button" className="now-cover" onClick={openPlayingWork} aria-label="查看正在播放的作品" title="查看正在播放的作品"><Cover work={currentWork} /><ListMusic size={19} /></button><div className="now-text"><button onClick={openPlayingWork}>{stripExtension(player.queue[player.index]?.name || currentWork.title)}</button><span>{currentWork.circle || currentWork.title}</span></div><IconButton label="收藏正在播放的作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={17} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></> : <><div className="idle-cover"><Music2 size={23} /></div><div className="now-text"><strong>未在播放</strong></div></>}</div><div className="player-center"><Transport player={player} /><SeekBar player={player} /></div><div className="player-options"><SelectMenu className="speed-select-menu" label="播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /><div className="sleep-control"><IconButton label={player.sleepMode === 'timer' ? `睡眠定时：剩余 ${player.sleepRemaining} 分钟` : player.sleepMode === 'track' ? '睡眠定时：播完当前音轨后暂停' : '睡眠定时'} active={player.sleepMode !== 'off'} onClick={() => setSleepOpen(!sleepOpen)}><Moon size={17} /></IconButton>{sleepOpen && <SleepPopover player={player} onClose={() => setSleepOpen(false)} />}</div><IconButton label={player.settings.volume ? '静音' : '取消静音'} onClick={() => player.patchSettings({ volume: player.settings.volume ? 0 : .7 })}>{player.settings.volume ? <Volume2 size={18} /> : <VolumeX size={18} />}</IconButton><input className="volume-slider" type="range" aria-label="音量" min="0" max="1" step=".01" value={player.settings.volume} onChange={e => player.patchSettings({ volume: Number(e.target.value) })} style={{ '--progress': `${player.settings.volume * 100}%` } as CSSProperties} /><span className="control-divider" />{api?.updateDesktopLyricsSettings && <IconButton label={desktopLyricsEnabled ? '关闭桌面歌词 (Ctrl+Shift+D)' : '桌面歌词 (Ctrl+Shift+D)'} active={desktopLyricsEnabled} onClick={toggleDesktopLyrics}><Captions size={18} /></IconButton>}{api?.updateDesktopLyricsSettings && desktopLyricsEnabled && <IconButton label={desktopLyrics.locked ? '解锁桌面歌词 (Ctrl+Shift+L)' : '锁定桌面歌词 (Ctrl+Shift+L)'} active={desktopLyrics.locked} onClick={toggleDesktopLyricsLock}>{desktopLyrics.locked ? <Lock size={16} /> : <LockOpen size={16} />}</IconButton>}
+    <footer className="player-bar"><div className="now-playing">{currentWork ? <><button type="button" className="now-cover" onClick={openPlayingWork} aria-label="查看正在播放的作品" title="查看正在播放的作品"><Cover work={currentWork} /><ListMusic size={19} /></button><div className="now-text"><button onClick={openPlayingWork}>{stripExtension(player.queue[player.index]?.name || currentWork.title)}</button><span>{currentWork.circle || currentWork.title}</span></div><IconButton label="收藏正在播放的作品" active={currentWork.favorite} onClick={() => void toggleFavorite(currentWork)}><Heart size={17} fill={currentWork.favorite ? 'currentColor' : 'none'} /></IconButton></> : <><div className="idle-cover"><Music2 size={23} /></div><div className="now-text"><strong>未在播放</strong></div></>}</div><div className="player-center"><Transport player={player} /><SeekBar player={player} /></div><div className="player-options"><SelectMenu className="speed-select-menu" label="播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /><div className="sleep-control"><IconButton label={player.sleepMode === 'timer' ? `睡眠定时：剩余 ${player.sleepRemaining} 分钟` : player.sleepMode === 'track' ? '睡眠定时：播完当前音轨后暂停' : '睡眠定时'} active={player.sleepMode !== 'off'} onClick={() => setSleepOpen(!sleepOpen)}><Moon size={17} /></IconButton>{sleepOpen && <SleepPopover player={player} onClose={() => setSleepOpen(false)} />}</div><IconButton label={player.settings.volume ? '静音' : '取消静音'} onClick={() => player.patchSettings({ volume: player.settings.volume ? 0 : .7 })}>{player.settings.volume ? <Volume2 size={18} /> : <VolumeX size={18} />}</IconButton><input className="volume-slider" type="range" aria-label="音量" min="0" max="1" step=".01" value={player.settings.volume} onChange={e => player.patchSettings({ volume: Number(e.target.value) })} style={{ '--progress': `${player.settings.volume * 100}%` } as CSSProperties} /><span className="control-divider" />{liveAsrSupported && <button type="button" className={`icon-button live-asr-toggle is-${liveAsrIndicatorState}`} aria-label={liveAsrButtonLabel} aria-pressed={liveAsrSettings.enabled} title={liveAsrButtonLabel} onClick={() => void toggleLiveAsrMaster()} onContextMenu={event => { event.preventDefault(); openLiveAsrSettings(); }}><AudioLines size={18} aria-hidden="true" /><span className="live-asr-dot" aria-hidden="true" /></button>}{api?.updateDesktopLyricsSettings && <IconButton label={desktopLyricsEnabled ? '关闭桌面歌词 (Ctrl+Shift+D)' : '桌面歌词 (Ctrl+Shift+D)'} active={desktopLyricsEnabled} onClick={toggleDesktopLyrics}><Captions size={18} /></IconButton>}{api?.updateDesktopLyricsSettings && desktopLyricsEnabled && <IconButton label={desktopLyrics.locked ? '解锁桌面歌词 (Ctrl+Shift+L)' : '锁定桌面歌词 (Ctrl+Shift+L)'} active={desktopLyrics.locked} onClick={toggleDesktopLyricsLock}>{desktopLyrics.locked ? <Lock size={16} /> : <LockOpen size={16} />}</IconButton>}
       <AudioFocusButton api={api} notify={notify} />
       <IconButton label="播放队列" active={queueOpen} onClick={() => setQueueOpen(!queueOpen)}><ListMusic size={19} /></IconButton></div></footer>
     {playlistDialog && api && <PlaylistDialog
@@ -1240,7 +1896,7 @@ export default function App() {
       onClose={() => setDeleteWorksOpen(false)}
     />}
     {zoomHud && <div className="zoom-hud" role="status" aria-live="polite">布局缩放 {zoomHud}</div>}
-    {toast && <div className="toast" role="status"><span>{toast}</span><IconButton label="关闭提示" onClick={() => setToast('')}><X size={16} /></IconButton></div>}
+    {toast && <div className="toast" role="status"><span>{toast}</span>{toastAction && <IconButton className="toast-action-btn" label={toastAction.label} onClick={toastAction.onClick}><Settings2 size={15} /></IconButton>}<IconButton label="关闭提示" onClick={() => { setToast(''); setToastAction(null); }}><X size={16} /></IconButton></div>}
   </div>;
 }
 

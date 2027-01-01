@@ -1,0 +1,13 @@
+# 音境 OnKyou 本地实时字幕 Sidecar Python 依赖清单（Windows x64 便携运行时）
+# 注意：本文件供 scripts/build-asr-runtime.cjs 在隔离的嵌入式 Python 环境中安装，
+# 严禁向操作系统全局 Python 环境安装依赖。
+
+# 核心 Whisper / CTranslate2 推理引擎与 Silero VAD 运行时
+faster-whisper>=1.1.0,<2.0.0
+ctranslate2>=4.5.0,<5.0.0
+onnxruntime>=1.18.0,<2.0.0
+numpy>=1.26.0,<3.0.0
+
+# NVIDIA CUDA 12 运行时动态库（构建脚本 --cpu 轻量模式会自动跳过以下两项）
+nvidia-cublas-cu12>=12.4.0,<13.0.0
+nvidia-cudnn-cu12>=9.1.0,<10.0.0

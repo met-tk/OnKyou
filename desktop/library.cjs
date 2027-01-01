@@ -9,6 +9,8 @@ const { SUBTITLE, isSubtitleExtension, decodeTextBuffer, parseSubtitle, matchSub
 const { DEFAULT_ORGANIZER, LOCALES, sanitizeOrganizerConfig, compileWorkName, applyFolderOperation, ensureDirectoryPlain, ensureExistingPrefixPlain } = require('./renamer.cjs');
 const { applyFolderIcon, inspectFolderIconState } = require('./folder-icon.cjs');
 const { DEFAULT_SHUTDOWN_DELAY_SEC, validShutdownDelaySec, sanitizeShutdownDelaySec } = require('./power.cjs');
+const { DEFAULT_LIVE_ASR_SETTINGS, sanitizeLiveAsrSettings } = require('./live-asr-manifest.cjs');
+const { plainPath } = require('./storage.cjs');
 
 const WORKNO_RE = /^(?:RJ|BJ|VJ)\d{6,10}$/;
 const FOLDER_ICON_SIG_VERSION = 'v1';
@@ -138,7 +140,7 @@ async function atomicReplaceFile(temporary, destination, fsApi = fsp) {
   }
 }
 
-const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', remoteShutdownEnabled: false, remoteShutdownDelaySec: DEFAULT_SHUTDOWN_DELAY_SEC, autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], recentSearches: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS) };
+const DEFAULT_SETTINGS = { volume: 0.75, playbackRate: 1, repeat: 'off', shuffle: false, playback: null, theme: 'dark-pink', libraryZoom: 1, backgroundSync: false, lanHost: 'auto', remoteShutdownEnabled: false, remoteShutdownDelaySec: DEFAULT_SHUTDOWN_DELAY_SEC, autoCheckUpdates: true, ignoredUpdateVersion: '', ignoredDuplicateRjIds: [], recentSearches: [], organizer: structuredClone(DEFAULT_ORGANIZER), desktopLyrics: structuredClone(DEFAULT_DESKTOP_LYRICS), liveAsr: structuredClone(DEFAULT_LIVE_ASR_SETTINGS) };
 const savedTheme = value => value === 'dark' ? 'dark-green' : value === 'light' ? 'light-ivory' : THEMES.has(value) ? value : DEFAULT_SETTINGS.theme;
 const savedZoom = value => Number.isFinite(value) && value >= 0.6 && value <= 1.6 ? Math.round(value * 100) / 100 : DEFAULT_SETTINGS.libraryZoom;
 const WORK_ID_HEX_RE = /^[0-9a-f]{24}$/i;
@@ -645,6 +647,7 @@ class LibraryStore {
         recentSearches: savedRecentSearches(saved.settings?.recentSearches),
         organizer,
         desktopLyrics: sanitizeDesktopLyrics(saved.settings?.desktopLyrics, DEFAULT_DESKTOP_LYRICS),
+        liveAsr: sanitizeLiveAsrSettings(saved.settings?.liveAsr, DEFAULT_LIVE_ASR_SETTINGS),
       },
       warnings: [],
     };
@@ -1475,6 +1478,27 @@ class LibraryStore {
       updated.desktopLyrics = sanitizeDesktopLyrics(
         { ...currentDesktopLyrics, ...patch.desktopLyrics },
         currentDesktopLyrics,
+      );
+    }
+    if ('liveAsr' in patch) {
+      if (!patch.liveAsr || typeof patch.liveAsr !== 'object' || Array.isArray(patch.liveAsr)) {
+        throw new Error('实时字幕设置无效。');
+      }
+      const currentLiveAsr = sanitizeLiveAsrSettings(updated.liveAsr, DEFAULT_LIVE_ASR_SETTINGS);
+      if ('customStorageDir' in patch.liveAsr) {
+        const rawDir = patch.liveAsr.customStorageDir;
+        if (typeof rawDir !== 'string') throw new Error('实时字幕存储目录无效。');
+        const trimmedDir = rawDir.trim();
+        if (trimmedDir) {
+          if (!path.isAbsolute(trimmedDir) || trimmedDir.length > 512 || /[\x00-\x1f\x7f]/.test(trimmedDir)) {
+            throw new Error('实时字幕存储目录必须是有效的绝对路径。');
+          }
+          plainPath(path.resolve(trimmedDir));
+        }
+      }
+      updated.liveAsr = sanitizeLiveAsrSettings(
+        { ...currentLiveAsr, ...patch.liveAsr },
+        currentLiveAsr,
       );
     }
     if ('playback' in patch) {
@@ -3474,4 +3498,4 @@ function imageExtension(bytes) {
   return null;
 }
 
-module.exports = { LibraryStore, atomicReplaceFile, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName, createElectronFetch, describeMetadataError, formatMetadataAttempts };
+module.exports = { LibraryStore, atomicReplaceFile, AUDIO, VIDEO, IMAGE, TEXT, SUBTITLE, DEFAULT_SETTINGS, DEFAULT_ORGANIZER, DEFAULT_DESKTOP_LYRICS, sanitizeDesktopLyrics, DEFAULT_LIVE_ASR_SETTINGS, sanitizeLiveAsrSettings, LOCALES, dlsiteUrl, extractId, mediaUrl, safePath, within, trustedUrl, parseProduct, parseFolderName, compileWorkName, createElectronFetch, describeMetadataError, formatMetadataAttempts };

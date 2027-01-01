@@ -39,7 +39,7 @@ function spawnDetachedWindows(execPath, args, childEnv) {
     const timer = setTimeout(() => {
       try { launcher.kill(); } catch { /* ignore */ }
       reject(new Error('拉起后台同步服务超时。'));
-    }, 8000);
+    }, 15000);
     launcher.once('error', error => {
       clearTimeout(timer);
       reject(error);
@@ -129,19 +129,21 @@ class SyncDaemonClient {
       const finish = (err, value) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
         socket.destroy();
         if (err) reject(err);
         else resolve(value);
       };
-      const timer = setTimeout(() => finish(new Error('与后台同步服务通信超时。')), timeoutMs);
+      const timer = timeoutMs > 0
+        ? setTimeout(() => finish(new Error('与后台同步服务通信超时。')), timeoutMs)
+        : null;
       socket.once('connect', () => {
         const payload = JSON.stringify({ token: meta.token, method, params }) + '\n';
         socket.write(payload);
       });
       socket.on('data', chunk => {
         totalSize += chunk.length;
-        if (totalSize > 512 * 1024) {
+        if (totalSize > 8 * 1024 * 1024) {
           finish(new Error('后台同步服务响应过大。'));
           return;
         }
@@ -189,7 +191,7 @@ class SyncDaemonClient {
     if (!meta) return false;
     const ping = await this._send(meta, 'ping', {}, 1500).catch(() => null);
     if (!ping) return false;
-    if (cancelled() || ping.videoProfiles === true) return true;
+    if (cancelled() || (ping.videoProfiles === true && ping.liveAsr === true)) return true;
     // Older portable builds can outlive the UI. Only replace the exact legacy
     // daemon authenticated by this data directory, never a process by PID.
     if (ping.pid !== meta.pid || !meta.startedAt || ping.startedAt !== meta.startedAt) return true;
@@ -242,7 +244,7 @@ class SyncDaemonClient {
         child.once('error', error => { spawnError = error; });
         child.unref();
       }
-      const deadline = Date.now() + 10_000;
+      const deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {
         if (cancelled()) {
           return { running: false, lanStatus: { ...DEFAULT_LAN_STATUS }, lastError: '' };
@@ -321,6 +323,70 @@ class SyncDaemonClient {
 
   setHost(host) {
     return this.request('start', { host }, 10000);
+  }
+
+  liveAsrStatus() {
+    return this.request('liveAsrStatus', {}, 15000);
+  }
+
+  liveAsrProbe() {
+    return this.request('liveAsrProbe', {}, 15000);
+  }
+
+  liveAsrFocus(params = {}) {
+    return this.request('liveAsrFocus', params, 30000);
+  }
+
+  liveAsrDelta(params = {}) {
+    return this.request('liveAsrDelta', params, 10000);
+  }
+
+  liveAsrStop(params = {}) {
+    return this.request('liveAsrStop', params, 10000);
+  }
+
+  liveAsrUnload() {
+    return this.request('liveAsrUnload', {}, 15000);
+  }
+
+  liveAsrExportSrt(params = {}) {
+    return this.request('liveAsrExportSrt', params, 30000);
+  }
+
+  liveAsrClearCache() {
+    return this.request('liveAsrClearCache', {}, 20000);
+  }
+
+  liveAsrDownloadRuntime(params = {}) {
+    return this.request('liveAsrDownloadRuntime', params, 0);
+  }
+
+  liveAsrCancelDownload() {
+    return this.request('liveAsrCancelDownload', {}, 10000);
+  }
+
+  liveAsrImportRuntime(params = {}) {
+    return this.request('liveAsrImportRuntime', params, 0);
+  }
+
+  liveAsrDownloadModel(params = {}) {
+    return this.request('liveAsrDownloadModel', params, 0);
+  }
+
+  liveAsrImportModel(params = {}) {
+    return this.request('liveAsrImportModel', params, 0);
+  }
+
+  liveAsrDeleteModel(params = {}) {
+    return this.request('liveAsrDeleteModel', params, 30000);
+  }
+
+  liveAsrNotifySettings(settings) {
+    return this.request('liveAsrNotifySettings', { settings }, 10000);
+  }
+
+  liveAsrStoragePaths() {
+    return this.request('liveAsrStoragePaths', {}, 5000);
   }
 }
 

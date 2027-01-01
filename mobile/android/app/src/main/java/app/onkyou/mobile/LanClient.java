@@ -67,7 +67,11 @@ final class LanClient {
     private static final int DISCOVERY_PORT = 38272;
     private static final Pattern IPV4 = Pattern.compile("(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)(?:\\.(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)){3}");
     private static final Pattern FINGERPRINT = Pattern.compile("[0-9a-fA-F]{64}");
-    private static final Pattern API_PATH = Pattern.compile("/v1/(?:library|power/(?:status|shutdown|cancel)|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles)?|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
+    private static final Pattern API_PATH = Pattern.compile(
+            "/v1/(?:library|live-subtitles/status|power/(?:status|shutdown|cancel)"
+            + "|playlists(?:/[A-Za-z0-9_-]{1,64}(?:/works(?:/[0-9a-fA-F]{24})?)?)?"
+            + "|works/[A-Za-z0-9_-]+/(?:entries|cover|tracks/[A-Za-z0-9_-]+(?:/subtitles|/live-subtitles(?:/focus|\\?afterSeq=[0-9]{1,12})?)?"
+            + "|videos/[A-Za-z0-9_-]+|images/[A-Za-z0-9_-]+(?:/thumb)?|subtitles/[A-Za-z0-9_-]+))");
     private static final Pattern MEDIA_STREAM_PATH = Pattern.compile("/v1/works/[A-Za-z0-9_-]+/"
             + "(?:tracks/[A-Za-z0-9_-]+|videos/[A-Za-z0-9_-]+(?:/smooth/"
             + "(?:(?:480p|720p|1080p|1080p60|1440p|2160p)/)?(?:index\\.m3u8|(?:0|[1-9][0-9]{0,4})\\.ts))?)");

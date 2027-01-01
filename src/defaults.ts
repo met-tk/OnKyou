@@ -1,4 +1,23 @@
-import type { DesktopLyricsSettings, Library, OrganizerSettings, Settings } from './types';
+import type { DesktopLyricsSettings, Library, LiveAsrSettings, OrganizerSettings, Settings } from './types';
+
+export const LIVE_ASR_SUBTITLE_PATH = '__onkyou_live_asr__';
+
+export const defaultLiveAsr: LiveAsrSettings = {
+  enabled: true,
+  autoStartNoSubtitle: true,
+  allowLanClients: true,
+  modelId: 'anime-whisper-ct2-fp16',
+  modelSource: 'huggingface',
+  device: 'auto',
+  channelMode: 'dual-merge',
+  preloadMode: 'full-track',
+  vadThreshold: 0.28,
+  vadSpeechPadMs: 600,
+  vadMinSilenceMs: 800,
+  noSpeechThreshold: 0.80,
+  idleUnloadMinutes: 10,
+  customStorageDir: '',
+};
 
 export const defaultDesktopLyrics: DesktopLyricsSettings = {
   enabled: false,
@@ -59,6 +78,7 @@ export const defaultSettings: Settings = {
   recentSearches: [],
   organizer: defaultOrganizer,
   desktopLyrics: defaultDesktopLyrics,
+  liveAsr: defaultLiveAsr,
 };
 
 export const emptyLibrary: Library = { roots: [], works: [], playlists: [], warnings: [], settings: defaultSettings };
