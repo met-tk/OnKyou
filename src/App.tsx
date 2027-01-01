@@ -1441,7 +1441,7 @@ export default function App() {
             onClick: () => { setToast(''); setToastAction(null); openLiveAsrSettings(); },
           });
         } else {
-          notify('已关闭本地实时字幕，已停止后台转录并释放显存');
+          notify('已关闭电脑端实时字幕（若无手机端使用已自动释放显存）');
         }
         return;
       }

@@ -243,23 +243,27 @@ class LiveAsrService {
 
     const runtimeReady = Boolean(runtime.ready || this.manager.injectedBackend);
     const modelReady = Boolean(activeModel?.ready || this.manager.injectedBackend);
-    const available = Boolean(settings.enabled && runtimeReady && modelReady && sidecar.sidecarState !== 'circuit-open');
+    const asrEngineReady = Boolean(runtimeReady && modelReady && sidecar.sidecarState !== 'circuit-open');
+    const available = Boolean(settings.enabled && asrEngineReady);
+    const lanAvailable = Boolean(settings.allowLanClients && asrEngineReady);
 
     const translateRuntimeReady = Boolean(translateRuntime.ready || this.translator.injectedBackend);
     const translateModelReady = Boolean(activeTranslateModel?.ready || this.translator.injectedBackend);
-    const translateAvailable = Boolean(
-      settings.enabled
-      && settings.translateEnabled
+    const translateEngineReady = Boolean(
+      settings.translateEnabled
       && (settings.translateProvider === 'openai-compat'
         ? Boolean(settings.translateApiBaseUrl && settings.translateApiModel)
         : (translateRuntimeReady && translateModelReady && translatorStateObj.translatorState !== 'circuit-open'))
     );
+    const translateAvailable = Boolean(settings.enabled && translateEngineReady);
+    const lanTranslateAvailable = Boolean(settings.allowLanClients && translateEngineReady);
 
     const hardware = this.manager.hardware;
     const recommendation = hardware?.recommendation || null;
 
     return {
       available,
+      lanAvailable,
       enabled: settings.enabled,
       autoStartNoSubtitle: settings.autoStartNoSubtitle,
       allowLanClients: settings.allowLanClients,
@@ -301,6 +305,7 @@ class LiveAsrService {
       translateRuntimeReady,
       translateModelReady,
       translateAvailable,
+      lanTranslateAvailable,
       translateRuntime: {
         ready: translateRuntimeReady,
         version: translateRuntime.version,
@@ -357,19 +362,21 @@ class LiveAsrService {
   }
 
   // 供局域网接口直接返回的脱敏状态（严禁包含任何本机路径、API Key 或 API URL）。
+  // 局域网可用性仅取决于 allowLanClients 独立授权与运行时/模型就绪，不受电脑端自身实时字幕开关阻断。
   async getLanStatus() {
     const status = await this.getStatus();
     return {
-      available: Boolean(status.available && status.allowLanClients),
-      enabled: status.enabled,
-      allowLanClients: status.allowLanClients,
+      available: Boolean(status.lanAvailable),
+      enabled: Boolean(status.allowLanClients),
+      desktopEnabled: Boolean(status.enabled),
+      allowLanClients: Boolean(status.allowLanClients),
       runtimeReady: status.runtimeReady,
       modelReady: status.modelReady,
       modelId: status.modelId,
       sidecarState: status.sidecarState,
       hardwareSummary: status.hardwareSummary,
       translateEnabled: Boolean(status.settings.translateEnabled),
-      translateAvailable: Boolean(status.translateAvailable && status.allowLanClients),
+      translateAvailable: Boolean(status.lanTranslateAvailable),
       translateModelId: status.settings.translateProvider === 'local' ? status.settings.translateModelId : 'openai-compat',
       translatorState: status.translatorState,
       error: status.error,
@@ -416,9 +423,19 @@ class LiveAsrService {
     this.translator.setIdleUnloadMinutes(sanitized.idleUnloadMinutes);
 
     if (!sanitized.enabled && prev.enabled) {
-      await this.scheduler.stopAll();
-    } else if (!sanitized.allowLanClients && prev.allowLanClients) {
+      // 关闭电脑端开关仅停止桌面会话，不影响正在使用局域网实时字幕的已配对手机。
+      const stoppedDesktop = await this.scheduler.stopClient('desktop');
+      if (stoppedDesktop.activeClients === 0) {
+        await this.scheduler.stopTranslation();
+      }
+    }
+    if (!sanitized.allowLanClients && prev.allowLanClients) {
       await this.scheduler.stopClientsMatching(id => id.startsWith('lan:'));
+      if (this.scheduler.getActiveClientCount() === 0) {
+        await this.scheduler.stopTranslation();
+        await this.manager.unload();
+        await this.translator.unload();
+      }
     }
 
     if (sanitized.customStorageDir !== prev.customStorageDir) {
@@ -441,7 +458,7 @@ class LiveAsrService {
         await this.scheduler.stopTranslation();
         await this.translator.unload();
       }
-      if (sanitized.enabled && sanitized.translateEnabled) {
+      if ((sanitized.enabled || sanitized.allowLanClients) && sanitized.translateEnabled) {
         this.scheduler.kickTranslation();
       }
     }
@@ -454,12 +471,49 @@ class LiveAsrService {
   async focusTrack(req = {}) {
     const settings = this.getCurrentSettings();
     const clientId = typeof req.clientId === 'string' && req.clientId.trim() ? req.clientId.trim() : 'desktop';
+    const isLanClient = clientId.startsWith('lan:');
 
     if (req.enabled === false) {
+      if (req.unload === true) {
+        await this.stopClient(clientId, { unload: true });
+        return {
+          sessionActive: false,
+          trackKey: null,
+          workId: req.workId ?? null,
+          trackId: req.trackId ?? null,
+          trackPath: req.trackPath ?? null,
+          status: 'stopped',
+          seq: 0,
+          coveredRanges: [],
+          durationMs: Math.max(0, Math.round(Number(req.durationMs) || 0)),
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          complete: false,
+          error: '',
+        };
+      }
       return this.scheduler.focusTrack({ ...req, clientId, enabled: false });
     }
 
-    if (!settings.enabled) {
+    if (isLanClient) {
+      if (!settings.allowLanClients) {
+        return {
+          sessionActive: false,
+          trackKey: null,
+          workId: req.workId ?? null,
+          trackId: req.trackId ?? null,
+          trackPath: req.trackPath ?? null,
+          status: 'forbidden',
+          seq: 0,
+          coveredRanges: [],
+          durationMs: Math.max(0, Math.round(Number(req.durationMs) || 0)),
+          bufferedUntilMs: 0,
+          progressPct: 0,
+          complete: false,
+          error: '电脑端已关闭允许已配对手机调用本机显卡。',
+        };
+      }
+    } else if (!settings.enabled) {
       return {
         sessionActive: false,
         trackKey: null,
@@ -473,25 +527,7 @@ class LiveAsrService {
         bufferedUntilMs: 0,
         progressPct: 0,
         complete: false,
-        error: '实时字幕总开关已关闭。',
-      };
-    }
-
-    if (clientId.startsWith('lan:') && !settings.allowLanClients) {
-      return {
-        sessionActive: false,
-        trackKey: null,
-        workId: req.workId ?? null,
-        trackId: req.trackId ?? null,
-        trackPath: req.trackPath ?? null,
-        status: 'forbidden',
-        seq: 0,
-        coveredRanges: [],
-        durationMs: Math.max(0, Math.round(Number(req.durationMs) || 0)),
-        bufferedUntilMs: 0,
-        progressPct: 0,
-        complete: false,
-        error: '电脑端已关闭局域网实时字幕共享。',
+        error: '电脑端实时字幕开关已关闭。',
       };
     }
 

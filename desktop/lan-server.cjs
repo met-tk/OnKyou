@@ -699,7 +699,7 @@ class LanServer {
       return;
     }
     const hostSettings = this.getLiveAsrHostSettings();
-    const enabled = Boolean(hostSettings.enabled);
+    const desktopEnabled = Boolean(hostSettings.enabled);
     const allowLanClients = Boolean(hostSettings.allowLanClients);
     let runtimeReady = false;
     let modelReady = false;
@@ -732,27 +732,30 @@ class LanServer {
         if (typeof raw?.translateModelId === 'string' && raw.translateModelId) translateModelId = raw.translateModelId;
         if (typeof raw?.translatorState === 'string' && raw.translatorState) translatorState = raw.translatorState;
         const rawTranslateReady = Boolean(
-          raw?.translateAvailable
+          raw?.lanTranslateAvailable
+          ?? raw?.translateAvailable
           ?? (translateEnabled && (
             hostSettings.translateProvider === 'openai-compat'
               ? Boolean(raw?.translateModelReady ?? raw?.translateAvailable)
               : Boolean(raw?.translateRuntimeReady && raw?.translateModelReady)
           )),
         );
-        translateAvailable = Boolean(this.liveAsr && enabled && allowLanClients && translateEnabled && rawTranslateReady);
+        translateAvailable = Boolean(this.liveAsr && allowLanClients && translateEnabled && rawTranslateReady);
       } catch (err) {
         errorText = sanitizeLogText(err?.message || '无法读取实时字幕状态。', 180);
       }
     }
-    const available = Boolean(this.liveAsr && enabled && allowLanClients && runtimeReady && modelReady);
+    const available = Boolean(this.liveAsr && allowLanClients && runtimeReady && modelReady);
     let reason;
-    if (!enabled || !allowLanClients) reason = 'disabled-by-host';
+    if (!allowLanClients) reason = 'disabled-by-host';
     else if (!this.liveAsr) reason = 'service-unavailable';
     else if (!runtimeReady) reason = 'runtime-missing';
     else if (!modelReady) reason = 'model-missing';
     json(res, 200, {
       available,
-      enabled,
+      // 局域网端开关独立于电脑端自身开关，enabled 返回 allowLanClients 以兼容旧版移动端。
+      enabled: allowLanClients,
+      desktopEnabled,
       allowLanClients,
       runtimeReady,
       modelReady,
@@ -798,9 +801,9 @@ class LanServer {
       }
       const hostSettings = this.getLiveAsrHostSettings();
       const clientId = `lan:${device.id}`;
-      if (!hostSettings.enabled || !hostSettings.allowLanClients) {
+      if (!hostSettings.allowLanClients) {
         if (body.enabled === false && this.liveAsr && typeof this.liveAsr.stopClient === 'function') {
-          await this.liveAsr.stopClient(clientId).catch(() => {});
+          await this.liveAsr.stopClient(clientId, { unload: Boolean(body.unload) }).catch(() => {});
         }
         json(res, 403, {
           available: false,
@@ -812,7 +815,7 @@ class LanServer {
           bufferedUntilMs: 0,
           progressPct: 0,
           coveredRanges: [],
-          error: !hostSettings.enabled ? '电脑端未开启实时字幕。' : '电脑端未开启允许手机实时字幕。',
+          error: '电脑端未开启允许手机实时字幕。',
         });
         return;
       }
@@ -846,7 +849,7 @@ class LanServer {
       }
       if (body.enabled === false) {
         if (typeof this.liveAsr.stopClient === 'function') {
-          await this.liveAsr.stopClient(clientId).catch(() => {});
+          await this.liveAsr.stopClient(clientId, { unload: Boolean(body.unload) }).catch(() => {});
         }
         json(res, 200, {
           sessionActive: false,
@@ -932,7 +935,7 @@ class LanServer {
       }
     }
     const hostSettings = this.getLiveAsrHostSettings();
-    if (!hostSettings.enabled || !hostSettings.allowLanClients) {
+    if (!hostSettings.allowLanClients) {
       json(res, 403, {
         available: false,
         reason: 'disabled-by-host',
@@ -944,7 +947,7 @@ class LanServer {
         durationMs: 0,
         bufferedUntilMs: 0,
         progressPct: 0,
-        error: !hostSettings.enabled ? '电脑端未开启实时字幕。' : '电脑端未开启允许手机实时字幕。',
+        error: '电脑端未开启允许手机实时字幕。',
       });
       return;
     }

@@ -593,13 +593,22 @@ class LiveAsrScheduler {
     return until > now;
   }
 
+  _isClientAllowed(clientId, settings) {
+    if (!settings) return false;
+    if (typeof clientId === 'string' && clientId.startsWith('lan:')) {
+      return Boolean(settings.allowLanClients);
+    }
+    return Boolean(settings.enabled);
+  }
+
   async _pickNextJob() {
     if (this.disposed || this.clients.size === 0) return null;
     const settings = this.getSettings();
-    if (!settings.enabled) return null;
+    const allowedClients = [...this.clients.values()].filter(c => this._isClientAllowed(c.clientId, settings));
+    if (allowedClients.length === 0) return null;
 
     const now = Date.now();
-    const clientsBySeek = [...this.clients.values()].sort(
+    const clientsBySeek = [...allowedClients].sort(
       (a, b) => (b.lastSeekAt - a.lastSeekAt) || (b.lastFocusAt - a.lastFocusAt)
     );
 
@@ -635,7 +644,7 @@ class LiveAsrScheduler {
     }
 
     // 2. P1：当前音轨持续滚动预读（窗口 20s，带 2.5s overlap）
-    const clientsByFocus = [...this.clients.values()].sort((a, b) => b.lastFocusAt - a.lastFocusAt);
+    const clientsByFocus = [...allowedClients].sort((a, b) => b.lastFocusAt - a.lastFocusAt);
     for (const client of clientsByFocus) {
       const entry = this.tracks.get(client.trackKey);
       if (!entry || entry.complete || entry.durationMs <= 0 || this._isTrackInCooldown(entry.trackKey, now)) continue;
@@ -686,7 +695,7 @@ class LiveAsrScheduler {
     }
 
     // 3. P2：同作品其余音轨后台预热
-    const focusedAudioPaths = new Set([...this.clients.values()].map(c => c.audioPath.toLowerCase()));
+    const focusedAudioPaths = new Set(allowedClients.map(c => c.audioPath.toLowerCase()));
     const visitedSiblings = new Set();
 
     for (const client of clientsByFocus) {
@@ -795,7 +804,7 @@ class LiveAsrScheduler {
       if (!job) break;
 
       const settings = this.getSettings();
-      if (!settings.enabled) break;
+      if (!this._isClientAllowed(job.clientId, settings)) break;
 
       const { entry } = job;
       this.runningJob = job;
@@ -880,7 +889,7 @@ class LiveAsrScheduler {
   kickTranslation() {
     if (this.disposed || !this.translator) return;
     const settings = this.getSettings();
-    if (!settings?.enabled || !settings?.translateEnabled) return;
+    if (!settings?.translateEnabled || (!settings?.enabled && !settings?.allowLanClients)) return;
     this.translateWakeNeeded = true;
     if (this.translateLoopRunning) return;
     this.translateLoopRunning = true;
@@ -947,12 +956,14 @@ class LiveAsrScheduler {
   async _pickNextTranslateBatch() {
     if (this.disposed || !this.translator || this.clients.size === 0) return null;
     const settings = this.getSettings();
-    if (!settings?.enabled || !settings?.translateEnabled) return null;
+    if (!settings?.translateEnabled) return null;
+    const allowedClients = [...this.clients.values()].filter(c => this._isClientAllowed(c.clientId, settings));
+    if (allowedClients.length === 0) return null;
     const ready = await Promise.resolve(this.canTranslate(settings)).catch(() => false);
     if (!ready) return null;
 
     const now = Date.now();
-    const clientsBySeek = [...this.clients.values()].sort(
+    const clientsBySeek = [...allowedClients].sort(
       (a, b) => (b.lastSeekAt - a.lastSeekAt) || (b.lastFocusAt - a.lastFocusAt)
     );
 
@@ -966,7 +977,7 @@ class LiveAsrScheduler {
     }
 
     // 2. 当前轨全部翻完后，后台为已预热的同作品音轨补译
-    const visited = new Set([...this.clients.values()].map(c => c.trackKey));
+    const visited = new Set(allowedClients.map(c => c.trackKey));
     for (const client of clientsBySeek) {
       for (const sibling of client.siblingTracks || []) {
         let entry = null;

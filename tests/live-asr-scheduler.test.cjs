@@ -776,3 +776,128 @@ server.listen(0, '127.0.0.1', () => {
   assert.equal(backend.isRunning(), false);
 });
 
+test('桌面端与手机端实时字幕开关解耦：电脑开关关闭时手机仍可识别与翻译，关闭不误杀且空闲卸载显存', async t => {
+  const root = await makeTempDir('onkyou-asr-decouple-');
+  t.after(() => fsp.rm(root, { recursive: true, force: true }));
+
+  const dataDir = path.join(root, 'data');
+  await fsp.mkdir(dataDir, { recursive: true });
+  const trackA = path.join(root, 'phone-track.wav');
+  await fsp.writeFile(trackA, Buffer.alloc(4096, 5));
+
+  let unloadAsrCount = 0;
+  let unloadTransCount = 0;
+  const asrBackend = new MockSidecarBackend({
+    chunkDelayMs: 5,
+    onTranscribe: async params => ({
+      ok: true,
+      taskId: params.taskId,
+      cancelled: false,
+      audioDurationMs: 12_000,
+      segments: [{ startMs: 1000, endMs: 4000, text: 'おはよう', channel: 'left' }],
+    }),
+  });
+  const origUnload = asrBackend.unload.bind(asrBackend);
+  asrBackend.unload = async () => { unloadAsrCount += 1; return origUnload(); };
+
+  const mockTranslatorBackend = {
+    running: false,
+    isRunning() { return this.running; },
+    async ensureLoaded({ modelId }) {
+      this.running = true;
+      return { port: 23334, ngl: 99, modelId, fallbackNotice: '' };
+    },
+    async completeChat() {
+      return '译:おはよう';
+    },
+    async unload() { this.running = false; unloadTransCount += 1; return { ok: true }; },
+    async shutdown() { this.running = false; return { ok: true }; },
+  };
+
+  let currentSettings = {
+    enabled: false,
+    allowLanClients: true,
+    translateEnabled: true,
+    translateProvider: 'local',
+    translateModelId: 'sakura-7b-qwen2.5-q4km',
+    modelId: 'anime-whisper-ct2-fp16',
+    channelMode: 'dual-merge',
+    preloadMode: 'full-track',
+  };
+
+  const service = new LiveAsrService({
+    dataDir,
+    getSettings: () => currentSettings,
+    getAudioDurationMs: async () => 12_000,
+    backend: asrBackend,
+    translatorBackend: mockTranslatorBackend,
+  });
+  t.after(() => service.dispose());
+
+  // 1. 桌面开关关闭但 allowLanClients=true：桌面端被拦，LAN 状态可用且手机可转写+翻译。
+  const lanStatus = await service.getLanStatus();
+  assert.equal(lanStatus.available, true);
+  assert.equal(lanStatus.enabled, true);
+  assert.equal(lanStatus.desktopEnabled, false);
+  assert.equal(lanStatus.allowLanClients, true);
+  assert.equal(lanStatus.translateAvailable, true);
+
+  const desktopFocus = await service.focusTrack({
+    clientId: 'desktop',
+    workId: 'w1',
+    trackPath: 'phone-track.wav',
+    audioPath: trackA,
+    durationMs: 12_000,
+    positionMs: 0,
+    playing: true,
+  });
+  assert.equal(desktopFocus.sessionActive, false);
+  assert.equal(desktopFocus.status, 'disabled');
+
+  const phoneFocus = await service.focusTrack({
+    clientId: 'lan:phone-1',
+    workId: 'w1',
+    trackId: 't1',
+    trackPath: 'phone-track.wav',
+    audioPath: trackA,
+    durationMs: 12_000,
+    positionMs: 0,
+    playing: true,
+    seek: true,
+  });
+  assert.equal(phoneFocus.sessionActive, true);
+
+  // 等待转写与异步翻译完成。
+  const deadline = Date.now() + 3000;
+  let delta = null;
+  while (Date.now() < deadline) {
+    delta = await service.getTrackDelta({ clientId: 'lan:phone-1', audioPath: trackA, afterSeq: 0 });
+    if (delta.cues.some(c => c.translatedText === '译:おはよう')) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(delta && delta.cues.some(c => c.translatedText === '译:おはよう'), '桌面关闭时手机仍应完成识别与翻译');
+
+  // 2. 桌面临时打开再关闭开关，不得误杀活跃的手机会话，也不得提前卸载显存。
+  currentSettings = { ...currentSettings, enabled: true };
+  await service.updateSettings(currentSettings);
+  currentSettings = { ...currentSettings, enabled: false };
+  await service.updateSettings(currentSettings);
+  await service.stopClient('desktop', { unload: true });
+  assert.equal(service.scheduler.getActiveClientCount(), 1);
+  assert.equal(unloadAsrCount, 0);
+
+  // 3. 手机关闭开关并带 unload=true，此时无其他活跃客户端，立刻释放 ASR 与翻译显存。
+  const phoneOff = await service.focusTrack({
+    clientId: 'lan:phone-1',
+    workId: 'w1',
+    trackId: 't1',
+    enabled: false,
+    unload: true,
+  });
+  assert.equal(phoneOff.sessionActive, false);
+  assert.equal(phoneOff.status, 'stopped');
+  assert.equal(service.scheduler.getActiveClientCount(), 0);
+  assert.ok(unloadAsrCount >= 1);
+  assert.ok(unloadTransCount >= 1);
+});
+

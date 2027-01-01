@@ -2604,7 +2604,7 @@ function App() {
     && trackSubtitlesResolved
     && (selectedSubtitleId === LIVE_ASR_SUBTITLE_ID || liveAutoEligible);
 
-  const releaseActiveLanFocus = useCallback((target?: { workId: string; trackId: string } | null) => {
+  const releaseActiveLanFocus = useCallback((target?: { workId: string; trackId: string } | null, unload = false) => {
     const prev = target ?? activeLanFocusRef.current;
     if (!prev) return;
     if (!target || (activeLanFocusRef.current?.workId === prev.workId && activeLanFocusRef.current?.trackId === prev.trackId)) {
@@ -2618,6 +2618,7 @@ function App() {
       positionMs: 0,
       playing: false,
       seek: false,
+      ...(unload ? { unload: true } : {}),
     });
   }, [pairing]);
 
@@ -2771,8 +2772,8 @@ function App() {
         if (notifyManual) showToast('电脑端版本暂不支持实时字幕');
         return;
       }
-      if (!status.available || !status.enabled || !status.allowLanClients) {
-        const msg = status.error || '电脑端未开启局域网实时字幕';
+      if (!status.allowLanClients) {
+        const msg = status.error || '电脑端未开启「允许已配对手机调用本机显卡」';
         setLiveSession(prev => ({
           ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
           phase: 'disabled',
@@ -2796,6 +2797,16 @@ function App() {
         setLiveSession(prev => ({
           ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
           phase: 'offline',
+          error: msg,
+        }));
+        if (notifyManual) showToast(msg);
+        return;
+      }
+      if (!status.available) {
+        const msg = status.error || '电脑端实时字幕服务暂不可用';
+        setLiveSession(prev => ({
+          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
+          phase: 'disabled',
           error: msg,
         }));
         if (notifyManual) showToast(msg);
@@ -3140,7 +3151,7 @@ function App() {
     setLiveSubEnabled(next);
     writeMobileLiveSubtitlesEnabled(next);
     if (!next) {
-      releaseActiveLanFocus();
+      releaseActiveLanFocus(undefined, true);
       if (selectedSubtitleIdRef.current === LIVE_ASR_SUBTITLE_ID) {
         setSelectedSubtitleId(trackSubtitlesRef.current.find(item => item.matched)?.id ?? null);
       }

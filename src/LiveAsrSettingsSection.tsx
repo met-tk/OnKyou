@@ -848,15 +848,15 @@ export default function LiveAsrSettingsSection({
 
       <div className="setting-row">
         <div>
-          <h3>启用本地实时字幕</h3>
-          <p>在无外挂字幕时使用本机显卡实时识别语音并同步桌面歌词；播放器底栏提供一键开关随时启停以节省显存。</p>
+          <h3>启用电脑端实时字幕</h3>
+          <p>仅控制电脑本机播放无外挂字幕音轨时是否启用实时识别与桌面歌词；关闭后不影响已配对手机在局域网调用本机显卡。</p>
         </div>
         <button
           type="button"
           role="switch"
           className={`toggle-switch ${draft.enabled ? 'is-on' : ''}`}
           aria-checked={draft.enabled}
-          aria-label="启用本地实时字幕"
+          aria-label="启用电脑端实时字幕"
           disabled={busy || !api}
           onClick={() => patchImmediate({ enabled: !draft.enabled })}
         >
@@ -885,7 +885,7 @@ export default function LiveAsrSettingsSection({
       <div className="setting-row">
         <div>
           <h3>允许已配对手机调用本机显卡</h3>
-          <p>已配对手机在局域网听歌且无外挂字幕时，可借用电脑端共享识别与翻译引擎同步实时双语字幕与悬浮歌词。</p>
+          <p>独立授权开关。即使电脑端实时字幕已关闭，已配对手机在局域网听歌开启实时字幕时仍可自动唤醒本机显卡识别与翻译。</p>
         </div>
         <button
           type="button"
@@ -893,7 +893,7 @@ export default function LiveAsrSettingsSection({
           className={`toggle-switch ${draft.allowLanClients ? 'is-on' : ''}`}
           aria-checked={draft.allowLanClients}
           aria-label="允许已配对手机调用本机显卡"
-          disabled={busy || !api || !draft.enabled}
+          disabled={busy || !api}
           onClick={() => patchImmediate({ allowLanClients: !draft.allowLanClients })}
         >
           <span className="toggle-thumb" />

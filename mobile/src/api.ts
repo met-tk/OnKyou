@@ -172,6 +172,7 @@ export interface SubtitleCue {
 export interface LanLiveSubtitleStatus {
   available: boolean;
   enabled: boolean;
+  desktopEnabled?: boolean;
   allowLanClients: boolean;
   runtimeReady: boolean;
   modelReady: boolean;
@@ -192,6 +193,7 @@ export interface LanLiveSubtitleFocusRequest {
   positionMs: number;
   playing: boolean;
   seek: boolean;
+  unload?: boolean;
   channelMode?: LiveSubtitleChannelMode;
 }
 
@@ -723,6 +725,7 @@ export async function fetchLanLiveSubtitleStatus(): Promise<LanLiveSubtitleStatu
     return {
       available: Boolean(raw.available),
       enabled: Boolean(raw.enabled),
+      desktopEnabled: typeof raw.desktopEnabled === 'boolean' ? raw.desktopEnabled : undefined,
       allowLanClients: Boolean(raw.allowLanClients),
       runtimeReady: Boolean(raw.runtimeReady),
       modelReady: Boolean(raw.modelReady),
@@ -763,6 +766,7 @@ export async function focusLanLiveSubtitle(options: LanLiveSubtitleFocusRequest)
       positionMs: Math.max(0, Math.round(Number(options.positionMs) || 0)),
       playing: Boolean(options.playing),
       seek: Boolean(options.seek),
+      ...(options.unload ? { unload: true } : {}),
       ...(options.channelMode ? { channelMode: options.channelMode } : {}),
     });
     if (!raw || typeof raw !== 'object') return fallback;

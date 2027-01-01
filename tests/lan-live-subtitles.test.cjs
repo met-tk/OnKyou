@@ -212,8 +212,8 @@ test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢�
         error: '',
       };
     },
-    stopClient: async clientId => {
-      stopCalls.push(clientId);
+    stopClient: async (clientId, opts) => {
+      stopCalls.push({ clientId, opts: opts || {} });
       return { stopped: true };
     },
   };
@@ -333,15 +333,36 @@ test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢�
   assert.equal((await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles?evil=1`, { token })).status, 400);
   assert.equal((await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles/focus`, { method: 'POST', token, body: { enabled: true, channelMode: 'invalid' } })).status, 400);
 
-  // 手机端关闭开关（enabled: false）触发 stopClient。
+  // 手机端关闭开关（enabled: false, unload: true）触发 stopClient 并透传 unload。
   const focusOff = await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles/focus`, {
     method: 'POST',
     token,
-    body: { enabled: false },
+    body: { enabled: false, unload: true },
   });
   assert.equal(focusOff.status, 200);
   assert.equal(JSON.parse(focusOff.body).sessionActive, false);
-  assert.equal(stopCalls.at(-1), `lan:${deviceId}`);
+  assert.equal(stopCalls.at(-1).clientId, `lan:${deviceId}`);
+  assert.equal(stopCalls.at(-1).opts.unload, true);
+
+  // 电脑端关闭自身开关 enabled=false，但保持 allowLanClients=true 时，手机端依然可正常使用实时字幕与翻译。
+  await library.saveSettings({ liveAsr: { enabled: false, allowLanClients: true } });
+  const desktopOffStatus = JSON.parse((await request(status, '/v1/live-subtitles/status', { token })).body);
+  assert.equal(desktopOffStatus.available, true);
+  assert.equal(desktopOffStatus.enabled, true);
+  assert.equal(desktopOffStatus.desktopEnabled, false);
+  assert.equal(desktopOffStatus.allowLanClients, true);
+  assert.equal(desktopOffStatus.translateAvailable, true);
+  const desktopOffFocus = await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles/focus`, {
+    method: 'POST',
+    token,
+    body: { enabled: true, positionMs: 0, playing: true, seek: false },
+  });
+  assert.equal(desktopOffFocus.status, 200);
+  assert.equal(JSON.parse(desktopOffFocus.body).sessionActive, true);
+  const desktopOffDelta = await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles?afterSeq=0`, { token });
+  assert.equal(desktopOffDelta.status, 200);
+  assert.ok(JSON.parse(desktopOffDelta.body).cues.length > 0);
+  await library.saveSettings({ liveAsr: { enabled: true } });
 
   // 电脑端未就绪运行时返回明确状态而非 500，且脱敏错误信息中的本机路径。
   mockRuntimeReady = false;
@@ -379,7 +400,7 @@ test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢�
   const prevStops = stopCalls.length;
   await server.revokeDevice(deviceId);
   assert.equal(stopCalls.length, prevStops + 1);
-  assert.equal(stopCalls.at(-1), `lan:${deviceId}`);
+  assert.equal(stopCalls.at(-1).clientId, `lan:${deviceId}`);
   assert.equal((await request(status, '/v1/live-subtitles/status', { token })).status, 401);
 });
 

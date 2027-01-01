@@ -1047,6 +1047,7 @@ public final class OnKyouMobilePlugin extends Plugin {
         long positionMs = (rawPos != null && Double.isFinite(rawPos)) ? Math.max(0L, Math.round(rawPos)) : 0L;
         boolean playing = Boolean.TRUE.equals(call.getBoolean("playing", false));
         boolean seek = Boolean.TRUE.equals(call.getBoolean("seek", false));
+        boolean unload = Boolean.TRUE.equals(call.getBoolean("unload", false));
         String channelMode = call.getString("channelMode", null);
         JSONObject payload;
         try {
@@ -1055,6 +1056,9 @@ public final class OnKyouMobilePlugin extends Plugin {
                     .put("positionMs", positionMs)
                     .put("playing", playing)
                     .put("seek", seek);
+            if (!enabled && unload) {
+                payload.put("unload", true);
+            }
             if ("dual-merge".equals(channelMode) || "mono".equals(channelMode)
                     || "left".equals(channelMode) || "right".equals(channelMode)) {
                 payload.put("channelMode", channelMode);
