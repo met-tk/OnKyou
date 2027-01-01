@@ -763,8 +763,11 @@ export default function LiveAsrSettingsSection({
           </div>
         </div>
 
-        {(status?.activeDevice || status?.loadedModelId || status?.loadedTranslateModelId || status?.hostMode) && (
+        {status && (status.activeDevice || status.loadedModelId || status.loadedTranslateModelId || status.hostMode || (status.lanActiveClients ?? 0) > 0) && (
           <div className="live-asr-status-meta">
+            {(status.lanActiveClients ?? 0) > 0 && (
+              <span className="small-badge">手机端使用中</span>
+            )}
             {status.loadedModelId && <span className="small-badge">语音 {status.loadedModelId}</span>}
             {status.loadedTranslateModelId && <span className="small-badge">翻译 {status.loadedTranslateModelId}</span>}
             {status.activeDevice && (

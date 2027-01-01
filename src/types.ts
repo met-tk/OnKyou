@@ -299,6 +299,13 @@ export interface LiveAsrStatus {
   activeComputeType?: string | null;
   busy?: boolean;
   activeClients?: number;
+  lanActiveClients?: number;
+  activeTask?: {
+    taskId?: string;
+    priority?: string;
+    clientId?: string;
+    trackKey?: string;
+  } | null;
   fallbackNotice?: string;
   degradedNotice?: string;
   error?: string;

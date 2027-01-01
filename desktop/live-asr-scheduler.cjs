@@ -334,6 +334,14 @@ class LiveAsrScheduler {
     return this.clients.size;
   }
 
+  getLanActiveClientCount() {
+    let count = 0;
+    for (const id of this.clients.keys()) {
+      if (id.startsWith('lan:')) count += 1;
+    }
+    return count;
+  }
+
   getActiveTaskSummary() {
     if (!this.runningJob) return null;
     return {

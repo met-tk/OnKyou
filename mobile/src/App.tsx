@@ -784,6 +784,7 @@ function App() {
       void SystemBars.setStyle({ style: light ? SystemBarsStyle.Light : SystemBarsStyle.Dark })
         .then(() => native.setSystemBarBackground({ color }))
         .catch(console.error);
+      void native.setFloatingLyrics({ theme }).catch(() => {});
     }
     try { localStorage.setItem('onkyou.mobile.theme', theme); } catch { /* Ignore storage error */ }
   }, [theme]);
@@ -2257,7 +2258,7 @@ function App() {
     }
     const nextEnabled = !floatingLyrics.enabled;
     try {
-      const state = await native.setFloatingLyrics({ enabled: nextEnabled, locked: false });
+      const state = await native.setFloatingLyrics({ enabled: nextEnabled, locked: false, theme });
       setFloatingLyrics(state);
       if (nextEnabled && !state.overlayGranted) {
         setError('请允许音境显示在其他应用上层以开启桌面歌词。');

@@ -1506,9 +1506,20 @@ export default function App() {
     }
   }, [api, currentWork, currentTrack, liveAsrSettings.channelMode, liveAsrSettings.subtitleDisplayMode, liveAsrExporting, notify]);
 
+  const liveAsrLanActive = Boolean((liveAsrStatus?.lanActiveClients ?? 0) > 0);
+  const liveAsrEngineBusy = Boolean(
+    (liveAsrStatus?.activeClients ?? 0) > 0
+    || liveAsrStatus?.activeTask
+    || ['starting', 'loading', 'running', 'busy', 'transcribing'].includes(liveAsrStatus?.sidecarState || '')
+    || ['starting', 'loading', 'busy', 'translating'].includes(liveAsrStatus?.translatorState || ''),
+  );
+
   const liveAsrIndicatorState = useMemo<'off' | 'running' | 'ready' | 'setup' | 'downloading' | 'error'>(() => {
-    if (!liveAsrSettings.enabled) return 'off';
     if (liveAsrStatus?.download?.active) return 'downloading';
+    if (!liveAsrSettings.enabled) {
+      if (liveAsrLanActive || liveAsrEngineBusy) return 'running';
+      return 'off';
+    }
     if (liveAsrStatus && !liveAsrEngineReady) return 'setup';
     if (
       liveAsrStatus?.error
@@ -1518,21 +1529,27 @@ export default function App() {
     ) return 'error';
     if (
       (shouldTranscribeLiveAsr && ['starting', 'transcribing', 'running', 'buffering', 'loading'].includes(liveAsrSession.status))
-      || ['running', 'busy', 'loading', 'starting'].includes(liveAsrStatus?.sidecarState || '')
+      || liveAsrEngineBusy
     ) {
       return 'running';
     }
     return 'ready';
-  }, [liveAsrSettings.enabled, liveAsrStatus, liveAsrEngineReady, selectedSubtitlePath, liveAsrSession.error, liveAsrSession.status, shouldTranscribeLiveAsr]);
+  }, [liveAsrSettings.enabled, liveAsrStatus, liveAsrEngineReady, liveAsrLanActive, liveAsrEngineBusy, selectedSubtitlePath, liveAsrSession.error, liveAsrSession.status, shouldTranscribeLiveAsr]);
 
   const liveAsrButtonLabel = useMemo(() => {
-    if (!liveAsrSettings.enabled) return '开启本地实时字幕';
-    if (liveAsrIndicatorState === 'downloading') return '本地实时字幕：正在下载组件（点击可关闭实时字幕）';
+    if (liveAsrIndicatorState === 'downloading') return '本地实时字幕：正在下载组件';
+    if (!liveAsrSettings.enabled) {
+      if (liveAsrLanActive || liveAsrEngineBusy) {
+        return '手机端正在使用本机显卡生成实时字幕（点击开启电脑端实时字幕，右键前往设置）';
+      }
+      return '开启电脑端实时字幕';
+    }
     if (liveAsrIndicatorState === 'setup') return '本地实时字幕：尚未下载运行时或模型（点击关闭，右键前往设置）';
     if (liveAsrIndicatorState === 'error') return '本地实时字幕：运行异常（点击关闭，右键前往设置）';
-    if (liveAsrIndicatorState === 'running') return '本地实时字幕：正在识别中（点击立即关闭释放显卡）';
-    return '关闭本地实时字幕';
-  }, [liveAsrSettings.enabled, liveAsrIndicatorState]);
+    if (liveAsrLanActive) return '本地实时字幕：正在为手机端识别（点击关闭电脑端实时字幕，右键前往设置）';
+    if (liveAsrIndicatorState === 'running') return '本地实时字幕：正在识别或翻译中（点击关闭电脑端实时字幕）';
+    return '关闭电脑端实时字幕';
+  }, [liveAsrSettings.enabled, liveAsrIndicatorState, liveAsrLanActive, liveAsrEngineBusy]);
 
   const lyricsSyncTimerRef = useRef<number>(0);
   const lyricsMetaKeyRef = useRef('');

@@ -288,6 +288,7 @@ export interface FloatingLyricsState {
   overlayGranted: boolean;
   ignoringBatteryOptimizations: boolean;
   compactContext?: 'next' | 'prev';
+  theme?: string;
 }
 
 export interface BatchSyncProgress {
@@ -351,7 +352,7 @@ interface NativeApi {
   cancelRemoteShutdown(): Promise<RemotePowerStatus>;
   getPlayback(): Promise<PlaybackState>;
   getFloatingLyricsState(): Promise<FloatingLyricsState>;
-  setFloatingLyrics(options: { enabled?: boolean; locked?: boolean; compactContext?: 'next' | 'prev' }): Promise<FloatingLyricsState>;
+  setFloatingLyrics(options: { enabled?: boolean; locked?: boolean; compactContext?: 'next' | 'prev'; theme?: string }): Promise<FloatingLyricsState>;
   setFloatingLyricsSubtitle(options: { workId: string; trackId: string; subtitleId: string | null; cues?: SubtitleCue[] }): Promise<void>;
   lanLiveSubtitleStatus(): Promise<LanLiveSubtitleStatus>;
   lanLiveSubtitleFocus(options: LanLiveSubtitleFocusRequest): Promise<LanLiveSubtitleFocusResponse>;

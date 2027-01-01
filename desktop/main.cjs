@@ -239,12 +239,17 @@ function startMainProcess() {
       const translatorState = status?.translatorState;
       const activeSidecar = ['starting', 'loading', 'running', 'busy', 'transcribing'].includes(sidecarState)
         || ['starting', 'loading', 'busy', 'translating'].includes(translatorState);
+      const activeSession = activeSidecar
+        || (Number(status?.activeClients) || 0) > 0
+        || Boolean(status?.activeTask);
+      const liveAsrCfg = library?.getLibrary().settings?.liveAsr;
       if (activeDownload) {
         scheduleDaemonLiveAsrPoll(350);
-      } else if (activeSidecar || Date.now() < daemonAsrFastUntil) {
+      } else if (activeSession || Date.now() < daemonAsrFastUntil) {
         scheduleDaemonLiveAsrPoll(1000);
-      } else if (library?.getLibrary().settings?.liveAsr?.enabled) {
-        scheduleDaemonLiveAsrPoll(4000);
+      } else if (liveAsrCfg?.enabled || liveAsrCfg?.allowLanClients) {
+        // 即使电脑端关闭自身实时字幕，只要允许已配对手机调用本机显卡，也保持轻量状态轮询以便主界面按钮实时反映手机调用状态。
+        scheduleDaemonLiveAsrPoll(1500);
       }
     } catch (error) {
       if (error?.code === 'DAEMON_OFFLINE') {
@@ -618,8 +623,14 @@ function startMainProcess() {
           },
         });
         mainWindow = win;
-        for (const event of ['show', 'restore']) {
-          win.on(event, () => updater.configureAutoCheck({ visible: true }));
+        for (const event of ['show', 'restore', 'focus']) {
+          win.on(event, () => {
+            if (event !== 'focus') updater.configureAutoCheck({ visible: true });
+            const cfg = library?.getLibrary().settings;
+            if (cfg?.backgroundSync && (cfg?.liveAsr?.enabled || cfg?.liveAsr?.allowLanClients)) {
+              scheduleDaemonLiveAsrPoll(250);
+            }
+          });
         }
         for (const event of ['hide', 'minimize', 'closed']) {
           win.on(event, () => updater.configureAutoCheck({ visible: false }));

@@ -860,10 +860,15 @@ public final class OnKyouMobilePlugin extends Plugin {
         Boolean lockedObj = hasLocked ? call.getBoolean("locked") : null;
         boolean hasCompactContext = call.getData().has("compactContext");
         String compactContext = hasCompactContext ? call.getString("compactContext", "next") : null;
+        boolean hasTheme = call.getData().has("theme");
+        String theme = hasTheme ? call.getString("theme", null) : null;
         Context ctx = getContext();
 
         if (compactContext != null) {
             FloatingLyricsService.setCompactContext(ctx, compactContext);
+        }
+        if (theme != null) {
+            FloatingLyricsService.setTheme(ctx, theme);
         }
 
         if (enabledObj == null) {
@@ -1515,7 +1520,8 @@ public final class OnKyouMobilePlugin extends Plugin {
                 .put("locked", FloatingLyricsService.isLocked(ctx))
                 .put("overlayGranted", FloatingLyricsService.canDrawOverlays(ctx))
                 .put("ignoringBatteryOptimizations", FloatingLyricsService.isIgnoringBatteryOptimizations(ctx))
-                .put("compactContext", FloatingLyricsService.getCompactContext(ctx));
+                .put("compactContext", FloatingLyricsService.getCompactContext(ctx))
+                .put("theme", FloatingLyricsService.getTheme(ctx));
     }
 
     // ---- Local Library Plugin Methods ----

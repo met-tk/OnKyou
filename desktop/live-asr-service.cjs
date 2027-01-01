@@ -355,6 +355,7 @@ class LiveAsrService {
         cacheBytes: cacheStats.totalBytes,
       },
       activeClients: this.scheduler.getActiveClientCount(),
+      lanActiveClients: this.scheduler.getLanActiveClientCount(),
       activeTask: this.scheduler.getActiveTaskSummary(),
       error: sidecar.error || runtime.error || '',
       settings,

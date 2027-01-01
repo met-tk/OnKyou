@@ -884,6 +884,7 @@ test('桌面端与手机端实时字幕开关解耦：电脑开关关闭时手�
   await service.updateSettings(currentSettings);
   await service.stopClient('desktop', { unload: true });
   assert.equal(service.scheduler.getActiveClientCount(), 1);
+  assert.equal((await service.getStatus()).lanActiveClients, 1);
   assert.equal(unloadAsrCount, 0);
 
   // 3. 手机关闭开关并带 unload=true，此时无其他活跃客户端，立刻释放 ASR 与翻译显存。
@@ -897,6 +898,7 @@ test('桌面端与手机端实时字幕开关解耦：电脑开关关闭时手�
   assert.equal(phoneOff.sessionActive, false);
   assert.equal(phoneOff.status, 'stopped');
   assert.equal(service.scheduler.getActiveClientCount(), 0);
+  assert.equal((await service.getStatus()).lanActiveClients, 0);
   assert.ok(unloadAsrCount >= 1);
   assert.ok(unloadTransCount >= 1);
 });

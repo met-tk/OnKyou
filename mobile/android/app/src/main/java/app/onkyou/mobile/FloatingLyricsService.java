@@ -83,10 +83,89 @@ public final class FloatingLyricsService extends Service {
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_LOCKED = "locked";
     private static final String KEY_FONT_SIZE = "fontSizeSp";
-    private static final String KEY_PALETTE = "paletteIndex";
+    private static final String KEY_THEME = "themeId";
     private static final String KEY_COMPACT_CONTEXT = "compactContext";
     private static final String KEY_POS_X = "posX";
     private static final String KEY_POS_Y = "posY";
+
+    private static final String DEFAULT_THEME = "dark-pink";
+
+    private static final class ThemePalette {
+        final int primary;
+        final int secondary;
+        final int context;
+        final int accent;
+        final int iconNormal;
+        final int stroke;
+        final int shadow;
+        final int panelBg;
+        final int panelBorder;
+        final int btnBg;
+        final int divider;
+
+        ThemePalette(
+                int primary, int secondary, int context, int accent, int iconNormal,
+                int stroke, int shadow, int panelBg, int panelBorder, int btnBg, int divider
+        ) {
+            this.primary = primary;
+            this.secondary = secondary;
+            this.context = context;
+            this.accent = accent;
+            this.iconNormal = iconNormal;
+            this.stroke = stroke;
+            this.shadow = shadow;
+            this.panelBg = panelBg;
+            this.panelBorder = panelBorder;
+            this.btnBg = btnBg;
+            this.divider = divider;
+        }
+    }
+
+    private static final ThemePalette THEME_DARK_PINK = new ThemePalette(
+            0xFFE6B8CE, 0xFFF7EDF3, 0xFFC3B1BE, 0xFFE6B8CE, 0xFFF7EDF3,
+            0xEB130F16, 0xB809050A, 0xD41D1720, 0x66806479, 0x382C2230, 0x44806479
+    );
+    private static final ThemePalette THEME_NIGHT_BLUE = new ThemePalette(
+            0xFFB1CDE7, 0xFFF0F5FB, 0xFFBACBDD, 0xFFB1CDE7, 0xFFF0F5FB,
+            0xEB0C1420, 0xB8070C17, 0xD4131D2D, 0x66708CA8, 0x38233449, 0x44708CA8
+    );
+    private static final ThemePalette THEME_INK_GREEN = new ThemePalette(
+            0xFFBADDC5, 0xFFEEF5EF, 0xFFB6CAB9, 0xFFBADDC5, 0xFFEEF5EF,
+            0xEB0C1512, 0xB8050C07, 0xD4111D19, 0x66719278, 0x3820342B, 0x44719278
+    );
+    private static final ThemePalette THEME_LIGHT_PINK = new ThemePalette(
+            0xFF925575, 0xFF352A34, 0xFF655262, 0xFF925575, 0xFF352A34,
+            0xEBFFFAFB, 0x444B3043, 0xE8FFFAFB, 0x88B78DA4, 0x24925575, 0x40B78DA4
+    );
+    private static final ThemePalette THEME_MIST_BLUE = new ThemePalette(
+            0xFF517690, 0xFF253847, 0xFF506775, 0xFF517690, 0xFF253847,
+            0xEBFBFDFE, 0x44334A5B, 0xE8FBFDFE, 0x888BAABE, 0x24517690, 0x408BAABE
+    );
+    private static final ThemePalette THEME_WARM_CREAM = new ThemePalette(
+            0xFF716448, 0xFF38372D, 0xFF625F4F, 0xFF716448, 0xFF38372D,
+            0xEBFDFBF5, 0x4449432F, 0xE8FDFBF5, 0x88A89D7E, 0x24716448, 0x40A89D7E
+    );
+
+    private static String normalizeThemeId(@Nullable String raw) {
+        if ("night-blue".equals(raw) || "dark-blue".equals(raw)) return "night-blue";
+        if ("ink-green".equals(raw) || "dark-green".equals(raw)) return "ink-green";
+        if ("light-pink".equals(raw)) return "light-pink";
+        if ("mist-blue".equals(raw) || "light-blue".equals(raw)) return "mist-blue";
+        if ("warm-cream".equals(raw) || "light-ivory".equals(raw)) return "warm-cream";
+        return DEFAULT_THEME;
+    }
+
+    private static ThemePalette paletteForTheme(@Nullable String themeId) {
+        String normalized = normalizeThemeId(themeId);
+        switch (normalized) {
+            case "night-blue": return THEME_NIGHT_BLUE;
+            case "ink-green": return THEME_INK_GREEN;
+            case "light-pink": return THEME_LIGHT_PINK;
+            case "mist-blue": return THEME_MIST_BLUE;
+            case "warm-cream": return THEME_WARM_CREAM;
+            default: return THEME_DARK_PINK;
+        }
+    }
 
     private static final String ACTION_START = "app.onkyou.mobile.floating.START";
     private static final String ACTION_STOP = "app.onkyou.mobile.floating.STOP";
@@ -99,30 +178,6 @@ public final class FloatingLyricsService extends Service {
     private static final int NOTIFICATION_ID = 4102;
     private static final long TICK_INTERVAL_MS = 85L;
     private static final long TOOLBAR_AUTO_HIDE_MS = 6000L;
-
-    private static final int[] PALETTE_PRIMARY = {
-            0xFFF4B6D2, // 樱花粉
-            0xFFFFFFFF, // 纯净白
-            0xFFFFF4DB, // 暖琥珀
-            0xFFECFAFF, // 冰雾青
-            0xFFECFBF2  // 翡翠绿
-    };
-    private static final int[] PALETTE_SECONDARY = {
-            0xFFF9DCEB,
-            0xFFE6E8EE,
-            0xFFF3CC8A,
-            0xFF9BE0F2,
-            0xFFA8DFC1
-    };
-    private static final int[] PALETTE_ACCENT = {
-            0xFFF4B6D2,
-            0xFFE9B0CD,
-            0xFFF3CC8A,
-            0xFF9BE0F2,
-            0xFFA8DFC1
-    };
-    private static final int STROKE_DARK = 0xEB110A15;
-    private static final int GLOW_SHADOW = 0xB8000000;
 
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     static final String LIVE_ASR_SUBTITLE_ID = "__onkyou_live_asr__";
@@ -164,6 +219,20 @@ public final class FloatingLyricsService extends Service {
         FloatingLyricsService svc = runningInstance;
         if (svc != null) {
             MAIN_HANDLER.post(() -> svc.applyCompactContext(normalized));
+        }
+        notifyStateChanged();
+    }
+
+    static String getTheme(Context context) {
+        return normalizeThemeId(prefs(context).getString(KEY_THEME, DEFAULT_THEME));
+    }
+
+    static void setTheme(Context context, @Nullable String value) {
+        String normalized = normalizeThemeId(value);
+        prefs(context).edit().putString(KEY_THEME, normalized).apply();
+        FloatingLyricsService svc = runningInstance;
+        if (svc != null) {
+            MAIN_HANDLER.post(() -> svc.applyTheme(normalized));
         }
         notifyStateChanged();
     }
@@ -369,6 +438,9 @@ public final class FloatingLyricsService extends Service {
     private ImageButton contextBtn;
     private VectorIconDrawable playPauseIcon;
     private VectorIconDrawable contextIcon;
+    private final List<VectorIconDrawable> normalToolIcons = new ArrayList<>();
+    private final List<GradientDrawable> toolButtonBgs = new ArrayList<>();
+    private final List<View> barDividers = new ArrayList<>();
     private StrokedLyricsTextView prevCueView;
     private StrokedLyricsTextView primaryView;
     private StrokedLyricsTextView translationView;
@@ -385,7 +457,7 @@ public final class FloatingLyricsService extends Service {
     private boolean locked;
     private boolean toolbarExpanded = true;
     private int fontSizeSp = 20;
-    private int paletteIndex = 0;
+    private String themeId = DEFAULT_THEME;
     private String compactContext = "next";
 
     private String currentWorkId;
@@ -447,7 +519,7 @@ public final class FloatingLyricsService extends Service {
         SharedPreferences p = prefs(this);
         locked = p.getBoolean(KEY_LOCKED, false);
         fontSizeSp = Math.max(14, Math.min(32, p.getInt(KEY_FONT_SIZE, 20)));
-        paletteIndex = Math.max(0, Math.min(PALETTE_PRIMARY.length - 1, p.getInt(KEY_PALETTE, 0)));
+        themeId = normalizeThemeId(p.getString(KEY_THEME, DEFAULT_THEME));
         compactContext = "prev".equals(p.getString(KEY_COMPACT_CONTEXT, "next")) ? "prev" : "next";
 
         if (!ensureForegroundNotification()) {
@@ -562,6 +634,9 @@ public final class FloatingLyricsService extends Service {
         nextCueView = null;
         contextBtn = null;
         contextIcon = null;
+        normalToolIcons.clear();
+        toolButtonBgs.clear();
+        barDividers.clear();
         synchronized (lanLock) {
             if (cachedLanClient != null) cachedLanClient.close();
             cachedLanClient = null;
@@ -682,12 +757,17 @@ public final class FloatingLyricsService extends Service {
                 HorizontalScrollView.LayoutParams.WRAP_CONTENT
         ));
 
+        normalToolIcons.clear();
+        toolButtonBgs.clear();
+        barDividers.clear();
+        ThemePalette initPalette = paletteForTheme(themeId);
+
         controlsRow.addView(makeToolButton(VectorIconDrawable.ICON_PREV_TRACK, "上一首", v -> {
             if (mediaController != null) mediaController.seekToPreviousMediaItem();
             scheduleToolbarAutoHide();
         }));
 
-        playPauseIcon = new VectorIconDrawable(this, VectorIconDrawable.ICON_PLAY, PALETTE_ACCENT[paletteIndex]);
+        playPauseIcon = new VectorIconDrawable(this, VectorIconDrawable.ICON_PLAY, initPalette.accent);
         playPauseBtn = makeToolButton(playPauseIcon, "播放", v -> {
             if (mediaController != null) {
                 if (mediaController.isPlaying()) {
@@ -726,7 +806,7 @@ public final class FloatingLyricsService extends Service {
         contextIcon = new VectorIconDrawable(
                 this,
                 prevModeInit ? VectorIconDrawable.ICON_CONTEXT_PREV : VectorIconDrawable.ICON_CONTEXT_NEXT,
-                prevModeInit ? PALETTE_ACCENT[paletteIndex] : 0xFFF5ECF1
+                prevModeInit ? initPalette.accent : initPalette.iconNormal
         );
         contextBtn = makeToolButton(
                 contextIcon,
@@ -817,10 +897,14 @@ public final class FloatingLyricsService extends Service {
     }
 
     private ImageButton makeToolButton(int iconType, String description, View.OnClickListener listener) {
-        return makeToolButton(new VectorIconDrawable(this, iconType, 0xFFF5ECF1), description, listener);
+        ThemePalette palette = paletteForTheme(themeId);
+        VectorIconDrawable icon = new VectorIconDrawable(this, iconType, palette.iconNormal);
+        normalToolIcons.add(icon);
+        return makeToolButton(icon, description, listener);
     }
 
     private ImageButton makeToolButton(VectorIconDrawable drawable, String description, View.OnClickListener listener) {
+        ThemePalette palette = paletteForTheme(themeId);
         ImageButton btn = new ImageButton(this);
         btn.setContentDescription(description);
         btn.setScaleType(ImageView.ScaleType.CENTER);
@@ -828,7 +912,8 @@ public final class FloatingLyricsService extends Service {
         btn.setPadding(0, 0, 0, 0);
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(0x1EFFFFFF);
+        bg.setColor(palette.btnBg);
+        toolButtonBgs.add(bg);
         btn.setBackground(bg);
         btn.setOnClickListener(listener);
 
@@ -840,8 +925,10 @@ public final class FloatingLyricsService extends Service {
     }
 
     private View makeBarDivider() {
+        ThemePalette palette = paletteForTheme(themeId);
         View divider = new View(this);
-        divider.setBackgroundColor(0x2EFFFFFF);
+        divider.setBackgroundColor(palette.divider);
+        barDividers.add(divider);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(1), dp(15));
         lp.leftMargin = dp(4);
         lp.rightMargin = dp(4);
@@ -975,8 +1062,9 @@ public final class FloatingLyricsService extends Service {
                 panelBackground.setColor(Color.TRANSPARENT);
                 panelBackground.setStroke(0, Color.TRANSPARENT);
             } else {
-                panelBackground.setColor(0xBA16111B);
-                panelBackground.setStroke(dp(1), 0x38FFFFFF);
+                ThemePalette palette = paletteForTheme(themeId);
+                panelBackground.setColor(palette.panelBg);
+                panelBackground.setStroke(dp(1), palette.panelBorder);
             }
         }
         if (controlsContainer != null) {
@@ -1031,12 +1119,19 @@ public final class FloatingLyricsService extends Service {
         applyVisualStyle();
     }
 
+    private void applyTheme(String nextThemeId) {
+        if (destroyed) return;
+        this.themeId = normalizeThemeId(nextThemeId);
+        applyVisualStyle();
+    }
+
     private void applyCompactContext(String mode) {
         compactContext = "prev".equals(mode) ? "prev" : "next";
         boolean isPrev = "prev".equals(compactContext);
+        ThemePalette palette = paletteForTheme(themeId);
         if (contextIcon != null) {
             contextIcon.setIconType(isPrev ? VectorIconDrawable.ICON_CONTEXT_PREV : VectorIconDrawable.ICON_CONTEXT_NEXT);
-            contextIcon.setColor(isPrev ? PALETTE_ACCENT[paletteIndex] : 0xFFF5ECF1);
+            contextIcon.setColor(isPrev ? palette.accent : palette.iconNormal);
         }
         if (contextBtn != null) {
             contextBtn.setContentDescription(isPrev ? "切换为当前句与下一句" : "切换为上一句与当前句");
@@ -1046,34 +1141,51 @@ public final class FloatingLyricsService extends Service {
     }
 
     private void applyVisualStyle() {
-        int primaryColor = PALETTE_PRIMARY[paletteIndex];
-        int secondaryColor = PALETTE_SECONDARY[paletteIndex];
-        int accentColor = PALETTE_ACCENT[paletteIndex];
+        ThemePalette palette = paletteForTheme(themeId);
         float strokeWidth = dpF(3.0f);
 
+        if (panelBackground != null && !locked) {
+            panelBackground.setColor(palette.panelBg);
+            panelBackground.setStroke(dp(1), palette.panelBorder);
+        }
+        for (VectorIconDrawable icon : normalToolIcons) {
+            icon.setColor(palette.iconNormal);
+        }
+        for (GradientDrawable bg : toolButtonBgs) {
+            bg.setColor(palette.btnBg);
+        }
+        for (View divider : barDividers) {
+            divider.setBackgroundColor(palette.divider);
+        }
         if (prevCueView != null) {
             prevCueView.setTextSize(Math.max(11f, fontSizeSp * 0.80f));
-            prevCueView.setStrokeStyle(strokeWidth * 0.88f, STROKE_DARK, 0xFFD8CED5, GLOW_SHADOW);
+            prevCueView.setStrokeStyle(strokeWidth * 0.88f, palette.stroke, palette.context, palette.shadow);
         }
         if (primaryView != null) {
             primaryView.setTextSize(fontSizeSp);
-            primaryView.setStrokeStyle(strokeWidth, STROKE_DARK, primaryColor, GLOW_SHADOW);
+            primaryView.setStrokeStyle(strokeWidth, palette.stroke, palette.primary, palette.shadow);
         }
         if (translationView != null) {
             translationView.setTextSize(Math.max(11f, fontSizeSp * 0.78f));
-            translationView.setStrokeStyle(strokeWidth * 0.88f, STROKE_DARK, secondaryColor, GLOW_SHADOW);
+            translationView.setStrokeStyle(strokeWidth * 0.88f, palette.stroke, palette.secondary, palette.shadow);
         }
         if (nextCueView != null) {
             nextCueView.setTextSize(Math.max(11f, fontSizeSp * 0.80f));
-            nextCueView.setStrokeStyle(strokeWidth * 0.88f, STROKE_DARK, 0xFFD8CED5, GLOW_SHADOW);
+            nextCueView.setStrokeStyle(strokeWidth * 0.88f, palette.stroke, palette.context, palette.shadow);
         }
         if (playPauseIcon != null) {
-            playPauseIcon.setColor(accentColor);
+            playPauseIcon.setColor(palette.accent);
             if (playPauseBtn != null) playPauseBtn.invalidate();
         }
         if (contextIcon != null) {
-            contextIcon.setColor("prev".equals(compactContext) ? accentColor : 0xFFF5ECF1);
+            contextIcon.setColor("prev".equals(compactContext) ? palette.accent : palette.iconNormal);
             if (contextBtn != null) contextBtn.invalidate();
+        }
+        if (controlsContainer != null) {
+            controlsContainer.invalidate();
+        }
+        if (rootView != null) {
+            rootView.invalidate();
         }
     }
 
@@ -1505,9 +1617,9 @@ public final class FloatingLyricsService extends Service {
 
     private static final class StrokedLyricsTextView extends AppCompatTextView {
         private float strokeWidthPx;
-        private int strokeColor = STROKE_DARK;
-        private int fillColor = Color.WHITE;
-        private int glowColor = GLOW_SHADOW;
+        private int strokeColor = THEME_DARK_PINK.stroke;
+        private int fillColor = THEME_DARK_PINK.primary;
+        private int glowColor = THEME_DARK_PINK.shadow;
         private boolean suppressInvalidate;
 
         StrokedLyricsTextView(Context context) {
