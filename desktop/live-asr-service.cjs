@@ -21,6 +21,7 @@ const {
   clearCacheDir,
 } = require('./live-asr-cache.cjs');
 const { LiveAsrManager } = require('./live-asr-manager.cjs');
+const { LiveAsrTranslatorManager } = require('./live-asr-translator.cjs');
 const { LiveAsrScheduler } = require('./live-asr-scheduler.cjs');
 
 const ILLEGAL_FILENAME_RE = /[<>:"/\\|?*\x00-\x1f]/g;
@@ -91,6 +92,8 @@ class LiveAsrService {
     logError = () => {},
     onUpdate = () => {},
     backend = null,
+    translatorBackend = null,
+    translateFetch,
     execFileImpl = execFile,
     extractZip,
     idleUnloadUnitMs,
@@ -140,8 +143,33 @@ class LiveAsrService {
     });
     this.manager.setIdleUnloadMinutes(this._settings.idleUnloadMinutes);
 
+    this.translator = new LiveAsrTranslatorManager({
+      getExecutablePath: async () => {
+        const info = await this.manager.inspectTranslateRuntime();
+        return info.ready ? info.executablePath : null;
+      },
+      backend: translatorBackend,
+      fetchImpl: typeof translateFetch === 'function' ? translateFetch : (typeof fetch === 'function' ? fetch : globalThis.fetch),
+      idleUnloadUnitMs,
+      logError,
+      onStateChange: info => {
+        if (info.event === 'translator-crash' || info.event === 'translator-error' || info.event === 'translator-unloaded') {
+          this.getStatus()
+            .then(status => this._emitUpdate({ type: 'status', status, error: info.error || '' }))
+            .catch(() => {});
+        }
+      },
+    });
+    this.translator.setIdleUnloadMinutes(this._settings.idleUnloadMinutes);
+
     this.scheduler = new LiveAsrScheduler({
       manager: this.manager,
+      translator: this.translator,
+      canTranslate: async settings => this._isTranslateEngineReady(settings),
+      getTranslateModelPath: async modelId => {
+        const inspected = await this.manager.inspectTranslateModel(modelId);
+        return inspected.modelFilePath || '';
+      },
       getSettings: () => this.getCurrentSettings(),
       getStorageDir: () => this.getStoragePaths().baseDir,
       getAudioDurationMs: durationResolver,
@@ -153,6 +181,22 @@ class LiveAsrService {
     });
   }
 
+  async _isTranslateEngineReady(settings) {
+    if (!settings?.translateEnabled) return false;
+    if (settings.translateProvider === 'openai-compat') {
+      return Boolean(settings.translateApiBaseUrl && settings.translateApiModel);
+    }
+    if (this.translator.injectedBackend) {
+      return !this.translator.circuitOpen;
+    }
+    if (this.translator.circuitOpen) return false;
+    const [rt, model] = await Promise.all([
+      this.manager.inspectTranslateRuntime(),
+      this.manager.inspectTranslateModel(settings.translateModelId),
+    ]);
+    return Boolean(rt.ready && model.ready);
+  }
+
   getCurrentSettings() {
     if (this._externalGetSettings) {
       try {
@@ -160,6 +204,7 @@ class LiveAsrService {
         if (latest && typeof latest === 'object') {
           this._settings = sanitizeLiveAsrSettings(latest, this._settings);
           this.manager.setIdleUnloadMinutes(this._settings.idleUnloadMinutes);
+          this.translator.setIdleUnloadMinutes(this._settings.idleUnloadMinutes);
           if (this._settings.customStorageDir !== this.manager.customStorageDir) {
             try { this.manager.setCustomStorageDir(this._settings.customStorageDir); } catch { /* ignore invalid external value */ }
           }
@@ -183,18 +228,35 @@ class LiveAsrService {
   async getStatus() {
     const settings = this.getCurrentSettings();
     const paths = this.getStoragePaths();
-    const [runtime, models, cacheStats] = await Promise.all([
+    const [runtime, models, translateRuntime, translateModels, cacheStats] = await Promise.all([
       this.manager.inspectRuntime(),
       this.manager.inspectAllModels(),
+      this.manager.inspectTranslateRuntime(),
+      this.manager.inspectAllTranslateModels(),
       getCacheDirStats(paths.baseDir).catch(() => ({ count: 0, totalBytes: 0 })),
     ]);
 
     const sidecar = this.manager.getSidecarSnapshot();
+    const translatorStateObj = this.translator.getState();
     const activeModel = models.find(item => item.id === settings.modelId) || null;
+    const activeTranslateModel = translateModels.find(item => item.id === settings.translateModelId) || null;
+
     const runtimeReady = Boolean(runtime.ready || this.manager.injectedBackend);
     const modelReady = Boolean(activeModel?.ready || this.manager.injectedBackend);
     const available = Boolean(settings.enabled && runtimeReady && modelReady && sidecar.sidecarState !== 'circuit-open');
+
+    const translateRuntimeReady = Boolean(translateRuntime.ready || this.translator.injectedBackend);
+    const translateModelReady = Boolean(activeTranslateModel?.ready || this.translator.injectedBackend);
+    const translateAvailable = Boolean(
+      settings.enabled
+      && settings.translateEnabled
+      && (settings.translateProvider === 'openai-compat'
+        ? Boolean(settings.translateApiBaseUrl && settings.translateApiModel)
+        : (translateRuntimeReady && translateModelReady && translatorStateObj.translatorState !== 'circuit-open'))
+    );
+
     const hardware = this.manager.hardware;
+    const recommendation = hardware?.recommendation || null;
 
     return {
       available,
@@ -236,6 +298,41 @@ class LiveAsrService {
         missingFiles: model.missingFiles,
         active: model.id === settings.modelId,
       })),
+      translateRuntimeReady,
+      translateModelReady,
+      translateAvailable,
+      translateRuntime: {
+        ready: translateRuntimeReady,
+        version: translateRuntime.version,
+        variant: translateRuntime.variant,
+        backend: translateRuntime.backend,
+        cuda: translateRuntime.cuda,
+        missingFiles: translateRuntime.missingFiles,
+        error: translateRuntime.error,
+      },
+      translateModels: translateModels.map(model => ({
+        id: model.id,
+        name: model.name,
+        description: model.description,
+        backend: model.backend,
+        promptStyle: model.promptStyle,
+        repo: model.repo,
+        license: model.license,
+        fileName: model.fileName,
+        recommendedVramMb: model.recommendedVramMb,
+        minVramMb: model.minVramMb,
+        approxSizeMb: model.approxSizeMb,
+        recommended: model.recommended,
+        defaultTag: model.defaultTag,
+        ready: model.ready,
+        sizeBytes: model.sizeBytes,
+        missingFiles: model.missingFiles,
+        active: model.id === settings.translateModelId,
+      })),
+      translatorState: translatorStateObj.translatorState,
+      loadedTranslateModelId: translatorStateObj.loadedTranslateModelId,
+      translatorFallbackNotice: translatorStateObj.fallbackNotice,
+      translatorError: translatorStateObj.error,
       sidecarState: sidecar.sidecarState,
       loadedModelId: sidecar.loadedModelId,
       activeDevice: sidecar.activeDevice,
@@ -243,6 +340,7 @@ class LiveAsrService {
       fallbackNotice: sidecar.fallbackNotice,
       hardware,
       hardwareSummary: hardware ? hardware.summary : '',
+      recommendation,
       download: this.manager.getDownloadState(),
       storage: {
         baseDir: paths.baseDir,
@@ -258,7 +356,7 @@ class LiveAsrService {
     };
   }
 
-  // 供局域网接口直接返回的脱敏状态（不包含本机任何文件路径）。
+  // 供局域网接口直接返回的脱敏状态（严禁包含任何本机路径、API Key 或 API URL）。
   async getLanStatus() {
     const status = await this.getStatus();
     return {
@@ -270,6 +368,10 @@ class LiveAsrService {
       modelId: status.modelId,
       sidecarState: status.sidecarState,
       hardwareSummary: status.hardwareSummary,
+      translateEnabled: Boolean(status.settings.translateEnabled),
+      translateAvailable: Boolean(status.translateAvailable && status.allowLanClients),
+      translateModelId: status.settings.translateProvider === 'local' ? status.settings.translateModelId : 'openai-compat',
+      translatorState: status.translatorState,
       error: status.error,
     };
   }
@@ -279,6 +381,25 @@ class LiveAsrService {
     const status = await this.getStatus();
     this._emitUpdate({ type: 'status', status });
     return hardware;
+  }
+
+  async applyRecommendedSettings({ enableTranslate } = {}) {
+    const hardware = this.manager.hardware || await this.manager.probeHardware();
+    const recommendation = hardware.recommendation;
+    const patch = {
+      ...recommendation.recommendedPatch,
+    };
+    if (typeof enableTranslate === 'boolean') {
+      patch.translateEnabled = enableTranslate;
+    }
+    const status = await this.updateSettings(patch);
+    return {
+      applied: true,
+      patch,
+      recommendation,
+      settings: status.settings,
+      status,
+    };
   }
 
   async updateSettings(nextSettings) {
@@ -292,6 +413,7 @@ class LiveAsrService {
 
     this._settings = sanitized;
     this.manager.setIdleUnloadMinutes(sanitized.idleUnloadMinutes);
+    this.translator.setIdleUnloadMinutes(sanitized.idleUnloadMinutes);
 
     if (!sanitized.enabled && prev.enabled) {
       await this.scheduler.stopAll();
@@ -302,9 +424,26 @@ class LiveAsrService {
     if (sanitized.customStorageDir !== prev.customStorageDir) {
       await this.scheduler.resetAllCaches();
       await this.manager.shutdown();
-    } else if (sanitized.modelId !== prev.modelId || sanitized.device !== prev.device) {
-      this.manager.resetCircuit();
-      await this.scheduler.stopAll();
+      await this.translator.shutdown();
+    } else {
+      if (sanitized.modelId !== prev.modelId || sanitized.device !== prev.device) {
+        this.manager.resetCircuit();
+        await this.scheduler.stopAll();
+      }
+      if (!sanitized.translateEnabled && prev.translateEnabled) {
+        await this.scheduler.stopTranslation();
+      } else if (
+        sanitized.translateModelId !== prev.translateModelId
+        || sanitized.translateProvider !== prev.translateProvider
+        || sanitized.device !== prev.device
+      ) {
+        this.translator.resetCircuit();
+        await this.scheduler.stopTranslation();
+        await this.translator.unload();
+      }
+      if (sanitized.enabled && sanitized.translateEnabled) {
+        this.scheduler.kickTranslation();
+      }
     }
 
     const status = await this.getStatus();
@@ -317,8 +456,7 @@ class LiveAsrService {
     const clientId = typeof req.clientId === 'string' && req.clientId.trim() ? req.clientId.trim() : 'desktop';
 
     if (req.enabled === false) {
-      const result = await this.scheduler.focusTrack({ ...req, clientId, enabled: false });
-      return result;
+      return this.scheduler.focusTrack({ ...req, clientId, enabled: false });
     }
 
     if (!settings.enabled) {
@@ -369,7 +507,7 @@ class LiveAsrService {
       channelMode,
     });
 
-    // 若磁盘已有完整缓存，即使当前运行时/模型未部署也直接秒开返回！
+    // 若磁盘已有完整缓存，即使当前 ASR 运行时未部署也可直接返回并支持补翻！
     if (!entry.complete && !this.manager.injectedBackend) {
       const [runtime, model] = await Promise.all([
         this.manager.inspectRuntime(),
@@ -444,7 +582,9 @@ class LiveAsrService {
     const id = typeof clientId === 'string' && clientId.trim() ? clientId.trim() : 'desktop';
     const result = await this.scheduler.stopClient(id);
     if (unload && result.activeClients === 0) {
+      await this.scheduler.stopTranslation();
       await this.manager.unload();
+      await this.translator.unload();
     }
     const status = await this.getStatus();
     this._emitUpdate({ type: 'status', status });
@@ -454,12 +594,21 @@ class LiveAsrService {
   async unloadModel() {
     await this.scheduler.stopAll();
     await this.manager.unload();
+    await this.translator.unload();
     const status = await this.getStatus();
     this._emitUpdate({ type: 'status', status });
     return status;
   }
 
-  async exportSrt({ audioPath, workDir, trackName, targetPath, cacheParams = {}, includeTranslation = true } = {}) {
+  async unloadTranslateModel() {
+    await this.scheduler.stopTranslation();
+    await this.translator.unload();
+    const status = await this.getStatus();
+    this._emitUpdate({ type: 'status', status });
+    return status;
+  }
+
+  async exportSrt({ audioPath, workDir, trackName, targetPath, cacheParams = {}, displayMode, includeTranslation } = {}) {
     const settings = this.getCurrentSettings();
     const modelId = cacheParams.modelId || settings.modelId;
     const channelMode = cacheParams.channelMode || settings.channelMode;
@@ -509,7 +658,9 @@ class LiveAsrService {
     plainPath(path.dirname(finalPath));
     plainPath(finalPath);
 
-    const srtContent = formatSrt(entry.cues, { includeTranslation });
+    const effectiveDisplayMode = displayMode
+      || (includeTranslation === false ? 'original' : settings.subtitleDisplayMode || 'bilingual');
+    const srtContent = formatSrt(entry.cues, { displayMode: effectiveDisplayMode });
     if (!srtContent) {
       throw new Error('当前音轨尚无有效字幕文本可供导出。');
     }
@@ -584,11 +735,85 @@ class LiveAsrService {
     return status;
   }
 
+  async downloadTranslateRuntime(options = {}) {
+    await this.manager.downloadTranslateRuntime({
+      ...options,
+      beforeSwap: async () => {
+        await this.scheduler.stopTranslation();
+        await this.translator.shutdown();
+      },
+    });
+    this.translator.resetCircuit();
+    if (this.getCurrentSettings().translateEnabled) this.scheduler.kickTranslation();
+    const status = await this.getStatus();
+    this._emitUpdate({ type: 'status', status });
+    return status;
+  }
+
+  async importTranslateRuntime(dirPath) {
+    await this.manager.importTranslateRuntime(dirPath, {
+      beforeSwap: async () => {
+        await this.scheduler.stopTranslation();
+        await this.translator.shutdown();
+      },
+    });
+    this.translator.resetCircuit();
+    if (this.getCurrentSettings().translateEnabled) this.scheduler.kickTranslation();
+    const status = await this.getStatus();
+    this._emitUpdate({ type: 'status', status });
+    return status;
+  }
+
+  async downloadTranslateModel(modelId, options = {}) {
+    const settings = this.getCurrentSettings();
+    const source = options.source || settings.modelSource;
+    await this.manager.downloadTranslateModel(modelId, { ...options, source });
+    if (settings.translateEnabled && settings.translateModelId === modelId) {
+      this.scheduler.kickTranslation();
+    }
+    const status = await this.getStatus();
+    this._emitUpdate({ type: 'status', status });
+    return status;
+  }
+
+  async importTranslateModel(modelId, sourcePath) {
+    await this.manager.importTranslateModel(modelId, sourcePath, {
+      beforeSwap: async () => {
+        if (this.translator.loadedTranslateModelId === modelId) {
+          await this.scheduler.stopTranslation();
+          await this.translator.unload();
+        }
+      },
+    });
+    const settings = this.getCurrentSettings();
+    if (settings.translateEnabled && settings.translateModelId === modelId) {
+      this.scheduler.kickTranslation();
+    }
+    const status = await this.getStatus();
+    this._emitUpdate({ type: 'status', status });
+    return status;
+  }
+
+  async deleteTranslateModel(modelId) {
+    await this.manager.deleteTranslateModel(modelId, {
+      beforeDelete: async () => {
+        if (this.translator.loadedTranslateModelId === modelId) {
+          await this.scheduler.stopTranslation();
+          await this.translator.unload();
+        }
+      },
+    });
+    const status = await this.getStatus();
+    this._emitUpdate({ type: 'status', status });
+    return status;
+  }
+
   async dispose() {
     if (this.disposed) return;
     this.disposed = true;
     await this.scheduler.dispose();
     await this.manager.shutdown();
+    await this.translator.shutdown();
   }
 }
 

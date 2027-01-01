@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { AudioLines, Captions, LoaderCircle, LocateFixed, RotateCw, X } from 'lucide-react';
-import type { CoveredRange, LanLiveSubtitleStatus, MobileSubtitleOption, SubtitleContentResponse } from './api';
+import { AudioLines, Captions, Languages, LoaderCircle, LocateFixed, RotateCw, X } from 'lucide-react';
+import type { CoveredRange, LanLiveSubtitleStatus, LiveSubtitleDisplayMode, MobileSubtitleOption, SubtitleContentResponse } from './api';
 
 export type LiveSubtitlePhase =
   | 'idle'
@@ -25,6 +25,10 @@ export interface LiveSubtitleViewState {
   durationMs: number;
   bufferedUntilMs: number;
   message: string;
+  displayMode: LiveSubtitleDisplayMode;
+  hasTranslations: boolean;
+  hostTranslateActive: boolean;
+  onCycleDisplayMode: () => void;
   onToggleMobileEnabled: () => void;
   onTriggerLive: () => void;
 }
@@ -71,6 +75,8 @@ export default function SubtitleView({
 
   const cues = content?.cues ?? [];
   const timed = Boolean(content?.timed);
+  const isLiveSelected = Boolean(liveState?.lanEligible && liveState.isLiveSelected);
+  const liveDisplayMode: LiveSubtitleDisplayMode = isLiveSelected ? (liveState?.displayMode ?? 'bilingual') : 'bilingual';
 
   const cueKeys = useMemo(() => {
     const seen = new Map<string, number>();
@@ -144,7 +150,7 @@ export default function SubtitleView({
     anchorRef.current = null;
   };
 
-  // Preserve manual reading position when sparse historical cues are inserted above viewport.
+  // Preserve manual reading position when sparse cues or async translations update line heights above viewport.
   useLayoutEffect(() => {
     if (!userScrollingRef.current || !anchorRef.current) return;
     const container = scrollRef.current;
@@ -159,7 +165,7 @@ export default function SubtitleView({
       container.scrollTop = Math.max(0, container.scrollTop + delta);
     }
     anchorRef.current = { key: anchorRef.current.key, offsetTop: el.offsetTop };
-  }, [cueKeys]);
+  }, [cueKeys, liveDisplayMode]);
 
   const scrollToCue = (index: number, smooth: boolean) => {
     const container = scrollRef.current;
@@ -221,9 +227,16 @@ export default function SubtitleView({
   const matchedSubtitles = subtitles.filter(item => item.matched);
   const otherSubtitles = subtitles.filter(item => !item.matched);
 
-  const isLiveSelected = Boolean(liveState?.lanEligible && liveState.isLiveSelected);
   const livePhase = liveState?.phase ?? 'idle';
   const liveActive = livePhase === 'checking' || livePhase === 'buffering' || livePhase === 'running';
+  const showDisplayModeToggle = Boolean(
+    isLiveSelected && liveState && (liveState.hasTranslations || liveState.hostTranslateActive),
+  );
+  const displayModeLabel = liveDisplayMode === 'bilingual'
+    ? '当前：双语对照，点击切换为仅译文'
+    : liveDisplayMode === 'translated'
+      ? '当前：仅显示译文，点击切换为仅原文'
+      : '当前：仅显示原文，点击切换为双语对照';
   const liveToneClass = !liveState?.mobileEnabled
     ? ''
     : livePhase === 'error'
@@ -306,6 +319,18 @@ export default function SubtitleView({
           )}
         </div>
         <div className="subtitle-header-actions">
+          {showDisplayModeToggle && liveState && (
+            <button
+              type="button"
+              className={`subtitle-icon-btn subtitle-lang-btn is-mode-${liveDisplayMode}`}
+              aria-label={displayModeLabel}
+              title={displayModeLabel}
+              onClick={liveState.onCycleDisplayMode}
+            >
+              <Languages size={15} />
+              <span className="subtitle-lang-pip" aria-hidden="true" />
+            </button>
+          )}
           {liveState?.lanEligible && (
             <>
               <button
@@ -463,6 +488,12 @@ export default function SubtitleView({
               const isActive = index === activeIndex;
               const clickable = timed && cue.startMs >= 0;
               const itemKey = cueKeys[index];
+              const translated = cue.translatedText?.trim() || '';
+              const hasDistinctTranslation = Boolean(translated) && translated !== cue.text.trim();
+              const primaryText = isLiveSelected && liveDisplayMode === 'translated' && translated
+                ? translated
+                : cue.text;
+              const showTranslationLine = (!isLiveSelected || liveDisplayMode === 'bilingual') && hasDistinctTranslation;
               if (clickable) {
                 return (
                   <button
@@ -481,9 +512,9 @@ export default function SubtitleView({
                       onSeek(cue.startMs);
                     }}
                   >
-                    <span>{cue.text}</span>
-                    {cue.translatedText && cue.translatedText !== cue.text && (
-                      <span className="subtitle-line-translation">{cue.translatedText}</span>
+                    <span className="subtitle-line-primary">{primaryText}</span>
+                    {showTranslationLine && (
+                      <span className="subtitle-line-translation">{translated}</span>
                     )}
                   </button>
                 );
@@ -494,7 +525,10 @@ export default function SubtitleView({
                   ref={element => { cueRefs.current[index] = element; }}
                   className="subtitle-line"
                 >
-                  {cue.text}
+                  <span className="subtitle-line-primary">{primaryText}</span>
+                  {showTranslationLine && (
+                    <span className="subtitle-line-translation">{translated}</span>
+                  )}
                 </div>
               );
             })}

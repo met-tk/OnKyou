@@ -62,6 +62,8 @@ function sanitizeLogText(value, maxLen = 180) {
   const cleaned = String(value ?? '')
     .replace(/[\x00-\x1f\x7f]/g, ' ')
     .replace(/Bearer\s+[A-Za-z0-9_.-]+/gi, 'Bearer ***')
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}\b/g, 'sk-***')
+    .replace(/(api[_-]?key\s*[:=]\s*)\S+/gi, '$1***')
     .replace(/(['"])(?:[A-Za-z]:[\\/]|\\\\|\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/)[^'"]*\1/g, '<path>')
     .replace(/(?:[A-Za-z]:[\\/]|\\\\[^\s"'<>|:*?]+[\\/])[^\r\n"'<>|:*?]+/g, '<path>')
     .replace(/\/(?:Users|home|var|tmp|opt|etc|mnt|Volumes)\/[^\s"'<>]+/g, '<path>')
@@ -660,6 +662,9 @@ class LanServer {
       allowLanClients: raw ? raw.allowLanClients !== false : false,
       modelId: typeof raw?.modelId === 'string' ? raw.modelId : '',
       channelMode: typeof raw?.channelMode === 'string' && LIVE_ASR_CHANNEL_MODES.has(raw.channelMode) ? raw.channelMode : 'dual-merge',
+      translateEnabled: Boolean(raw?.translateEnabled),
+      translateProvider: raw?.translateProvider === 'openai-compat' ? 'openai-compat' : 'local',
+      translateModelId: typeof raw?.translateModelId === 'string' ? raw.translateModelId : '',
     };
   }
 
@@ -702,6 +707,10 @@ class LanServer {
     let sidecarState = 'stopped';
     let hardwareSummary = '';
     let errorText = '';
+    let translateEnabled = Boolean(hostSettings.translateEnabled);
+    let translateAvailable = false;
+    let translateModelId = hostSettings.translateModelId || '';
+    let translatorState = 'stopped';
     if (this.liveAsr && (typeof this.liveAsr.getLanStatus === 'function' || typeof this.liveAsr.getStatus === 'function')) {
       try {
         const raw = typeof this.liveAsr.getLanStatus === 'function'
@@ -719,6 +728,18 @@ class LanServer {
           : (typeof raw?.hardware?.summary === 'string' ? raw.hardware.summary : '');
         hardwareSummary = rawHw ? sanitizeLogText(rawHw, 160) : '';
         errorText = typeof raw?.error === 'string' && raw.error ? sanitizeLogText(raw.error, 180) : '';
+        if (typeof raw?.translateEnabled === 'boolean') translateEnabled = raw.translateEnabled;
+        if (typeof raw?.translateModelId === 'string' && raw.translateModelId) translateModelId = raw.translateModelId;
+        if (typeof raw?.translatorState === 'string' && raw.translatorState) translatorState = raw.translatorState;
+        const rawTranslateReady = Boolean(
+          raw?.translateAvailable
+          ?? (translateEnabled && (
+            hostSettings.translateProvider === 'openai-compat'
+              ? Boolean(raw?.translateModelReady ?? raw?.translateAvailable)
+              : Boolean(raw?.translateRuntimeReady && raw?.translateModelReady)
+          )),
+        );
+        translateAvailable = Boolean(this.liveAsr && enabled && allowLanClients && translateEnabled && rawTranslateReady);
       } catch (err) {
         errorText = sanitizeLogText(err?.message || '无法读取实时字幕状态。', 180);
       }
@@ -738,6 +759,10 @@ class LanServer {
       modelId,
       sidecarState,
       hardwareSummary,
+      translateAvailable,
+      translateEnabled,
+      translateModelId,
+      translatorState,
       error: errorText,
       ...(reason ? { reason } : {}),
     });

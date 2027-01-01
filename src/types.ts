@@ -107,6 +107,11 @@ export type LiveAsrModelSource = 'huggingface' | 'hf-mirror';
 export type LiveAsrDevice = 'auto' | 'cuda' | 'cpu';
 export type LiveAsrChannelMode = 'dual-merge' | 'mono' | 'left' | 'right';
 export type LiveAsrPreloadMode = 'full-track' | 'lookahead';
+export type LiveSubtitleDisplayMode = 'bilingual' | 'translated' | 'original';
+export type LiveAsrTranslateProvider = 'local' | 'openai-compat';
+export type LiveAsrHardwareTier = 'high-vram' | 'mid-vram' | 'low-vram' | 'cpu';
+export type LiveAsrCoexistenceMode = 'coexist' | 'asr-only' | 'cpu';
+export type LiveAsrOpenFolderTarget = 'root' | 'runtime' | 'models' | 'cache' | 'translate-runtime' | 'translate-models';
 
 export interface LiveAsrSettings {
   enabled: boolean;
@@ -123,6 +128,32 @@ export interface LiveAsrSettings {
   noSpeechThreshold: number;
   idleUnloadMinutes: number;
   customStorageDir: string;
+  subtitleDisplayMode: LiveSubtitleDisplayMode;
+  translateEnabled: boolean;
+  translateProvider: LiveAsrTranslateProvider;
+  translateModelId: string;
+  translateApiBaseUrl: string;
+  translateApiKey: string;
+  translateApiModel: string;
+}
+
+export interface LiveAsrRecommendationPatch {
+  modelId: string;
+  device: LiveAsrDevice;
+  channelMode: LiveAsrChannelMode;
+  preloadMode: LiveAsrPreloadMode;
+  translateModelId: string;
+  translateProvider: LiveAsrTranslateProvider;
+  translateEnabled?: boolean;
+}
+
+export interface LiveAsrRecommendation {
+  tier: LiveAsrHardwareTier;
+  tierLabel: string;
+  summary: string;
+  estimatedVramMb: number;
+  coexistenceMode: LiveAsrCoexistenceMode;
+  recommendedPatch: LiveAsrRecommendationPatch;
 }
 
 export interface LiveAsrHardwareInfo {
@@ -134,6 +165,32 @@ export interface LiveAsrHardwareInfo {
   recommendedModelId: string;
   cudaSupported: boolean;
   summary: string;
+  totalRamMb?: number;
+  cpuCores?: number;
+  recommendation?: LiveAsrRecommendation | null;
+}
+
+export interface LiveAsrTranslateModelState {
+  id: string;
+  name: string;
+  description?: string;
+  family?: 'sakura' | 'hy-mt' | string;
+  repo?: string;
+  fileName?: string;
+  license?: string;
+  recommendedVramGb?: number;
+  recommendedVramMb?: number;
+  minVramMb?: number;
+  approxSizeMb?: number;
+  estimatedSizeBytes?: number;
+  sizeLabel?: string;
+  defaultTag?: string;
+  recommended?: boolean;
+  installed?: boolean;
+  ready?: boolean;
+  active?: boolean;
+  sizeBytes?: number;
+  missingFiles?: string[];
 }
 
 export interface LiveAsrModelState {
@@ -181,7 +238,7 @@ export interface LiveAsrRuntimeState {
 
 export interface LiveAsrDownloadState {
   active: boolean;
-  kind?: 'runtime' | 'model' | null;
+  kind?: 'runtime' | 'model' | 'translate-runtime' | 'translate-model' | null;
   targetId?: string | null;
   fileName?: string;
   fileIndex?: number;
@@ -200,6 +257,8 @@ export interface LiveAsrStorageInfo {
   runtimeDir?: string;
   modelsDir?: string;
   cacheDir?: string;
+  translateRuntimeDir?: string;
+  translateModelsDir?: string;
   isCustom?: boolean;
   customStorageDir?: string;
   cacheCount?: number;
@@ -219,6 +278,20 @@ export interface LiveAsrStatus {
   device?: LiveAsrDevice;
   channelMode?: LiveAsrChannelMode;
   preloadMode?: LiveAsrPreloadMode;
+  subtitleDisplayMode?: LiveSubtitleDisplayMode;
+  translateAvailable?: boolean;
+  translateEnabled?: boolean;
+  translateProvider?: LiveAsrTranslateProvider;
+  translateModelId?: string;
+  translateRuntimeReady?: boolean;
+  translateModelReady?: boolean;
+  translateRuntime?: LiveAsrRuntimeState;
+  translateModels?: LiveAsrTranslateModelState[];
+  translatorState?: 'stopped' | 'starting' | 'loading' | 'ready' | 'busy' | 'error' | 'circuit-open' | string;
+  loadedTranslateModelId?: string | null;
+  translatorFallbackNotice?: string;
+  translatorError?: string;
+  recommendation?: LiveAsrRecommendation | null;
   sidecarState: 'stopped' | 'starting' | 'idle' | 'loading' | 'running' | 'busy' | 'error' | 'circuit-open' | string;
   modelLoaded?: boolean;
   loadedModelId?: string | null;
@@ -250,7 +323,7 @@ export interface LiveAsrCue {
   endMs: number | null;
   text: string;
   channel?: string;
-  translatedText?: string;
+  translatedText?: string | null;
 }
 
 export interface LiveAsrFocusRequest {
@@ -313,6 +386,7 @@ export interface LiveAsrExportSrtRequest {
   trackPath: string;
   mode?: 'dialog' | 'work-dir';
   channelMode?: LiveAsrChannelMode;
+  displayMode?: LiveSubtitleDisplayMode;
 }
 
 export interface LiveAsrExportSrtResult {
@@ -325,9 +399,10 @@ export interface LiveAsrExportSrtResult {
 }
 
 export interface LiveAsrUpdateEvent {
-  type: 'status' | 'download' | 'track' | 'error' | string;
+  type: 'status' | 'download' | 'track' | 'translator' | 'error' | string;
   status?: LiveAsrStatus;
   sidecar?: Partial<Pick<LiveAsrStatus, 'sidecarState' | 'loadedModelId' | 'activeDevice' | 'activeComputeType' | 'fallbackNotice' | 'error' | 'busy'>>;
+  translator?: Partial<Pick<LiveAsrStatus, 'translatorState' | 'loadedTranslateModelId' | 'translatorFallbackNotice' | 'translatorError' | 'error'>> & { fallbackNotice?: string };
   download?: LiveAsrDownloadState | null;
   track?: Partial<LiveAsrTrackDelta> & { workId?: string; trackPath?: string; cacheKey?: string; trackKey?: string };
   delta?: LiveAsrTrackDelta;
@@ -384,7 +459,7 @@ export interface SubtitleCue {
   endMs: number | null;
   text: string;
   channel?: string;
-  translatedText?: string;
+  translatedText?: string | null;
 }
 export interface TrackSubtitleOption {
   path: string;
@@ -619,6 +694,7 @@ export interface LibraryAPI {
   getLiveAsrTrackDelta?(request: LiveAsrDeltaRequest): Promise<LiveAsrTrackDelta>;
   stopLiveAsrTrack?(options?: { unload?: boolean }): Promise<{ ok?: boolean } | LiveAsrStatus>;
   unloadLiveAsrModel?(): Promise<LiveAsrStatus | { ok?: boolean }>;
+  unloadLiveAsrTranslateModel?(): Promise<LiveAsrStatus | { ok?: boolean }>;
   exportLiveAsrSrt?(request: LiveAsrExportSrtRequest): Promise<LiveAsrExportSrtResult>;
   clearLiveAsrCache?(): Promise<{ cleared?: boolean; removedFiles?: number } | LiveAsrStatus>;
   downloadLiveAsrRuntime?(): Promise<LiveAsrStatus>;
@@ -627,8 +703,14 @@ export interface LibraryAPI {
   downloadLiveAsrModel?(modelId: string): Promise<LiveAsrStatus>;
   importLiveAsrModel?(modelId: string): Promise<LiveAsrStatus | null>;
   deleteLiveAsrModel?(modelId: string): Promise<LiveAsrStatus>;
+  downloadLiveAsrTranslateRuntime?(): Promise<LiveAsrStatus>;
+  importLiveAsrTranslateRuntime?(): Promise<LiveAsrStatus | null>;
+  downloadLiveAsrTranslateModel?(modelId: string): Promise<LiveAsrStatus>;
+  importLiveAsrTranslateModel?(modelId: string, options?: { pickDirectory?: boolean; mode?: 'file' | 'directory' }): Promise<LiveAsrStatus | null>;
+  deleteLiveAsrTranslateModel?(modelId: string): Promise<LiveAsrStatus>;
+  applyLiveAsrRecommendation?(options?: { enableTranslate?: boolean }): Promise<LiveAsrStatus | { settings?: LiveAsrSettings; status?: LiveAsrStatus; recommendation?: LiveAsrRecommendation }>;
   pickLiveAsrStorageDir?(): Promise<string | null>;
-  openLiveAsrFolder?(target?: 'root' | 'runtime' | 'models' | 'cache'): Promise<void>;
+  openLiveAsrFolder?(target?: LiveAsrOpenFolderTarget): Promise<void>;
   onLiveAsrUpdate?(callback: (event: LiveAsrUpdateEvent) => void): () => void;
 }
 declare global { interface Window { onkyou?: LibraryAPI } }

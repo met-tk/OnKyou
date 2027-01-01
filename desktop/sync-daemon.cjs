@@ -271,7 +271,7 @@ async function main() {
   });
 
   const handleCommand = async (method, params) => {
-    if (method === 'ping') return { pid: process.pid, startedAt, videoProfiles: true, liveAsr: true };
+    if (method === 'ping') return { pid: process.pid, startedAt, videoProfiles: true, liveAsr: true, liveAsrTranslate: true };
     await initPromise;
     if (method === 'getStatus') {
       return {
@@ -337,6 +337,17 @@ async function main() {
     }
     if (method === 'liveAsrImportModel') return liveAsr.importModel(params?.modelId, params?.dirPath);
     if (method === 'liveAsrDeleteModel') return liveAsr.deleteModel(typeof params === 'string' ? params : params?.modelId);
+    if (method === 'liveAsrDownloadTranslateRuntime') return liveAsr.downloadTranslateRuntime(params && typeof params === 'object' ? params : {});
+    if (method === 'liveAsrImportTranslateRuntime') return liveAsr.importTranslateRuntime(typeof params === 'string' ? params : params?.dirPath);
+    if (method === 'liveAsrDownloadTranslateModel') {
+      const modelId = typeof params === 'string' ? params : params?.modelId;
+      const opts = params && typeof params === 'object' && typeof params.source === 'string' ? { source: params.source } : {};
+      return liveAsr.downloadTranslateModel(modelId, opts);
+    }
+    if (method === 'liveAsrImportTranslateModel') return liveAsr.importTranslateModel(params?.modelId, params?.sourcePath || params?.dirPath);
+    if (method === 'liveAsrDeleteTranslateModel') return liveAsr.deleteTranslateModel(typeof params === 'string' ? params : params?.modelId);
+    if (method === 'liveAsrUnloadTranslateModel') return liveAsr.unloadTranslateModel();
+    if (method === 'liveAsrApplyRecommendation') return liveAsr.applyRecommendedSettings(params && typeof params === 'object' ? params : {});
     if (method === 'liveAsrNotifySettings') {
       await library.reloadFromDisk({ returnLibrary: false }).catch(() => {});
       lastFileSignature = await readFileSignature();
@@ -413,9 +424,29 @@ async function main() {
         reply({ ok: false, error: '控制令牌无效。' });
         return;
       }
-      if (['liveAsrImportRuntime', 'liveAsrImportModel', 'liveAsrDownloadRuntime', 'liveAsrDownloadModel'].includes(req.method)) {
+      if ([
+        'liveAsrImportRuntime',
+        'liveAsrImportModel',
+        'liveAsrDownloadRuntime',
+        'liveAsrDownloadModel',
+        'liveAsrDownloadTranslateRuntime',
+        'liveAsrImportTranslateRuntime',
+        'liveAsrDownloadTranslateModel',
+        'liveAsrImportTranslateModel',
+      ].includes(req.method)) {
         socket.setTimeout(0);
-      } else if (['liveAsrFocus', 'liveAsrProbe', 'liveAsrExportSrt', 'liveAsrUnload', 'liveAsrClearCache', 'liveAsrDeleteModel', 'start'].includes(req.method)) {
+      } else if ([
+        'liveAsrFocus',
+        'liveAsrProbe',
+        'liveAsrExportSrt',
+        'liveAsrUnload',
+        'liveAsrUnloadTranslateModel',
+        'liveAsrClearCache',
+        'liveAsrDeleteModel',
+        'liveAsrDeleteTranslateModel',
+        'liveAsrApplyRecommendation',
+        'start',
+      ].includes(req.method)) {
         socket.setTimeout(60_000);
       } else {
         socket.setTimeout(15_000);

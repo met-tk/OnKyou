@@ -191,7 +191,7 @@ class SyncDaemonClient {
     if (!meta) return false;
     const ping = await this._send(meta, 'ping', {}, 1500).catch(() => null);
     if (!ping) return false;
-    if (cancelled() || (ping.videoProfiles === true && ping.liveAsr === true)) return true;
+    if (cancelled() || (ping.videoProfiles === true && ping.liveAsr === true && ping.liveAsrTranslate === true)) return true;
     // Older portable builds can outlive the UI. Only replace the exact legacy
     // daemon authenticated by this data directory, never a process by PID.
     if (ping.pid !== meta.pid || !meta.startedAt || ping.startedAt !== meta.startedAt) return true;
@@ -379,6 +379,34 @@ class SyncDaemonClient {
 
   liveAsrDeleteModel(params = {}) {
     return this.request('liveAsrDeleteModel', params, 30000);
+  }
+
+  liveAsrDownloadTranslateRuntime(params = {}) {
+    return this.request('liveAsrDownloadTranslateRuntime', params, 0);
+  }
+
+  liveAsrImportTranslateRuntime(params = {}) {
+    return this.request('liveAsrImportTranslateRuntime', params, 0);
+  }
+
+  liveAsrDownloadTranslateModel(params = {}) {
+    return this.request('liveAsrDownloadTranslateModel', params, 0);
+  }
+
+  liveAsrImportTranslateModel(params = {}) {
+    return this.request('liveAsrImportTranslateModel', params, 0);
+  }
+
+  liveAsrDeleteTranslateModel(params = {}) {
+    return this.request('liveAsrDeleteTranslateModel', params, 30000);
+  }
+
+  liveAsrUnloadTranslateModel() {
+    return this.request('liveAsrUnloadTranslateModel', {}, 15000);
+  }
+
+  liveAsrApplyRecommendation(params = {}) {
+    return this.request('liveAsrApplyRecommendation', params, 20000);
   }
 
   liveAsrNotifySettings(settings) {

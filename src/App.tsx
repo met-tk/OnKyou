@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
 import { ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, AudioLines, Captions, Check, ChevronRight, Clock3, Copy, Disc3, Eye, EyeOff, File, FileImage, FileText, Folder, FolderOpen, FolderPlus, FolderSync, Headphones, Heart, LayoutGrid, Library as LibraryIcon, List, ListChecks, ListMusic, Lock, LockOpen, Maximize2, Mic, Minus, Moon, Music2, Pause, Pencil, Play, Plus, Power, RefreshCw, Repeat, Repeat1, RotateCcw, RotateCw, Search, Settings2, Shuffle, SkipBack, SkipForward, Smartphone, Tag, Tags, Trash2, Video, Volume2, VolumeX, X } from 'lucide-react';
-import type { BackgroundSyncStatus, DeleteWorksMode, DesktopLyricsCommand, DesktopLyricsCompactContext, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, LiveAsrChannelMode, LiveAsrCue, LiveAsrRange, LiveAsrSettings, LiveAsrStatus, LiveAsrTrackDelta, LiveAsrTrackSnapshot, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
+import type { BackgroundSyncStatus, DeleteWorksMode, DesktopLyricsCommand, DesktopLyricsCompactContext, DesktopLyricsSettings, DuplicateReport, FileEntry, Library, LibraryAPI, LiveAsrChannelMode, LiveAsrCue, LiveAsrRange, LiveAsrSettings, LiveAsrStatus, LiveAsrTrackDelta, LiveAsrTrackSnapshot, LiveSubtitleDisplayMode, SubtitleContent, TrackSubtitleOption, UpdateState, Work } from './types';
 import { defaultDesktopLyrics, defaultLiveAsr, emptyLibrary, formatIpcError, LIVE_ASR_SUBTITLE_PATH } from './defaults';
 import AudioFocusButton from './AudioFocusButton';
 import FolderTree from './FolderTree';
@@ -61,6 +61,19 @@ const LIVE_ASR_CHANNEL_NAMES: Record<LiveAsrChannelMode, string> = {
   left: '仅左声道',
   right: '仅右声道',
 };
+const LIVE_ASR_DISPLAY_CYCLE: LiveSubtitleDisplayMode[] = ['bilingual', 'translated', 'original'];
+const LIVE_ASR_DISPLAY_NAMES: Record<LiveSubtitleDisplayMode, string> = {
+  bilingual: '双语对照',
+  translated: '仅译文',
+  original: '仅原文',
+};
+function formatCueForDisplayMode(cue: LiveAsrCue, mode: LiveSubtitleDisplayMode): string {
+  const orig = (cue.text || '').trim();
+  const trans = (cue.translatedText || '').trim();
+  if (mode === 'original' || !trans) return orig;
+  if (mode === 'translated') return trans;
+  return orig && orig !== trans ? `${trans}\n${orig}` : trans;
+}
 interface LiveAsrTrackSession {
   trackKey: string;
   workId: string;
@@ -93,14 +106,14 @@ const EMPTY_LIVE_ASR_SESSION: LiveAsrTrackSession = {
 };
 function cueIdentity(cue: LiveAsrCue): string {
   if (cue.id) return `id:${cue.id}`;
-  return `ts:${cue.startMs}:${cue.endMs ?? ''}:${cue.channel ?? ''}:${cue.text}`;
+  return `ts:${cue.startMs}:${cue.text}`;
 }
 function sortLiveAsrCues(cues: LiveAsrCue[]): LiveAsrCue[] {
   return [...cues].sort((a, b) => (
     (a.startMs - b.startMs)
-    || ((a.seq ?? 0) - (b.seq ?? 0))
     || ((a.endMs ?? Number.MAX_SAFE_INTEGER) - (b.endMs ?? Number.MAX_SAFE_INTEGER))
     || String(a.id || '').localeCompare(String(b.id || ''))
+    || ((a.seq ?? 0) - (b.seq ?? 0))
   ));
 }
 function mergeLiveAsrCues(existing: LiveAsrCue[], incoming: LiveAsrCue[], reset: boolean): LiveAsrCue[] {
@@ -117,8 +130,21 @@ function mergeLiveAsrCues(existing: LiveAsrCue[], incoming: LiveAsrCue[], reset:
   for (const cue of incoming) {
     const key = cueIdentity(cue);
     const prev = merged.get(key);
-    if (!prev || prev.text !== cue.text || prev.endMs !== cue.endMs || prev.startMs !== cue.startMs || prev.channel !== cue.channel || prev.translatedText !== cue.translatedText) {
-      merged.set(key, cue);
+    const nextTranslated = cue.translatedText !== undefined && cue.translatedText !== null
+      ? cue.translatedText
+      : (prev?.translatedText ?? null);
+    const nextCue: LiveAsrCue = prev
+      ? { ...prev, ...cue, translatedText: nextTranslated }
+      : { ...cue, translatedText: nextTranslated };
+    if (
+      !prev
+      || prev.text !== nextCue.text
+      || prev.endMs !== nextCue.endMs
+      || prev.startMs !== nextCue.startMs
+      || prev.channel !== nextCue.channel
+      || (prev.translatedText ?? null) !== (nextCue.translatedText ?? null)
+    ) {
+      merged.set(key, nextCue);
       changed = true;
     }
   }
@@ -870,6 +896,19 @@ export default function App() {
     ? liveAsrSubtitleContent
     : subtitleContent;
 
+  const desktopLyricsContent = useMemo<SubtitleContent | null>(() => {
+    if (selectedSubtitlePath !== LIVE_ASR_SUBTITLE_PATH) return subtitleContent;
+    if (!liveAsrSubtitleContent) return null;
+    const mode = liveAsrSettings.subtitleDisplayMode || 'bilingual';
+    return {
+      ...liveAsrSubtitleContent,
+      cues: liveAsrSubtitleContent.cues.map(cue => ({
+        ...cue,
+        text: formatCueForDisplayMode(cue, mode),
+      })),
+    };
+  }, [selectedSubtitlePath, subtitleContent, liveAsrSubtitleContent, liveAsrSettings.subtitleDisplayMode]);
+
   const openLiveAsrSettings = useCallback(() => {
     pendingScrollToLiveAsrRef.current = true;
     openPage({ view: 'settings', selected: null, playlistId: null, rootId: null });
@@ -1009,7 +1048,7 @@ export default function App() {
       if (!active || !event) return;
       if (event.status) {
         setLiveAsrStatus(event.status);
-      } else if (event.sidecar || event.download !== undefined) {
+      } else if (event.sidecar || event.translator || event.download !== undefined) {
         setLiveAsrStatus(prev => {
           if (!prev) return prev;
           return {
@@ -1022,6 +1061,16 @@ export default function App() {
               fallbackNotice: event.sidecar.fallbackNotice !== undefined ? event.sidecar.fallbackNotice : prev.fallbackNotice,
               busy: event.sidecar.busy !== undefined ? event.sidecar.busy : prev.busy,
               error: event.sidecar.error !== undefined ? event.sidecar.error : prev.error,
+            } : {}),
+            ...(event.translator ? {
+              translatorState: event.translator.translatorState ?? prev.translatorState,
+              loadedTranslateModelId: event.translator.loadedTranslateModelId !== undefined ? event.translator.loadedTranslateModelId : prev.loadedTranslateModelId,
+              translatorFallbackNotice: (event.translator.translatorFallbackNotice ?? event.translator.fallbackNotice) !== undefined
+                ? (event.translator.translatorFallbackNotice ?? event.translator.fallbackNotice)
+                : prev.translatorFallbackNotice,
+              translatorError: (event.translator.translatorError ?? event.translator.error) !== undefined
+                ? (event.translator.translatorError ?? event.translator.error)
+                : prev.translatorError,
             } : {}),
             ...(event.download !== undefined ? { download: event.download } : {}),
           };
@@ -1321,21 +1370,44 @@ export default function App() {
     liveAsrSettings.channelMode,
     liveAsrSettings.modelId,
     liveAsrSettings.preloadMode,
+    liveAsrSettings.translateEnabled,
+    liveAsrSettings.translateProvider,
+    liveAsrSettings.translateModelId,
     subtitleReloadKey,
     dispatchLiveAsrFocus,
   ]);
 
-  // 自适应增量拉取：完结即停止轮询，识别中 650ms 拉取增量 seq
+  const liveAsrTranslateEngineReady = Boolean(
+    liveAsrSettings.translateEnabled && (
+      liveAsrSettings.translateProvider === 'openai-compat'
+        ? Boolean(liveAsrSettings.translateApiBaseUrl.trim() && liveAsrSettings.translateApiModel.trim())
+        : Boolean(liveAsrStatus?.translateRuntimeReady && liveAsrStatus?.translateModelReady)
+    ),
+  );
+  const liveAsrNeedsMoreTranslation = Boolean(
+    liveAsrTranslateEngineReady
+    && liveAsrSession.cues.some(cue => !cue.translatedText || !cue.translatedText.trim()),
+  );
+  const liveAsrNeedsMoreTranslationRef = useRef(false);
+  liveAsrNeedsMoreTranslationRef.current = liveAsrNeedsMoreTranslation;
+
+  // 自适应增量拉取：语音与待补翻全部完结即停止轮询，识别中 650ms、补翻中 1000ms 拉取增量 seq
   useEffect(() => {
     if (!shouldTranscribeLiveAsr || !currentWork || !currentTrack) return;
-    if (liveAsrSession.complete && liveAsrSession.status === 'complete') return;
+    if (liveAsrSession.complete && liveAsrSession.status === 'complete' && !liveAsrNeedsMoreTranslation) return;
     const workId = currentWork.id;
     const trackPath = currentTrack.path;
     const channelMode = liveAsrSettings.channelMode;
     const modelId = liveAsrSettings.modelId;
-    const intervalMs = player.playing ? 650 : 1400;
+    const intervalMs = liveAsrSession.complete && liveAsrSession.status === 'complete'
+      ? 1000
+      : (player.playing ? 650 : 1400);
     const timer = window.setInterval(() => {
-      if (liveAsrSessionRef.current.complete && liveAsrSessionRef.current.status === 'complete') return;
+      if (
+        liveAsrSessionRef.current.complete
+        && liveAsrSessionRef.current.status === 'complete'
+        && !liveAsrNeedsMoreTranslationRef.current
+      ) return;
       void pullLiveAsrDelta(workId, trackPath, channelMode, modelId);
     }, intervalMs);
     return () => window.clearInterval(timer);
@@ -1347,6 +1419,7 @@ export default function App() {
     liveAsrSettings.modelId,
     liveAsrSession.complete,
     liveAsrSession.status,
+    liveAsrNeedsMoreTranslation,
     player.playing,
     pullLiveAsrDelta,
   ]);
@@ -1399,6 +1472,15 @@ export default function App() {
       .catch(notify);
   }, [api, liveAsrSettings, saveLiveAsrSettings, notify]);
 
+  const cycleLiveAsrDisplayMode = useCallback(() => {
+    if (!api) return;
+    const idx = LIVE_ASR_DISPLAY_CYCLE.indexOf(liveAsrSettings.subtitleDisplayMode || 'bilingual');
+    const nextMode = LIVE_ASR_DISPLAY_CYCLE[(idx + 1) % LIVE_ASR_DISPLAY_CYCLE.length];
+    void saveLiveAsrSettings({ ...liveAsrSettings, subtitleDisplayMode: nextMode })
+      .then(() => notify(`实时字幕显示模式：${LIVE_ASR_DISPLAY_NAMES[nextMode]}`))
+      .catch(notify);
+  }, [api, liveAsrSettings, saveLiveAsrSettings, notify]);
+
   const exportLiveAsrSrt = useCallback(async () => {
     if (!api?.exportLiveAsrSrt || !currentWork || !currentTrack || liveAsrExporting) return;
     setLiveAsrExporting(true);
@@ -1408,6 +1490,7 @@ export default function App() {
         trackPath: currentTrack.path,
         mode: 'dialog',
         channelMode: liveAsrSettings.channelMode,
+        displayMode: liveAsrSettings.subtitleDisplayMode,
       });
       if (res?.exported) {
         const namePart = res.fileName ? `：${res.fileName}` : '';
@@ -1421,7 +1504,7 @@ export default function App() {
     } finally {
       setLiveAsrExporting(false);
     }
-  }, [api, currentWork, currentTrack, liveAsrSettings.channelMode, liveAsrExporting, notify]);
+  }, [api, currentWork, currentTrack, liveAsrSettings.channelMode, liveAsrSettings.subtitleDisplayMode, liveAsrExporting, notify]);
 
   const liveAsrIndicatorState = useMemo<'off' | 'running' | 'ready' | 'setup' | 'downloading' | 'error'>(() => {
     if (!liveAsrSettings.enabled) return 'off';
@@ -1453,6 +1536,10 @@ export default function App() {
 
   const lyricsSyncTimerRef = useRef<number>(0);
   const lyricsMetaKeyRef = useRef('');
+  const liveAsrTranslatedCount = useMemo(
+    () => liveAsrSession.cues.reduce((count, cue) => count + (cue.translatedText && cue.translatedText.trim() ? 1 : 0), 0),
+    [liveAsrSession.cues],
+  );
   useEffect(() => {
     if (!api?.syncDesktopLyricsPlayback || !desktopLyricsEnabled) return;
     const metaKey = [
@@ -1462,9 +1549,11 @@ export default function App() {
       player.settings.playbackRate,
       player.settings.theme,
       selectedSubtitlePath ?? '',
-      effectiveSubtitleContent?.path ?? '',
-      effectiveSubtitleContent?.cues.length ?? 0,
+      desktopLyricsContent?.path ?? '',
+      desktopLyricsContent?.cues.length ?? 0,
       selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH ? liveAsrSession.seq : 0,
+      selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH ? liveAsrTranslatedCount : 0,
+      selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH ? liveAsrSettings.subtitleDisplayMode : '',
       subtitleListLoading || subtitleContentLoading ? '1' : '0',
       effectiveTrackSubtitles.length,
     ].join('|');
@@ -1487,7 +1576,7 @@ export default function App() {
       theme: player.settings.theme,
       subtitles: effectiveTrackSubtitles,
       selectedSubtitlePath,
-      content: effectiveSubtitleContent,
+      content: desktopLyricsContent,
       loading: subtitleListLoading || subtitleContentLoading,
     });
   }, [
@@ -1505,8 +1594,10 @@ export default function App() {
     player.settings.theme,
     effectiveTrackSubtitles,
     selectedSubtitlePath,
-    effectiveSubtitleContent,
+    desktopLyricsContent,
     liveAsrSession.seq,
+    liveAsrTranslatedCount,
+    liveAsrSettings.subtitleDisplayMode,
     subtitleListLoading,
     subtitleContentLoading,
   ]);
@@ -1599,9 +1690,12 @@ export default function App() {
         bufferedUntilMs: liveAsrSession.bufferedUntilMs,
         coveredRanges: liveAsrSession.coveredRanges,
         channelMode: liveAsrSettings.channelMode,
+        displayMode: liveAsrSettings.subtitleDisplayMode,
+        translateEnabled: liveAsrSettings.translateEnabled,
         exporting: liveAsrExporting,
         error: liveAsrSession.error || liveAsrStatus?.error || '',
         onCycleChannelMode: cycleLiveAsrChannelMode,
+        onCycleDisplayMode: cycleLiveAsrDisplayMode,
         onExportSrt: api?.exportLiveAsrSrt ? () => void exportLiveAsrSrt() : undefined,
         onEnableLiveAsr: () => {
           void saveLiveAsrSettings({ ...liveAsrSettings, enabled: true }).then(() => {
@@ -1654,7 +1748,7 @@ export default function App() {
       <div className="scroll-content" ref={contentRef}>
         {busy && <div className="activity-banner" role="status"><RefreshCw size={15} className="spinning" />{busy}{batchProgress && ` ${batchProgress.processed} / ${batchProgress.total}`}</div>}
         {library.warnings.length > 0 && <details className="warning-banner"><summary>有 {library.warnings.length} 条导入提醒，点击查看</summary>{library.warnings.map((warning, i) => <p key={i}>{warning}</p>)}</details>}
-        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p>{(library.ignoredWorks?.length ?? 0) > 0 && <div className="ignored-works-section"><div className="ignored-works-head"><h2>已隐藏的作品 ({library.ignoredWorks!.length})</h2>{api?.restoreIgnoredWorks && library.ignoredWorks!.length > 1 && <IconButton label="全部恢复显示" disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { const allIds = (library.ignoredWorks || []).map(item => item.id); setLibrary(await api.restoreIgnoredWorks!(allIds)); void refreshDuplicates(); notify('已恢复全部已隐藏作品'); })}><RotateCcw size={16} /></IconButton>}</div><div className="ignored-works-list">{library.ignoredWorks!.map(item => <div className="ignored-work-row" key={item.id}><div><strong>{item.title}</strong><small>{[item.rjId, item.path].filter(Boolean).join(' · ')}</small></div><div className="ignored-work-actions">{api?.showIgnoredInFolder && <IconButton label={`打开 ${item.title} 所在文件夹`} disabled={!!busy} onClick={() => void api.showIgnoredInFolder!(item.id).catch(err => notify(err))}><FolderOpen size={16} /></IconButton>}{api?.restoreIgnoredWorks && <IconButton label={`恢复显示 ${item.title}`} disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { setLibrary(await api.restoreIgnoredWorks!(item.id)); void refreshDuplicates(); notify(`已恢复「${item.title}」`); })}><RotateCcw size={16} /></IconButton>}</div></div>)}</div></div>}</section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div>{api?.updateDesktopLyricsSettings && <div className="setting-row"><div><h3>桌面歌词双行显示</h3><p>控制精简双行模式下显示「当前句 + 下一句」或防剧透的「上一句 + 当前句」。</p></div><SelectMenu label="桌面歌词双行显示" value={desktopLyrics.compactContext || 'next'} options={[{ value: 'next', label: '当前句 + 下一句' }, { value: 'prev', label: '上一句 + 当前句' }]} onChange={value => changeDesktopLyricsCompactContext(value === 'prev' ? 'prev' : 'next')} /></div>}<OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} />{liveAsrSupported && <LiveAsrSettingsSection api={api} value={liveAsrSettings} status={liveAsrStatus} onSave={saveLiveAsrSettings} onRefreshStatus={refreshLiveAsrStatus} onStatusChange={setLiveAsrStatus} notify={notify} />}<h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
+        {loading ? <div className="loading-state"><Disc3 className="spinning" size={34} /><p>正在打开音声库…</p></div> : activeWork ? <WorkDetail key={activeWork.id} detailView={detailView} onViewChange={setDetailView} subtitlePanel={subtitlePanel} work={activeWork} api={api} player={player} onUpdate={updateWork} onReloadLibrary={async nextId => { if (!api) return; setLibrary(await api.getLibrary()); if (nextId) setSelected(nextId); }} onOrganize={() => setOrganizeWorkIds([activeWork.id])} duplicateCount={activeWork.rjId ? duplicateCountByRj.get(activeWork.rjId.toUpperCase()) || 0 : 0} onOpenDuplicates={rjId => setDuplicateModal({ open: true, focusRjId: rjId })} onRefreshDuplicates={refreshDuplicates} notify={notify} favorite={toggleFavorite} busy={busy} run={run} onPlaylist={() => setPlaylistDialog({ mode: 'pick', workId: activeWork.id })} onTag={filterByTag} /> : view === 'sources' ? <section className="page-section"><div className="section-heading"><div><h1>本地文件夹</h1></div><button className="button" onClick={() => void run('正在重新扫描…', async () => { if (api) { setLibrary(await api.rescan()); notify('音声库已更新'); } })} disabled={!library.roots.length || !!busy}><RefreshCw size={16} />重新扫描</button></div>{library.roots.length ? <div className="source-list">{library.roots.map(root => <div className="source-row" key={root.id}><FolderOpen size={26} /><div><h3>{root.name}</h3><p>{root.path}</p>{root.error && <p className="error-text">{root.error}</p>}<small>{library.works.filter(work => work.rootId === root.id).length} 部作品</small></div>{confirmRemove === root.id ? <div className="remove-confirm"><span>仅移出音声库，原文件保留。</span><button className="button danger" onClick={() => void run('正在移除索引…', async () => { if (!api) return; if (currentWork?.rootId === root.id) player.stop(); setLibrary(await api.removeRoot(root.id)); setConfirmRemove(null); })}>确认移除</button><button className="button" onClick={() => setConfirmRemove(null)}>取消</button></div> : <button className="text-button" onClick={() => setConfirmRemove(root.id)}>移除</button>}</div>)}</div> : <div className="inline-empty"><FolderOpen size={38} /><h2>还没有添加文件夹</h2><p>选择音声总目录，或单独一部作品的文件夹。</p></div>}<button className="add-source" onClick={addFolder} disabled={!!busy}><FolderPlus size={22} /><span>添加音声文件夹<small>自动发现子目录中的作品与本地封面</small></span></button><p className="quiet-note">文件夹中的文件不会被移动、重命名或删除。文件增减后，点击「重新扫描」更新索引。</p>{(library.ignoredWorks?.length ?? 0) > 0 && <div className="ignored-works-section"><div className="ignored-works-head"><h2>已隐藏的作品 ({library.ignoredWorks!.length})</h2>{api?.restoreIgnoredWorks && library.ignoredWorks!.length > 1 && <IconButton label="全部恢复显示" disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { const allIds = (library.ignoredWorks || []).map(item => item.id); setLibrary(await api.restoreIgnoredWorks!(allIds)); void refreshDuplicates(); notify('已恢复全部已隐藏作品'); })}><RotateCcw size={16} /></IconButton>}</div><div className="ignored-works-list">{library.ignoredWorks!.map(item => <div className="ignored-work-row" key={item.id}><div><strong>{item.title}</strong><small>{[item.rjId, item.path].filter(Boolean).join(' · ')}</small></div><div className="ignored-work-actions">{api?.showIgnoredInFolder && <IconButton label={`打开 ${item.title} 所在文件夹`} disabled={!!busy} onClick={() => void api.showIgnoredInFolder!(item.id).catch(err => notify(err))}><FolderOpen size={16} /></IconButton>}{api?.restoreIgnoredWorks && <IconButton label={`恢复显示 ${item.title}`} disabled={!!busy} onClick={() => void run('正在恢复隐藏作品…', async () => { setLibrary(await api.restoreIgnoredWorks!(item.id)); void refreshDuplicates(); notify(`已恢复「${item.title}」`); })}><RotateCcw size={16} /></IconButton>}</div></div>)}</div></div>}</section> : view === 'mobile' ? <LanSettings api={api} notify={notify} onOpenSettings={() => navigate('settings')} /> : view === 'settings' ? <section className="page-section settings-page"><div className="section-heading"><div><h1>偏好设置</h1></div></div><h2>聆听与外观</h2><div className="setting-row theme-setting"><div><h3>界面外观</h3></div><ThemePicker value={player.settings.theme} onChange={theme => player.patchSettings({ theme })} /></div><div className="setting-row"><div><h3>播放速度</h3><p>对当前音轨和之后播放的音轨生效。</p></div><SelectMenu label="默认播放速度" value={String(player.settings.playbackRate)} options={playbackRateOptions} onChange={value => player.patchSettings({ playbackRate: Number(value) })} /></div><div className="setting-row"><div><h3>睡眠定时</h3>{player.sleepMode === 'timer' && <p>剩余 {timeLabel(Math.ceil(player.sleepRemainingMs / 1000))}。</p>}{player.sleepMode === 'track' && <p>将在当前音轨播完后暂停。</p>}</div><SelectMenu label="设置睡眠定时" value={player.sleepMode === 'track' ? 'track' : player.sleepMode === 'timer' ? String([15, 30, 45, 60, 90].find(m => m >= player.sleepRemaining) ?? 90) : '0'} options={[{ value: '0', label: '关闭' }, { value: '15', label: '15 分钟' }, { value: '30', label: '30 分钟' }, { value: '45', label: '45 分钟' }, { value: '60', label: '60 分钟' }, { value: '90', label: '90 分钟' }, { value: 'track', label: '播完当前音轨后暂停' }]} onChange={value => value === 'track' ? player.setSleepTrackEnd() : player.setSleep(Number(value))} /></div>{api?.updateDesktopLyricsSettings && <div className="setting-row"><div><h3>桌面歌词双行显示</h3><p>控制精简双行模式下显示「当前句 + 下一句」或防剧透的「上一句 + 当前句」。</p></div><SelectMenu label="桌面歌词双行显示" value={desktopLyrics.compactContext || 'next'} options={[{ value: 'next', label: '当前句 + 下一句' }, { value: 'prev', label: '上一句 + 当前句' }]} onChange={value => changeDesktopLyricsCompactContext(value === 'prev' ? 'prev' : 'next')} /></div>}<OrganizerSettingsSection api={api} value={library.settings.organizer} onSave={async organizer => { if (!api) return; const updated = await api.saveSettings({ organizer }); setLibrary(current => ({ ...current, settings: updated })); }} notify={notify} />{liveAsrSupported && <LiveAsrSettingsSection api={api} value={liveAsrSettings} status={liveAsrStatus} onSave={saveLiveAsrSettings} onSettingsSynced={nextLiveAsr => setLibrary(current => ({ ...current, settings: { ...current.settings, liveAsr: nextLiveAsr } }))} onRefreshStatus={refreshLiveAsrStatus} onStatusChange={setLiveAsrStatus} notify={notify} />}<h2>手机同步</h2><div className="setting-row"><div><h3>后台常驻同步服务</h3><p>{bgSync?.enabled ? (bgSync.active && bgSync.lanStatus.host ? `已开启：独立在后台持续运行并随系统自动启动，退出音境后手机仍可连接（${bgSync.lanStatus.host}:${bgSync.lanStatus.port}）。关闭此开关即可停止同步服务。` : '已开启：后台同步服务正在运行，正在等待局域网连接恢复… 关闭此开关即可停止同步服务。') : '开启后，同步服务将在后台独立运行并随系统自动启动；退出音境不会中断手机连接，仅在此处关闭后才会停止服务。'}</p>{bgSync?.lastError && <p className="error-text">{bgSync.lastError}</p>}</div><button type="button" role="switch" className={`toggle-switch ${bgSync?.enabled ? 'is-on' : ''}`} aria-checked={Boolean(bgSync?.enabled)} aria-label="后台常驻同步服务" disabled={!api?.setBackgroundSync || bgSyncBusy} onClick={() => void toggleBackgroundSync(!bgSync?.enabled)}><span className="toggle-thumb" /></button></div>
 <div className="setting-row"><div><h3>允许已配对手机远程关机</h3><p>{remoteShutdownEnabled ? `已开启：已配对手机在睡眠定时结束时，可通知本机在延迟 ${remoteShutdownDelaySec} 秒后自动关机（倒计时内可取消；倒计时结束后系统会强制关闭未保存应用）。` : '默认关闭。开启后，已配对的手机可在睡眠定时结束时通过局域网通知本机延迟关机。'}</p>{bgSync?.powerStatus?.pending && <div className="remote-power-alert" role="status"><Power size={14} /><span>已收到{bgSync.powerStatus.requestedBy ? `「${bgSync.powerStatus.requestedBy}」` : '手机'}关机指令，约 {bgSync.powerStatus.remainingSec} 秒后关机。</span><button type="button" className="button danger" disabled={remotePowerBusy} onClick={() => void cancelPendingRemoteShutdown()}>取消关机</button></div>}</div><button type="button" role="switch" className={`toggle-switch ${remoteShutdownEnabled ? 'is-on' : ''}`} aria-checked={remoteShutdownEnabled} aria-label="允许已配对手机远程关机" disabled={!api || remotePowerBusy || bgSync?.powerStatus?.supported === false} onClick={() => void toggleRemoteShutdown(!remoteShutdownEnabled)}><span className="toggle-thumb" /></button></div>
 <div className="setting-row"><div><h3>远程关机延迟时间</h3><p>电脑收到手机关机指令后的缓冲倒计时，便于在误触发时及时取消；倒计时结束后 Windows 将自动关闭未保存应用并关机。</p></div><SelectMenu label="远程关机延迟时间" value={String(remoteShutdownDelaySec)} options={remoteShutdownDelayOptions} disabled={!api || !remoteShutdownEnabled || remotePowerBusy} onChange={value => void changeRemoteShutdownDelay(Number(value))} /></div>
           {api?.checkForUpdates && <UpdateSettings

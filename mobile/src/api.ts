@@ -155,6 +155,8 @@ export const LIVE_ASR_SUBTITLE_ID = '__onkyou_live_asr__';
 
 export type LiveSubtitleChannelMode = 'dual-merge' | 'mono' | 'left' | 'right';
 
+export type LiveSubtitleDisplayMode = 'bilingual' | 'translated' | 'original';
+
 export type CoveredRange = [number, number];
 
 export interface SubtitleCue {
@@ -176,6 +178,9 @@ export interface LanLiveSubtitleStatus {
   modelId: string;
   sidecarState: string;
   hardwareSummary: string;
+  translateAvailable?: boolean;
+  translateEnabled?: boolean;
+  translateModelId?: string;
   reason?: string;
   error: string;
 }
@@ -211,7 +216,7 @@ export interface LanLiveSubtitleCue {
   endMs: number | null;
   text: string;
   channel?: string;
-  translatedText?: string;
+  translatedText?: string | null;
 }
 
 export interface LanLiveSubtitleFetchResponse {
@@ -506,6 +511,7 @@ export async function fetchSubtitle(source: LibrarySource, workId: string, subti
 // ---- Mobile LAN Live Subtitles API & Local Cache ----
 
 const LIVE_SUB_ENABLED_KEY = 'onkyou.mobile.liveSubtitlesEnabled';
+const LIVE_SUB_DISPLAY_MODE_KEY = 'onkyou.mobile.liveSubtitleDisplayMode';
 const LIVE_SUB_CACHE_KEY = 'onkyou.mobile.liveSubtitlesCache.v1';
 const MAX_LIVE_SUB_CACHE_ENTRIES = 12;
 const MAX_LIVE_SUB_CACHE_CHARS = 750_000;
@@ -525,6 +531,47 @@ export function writeMobileLiveSubtitlesEnabled(enabled: boolean): void {
   } catch {
     // Ignore storage error
   }
+}
+
+export function readMobileLiveSubtitleDisplayMode(): LiveSubtitleDisplayMode {
+  try {
+    const stored = localStorage.getItem(LIVE_SUB_DISPLAY_MODE_KEY);
+    if (stored === 'translated' || stored === 'original' || stored === 'bilingual') {
+      return stored;
+    }
+  } catch {
+    // Ignore storage error
+  }
+  return 'bilingual';
+}
+
+export function writeMobileLiveSubtitleDisplayMode(mode: LiveSubtitleDisplayMode): void {
+  try {
+    localStorage.setItem(LIVE_SUB_DISPLAY_MODE_KEY, mode);
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function formatLiveCuesForFloatingLyrics(
+  cues: SubtitleCue[],
+  displayMode: LiveSubtitleDisplayMode,
+): SubtitleCue[] {
+  return cues.map(cue => {
+    const original = cue.text.trim();
+    const translated = cue.translatedText?.trim() || '';
+    let formattedText = original;
+    if (displayMode === 'translated') {
+      formattedText = translated || original;
+    } else if (displayMode === 'bilingual') {
+      formattedText = translated && translated !== original ? `${original}\n${translated}` : original;
+    }
+    return {
+      startMs: cue.startMs,
+      endMs: cue.endMs,
+      text: formattedText,
+    };
+  });
 }
 
 export function normalizeCoveredRanges(raw: unknown): CoveredRange[] {
@@ -606,7 +653,15 @@ export function mergeLiveSubtitleCues(existing: SubtitleCue[], incoming: LanLive
   for (const cue of normalizedIncoming) {
     if (cue.id && byId.has(cue.id)) {
       const idx = byId.get(cue.id)!;
-      result[idx] = { ...result[idx], ...cue };
+      const prev = result[idx];
+      const nextTranslated = cue.translatedText || prev.translatedText;
+      const nextSeq = cue.seq !== undefined ? Math.max(prev.seq ?? 0, cue.seq) : prev.seq;
+      result[idx] = {
+        ...prev,
+        ...cue,
+        ...(nextSeq !== undefined ? { seq: nextSeq } : {}),
+        ...(nextTranslated ? { translatedText: nextTranslated } : {}),
+      };
       continue;
     }
     const normText = normalizeCueTextForDedup(cue.text);
@@ -615,8 +670,17 @@ export function mergeLiveSubtitleCues(existing: SubtitleCue[], incoming: LanLive
       const prev = result[i];
       if (Math.abs(prev.startMs - cue.startMs) > 1500) continue;
       if (normalizeCueTextForDedup(prev.text) === normText) {
-        if (!prev.translatedText && cue.translatedText) {
-          result[i] = { ...prev, translatedText: cue.translatedText };
+        const nextTranslated = cue.translatedText || prev.translatedText;
+        const nextId = prev.id || cue.id;
+        const nextSeq = cue.seq !== undefined ? Math.max(prev.seq ?? 0, cue.seq) : prev.seq;
+        if (nextTranslated !== prev.translatedText || nextId !== prev.id || nextSeq !== prev.seq) {
+          result[i] = {
+            ...prev,
+            ...(nextId ? { id: nextId } : {}),
+            ...(nextSeq !== undefined ? { seq: nextSeq } : {}),
+            ...(nextTranslated ? { translatedText: nextTranslated } : {}),
+          };
+          if (nextId) byId.set(nextId, i);
         }
         duplicate = true;
         break;
@@ -665,6 +729,9 @@ export async function fetchLanLiveSubtitleStatus(): Promise<LanLiveSubtitleStatu
       modelId: typeof raw.modelId === 'string' ? raw.modelId : '',
       sidecarState: typeof raw.sidecarState === 'string' ? raw.sidecarState : (raw.available ? 'idle' : 'unsupported'),
       hardwareSummary: typeof raw.hardwareSummary === 'string' ? raw.hardwareSummary : '',
+      translateAvailable: Boolean(raw.translateAvailable),
+      translateEnabled: Boolean(raw.translateEnabled),
+      translateModelId: typeof raw.translateModelId === 'string' ? raw.translateModelId : '',
       reason: typeof raw.reason === 'string' ? raw.reason : undefined,
       error: typeof raw.error === 'string' ? raw.error : '',
     };
@@ -837,6 +904,7 @@ export function readCachedLiveSubtitle(key: string, expectedModelId?: string): C
 export function writeCachedLiveSubtitle(entry: Omit<CachedLiveSubtitleEntry, 'updatedAt'>): void {
   if (!entry.key || !entry.cues.length) return;
   const compactCues: SubtitleCue[] = entry.cues.map(cue => ({
+    ...(cue.id ? { id: cue.id } : {}),
     startMs: Math.max(0, Math.round(cue.startMs)),
     endMs: cue.endMs !== null && Number.isFinite(cue.endMs) ? Math.max(0, Math.round(cue.endMs)) : null,
     text: cue.text,

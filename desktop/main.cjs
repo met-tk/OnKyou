@@ -86,7 +86,8 @@ function getOpenAtLogin() {
 const DRAG_MODES = new Set(['move', 'n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']);
 const ALLOWED_LYRICS_COMMANDS = new Set(['toggle-play', 'prev-track', 'next-track', 'seek', 'select-subtitle']);
 const ALLOWED_LIVE_ASR_CHANNELS = new Set(['dual-merge', 'mono', 'left', 'right']);
-const ALLOWED_LIVE_ASR_FOLDERS = new Set(['root', 'runtime', 'models', 'cache']);
+const ALLOWED_LIVE_ASR_DISPLAY_MODES = new Set(['bilingual', 'translated', 'original']);
+const ALLOWED_LIVE_ASR_FOLDERS = new Set(['root', 'runtime', 'models', 'cache', 'translate-runtime', 'translate-models']);
 
 // Electron 的工作区和窗口尺寸均使用 DIP。仅在首次显示前定窗，后续缩放交给用户。
 function videoWindowBounds(area, ratio) {
@@ -235,7 +236,9 @@ function startMainProcess() {
         });
       }
       const sidecarState = status?.sidecarState || status?.sidecar?.state;
-      const activeSidecar = ['starting', 'loading', 'running', 'busy', 'transcribing'].includes(sidecarState);
+      const translatorState = status?.translatorState;
+      const activeSidecar = ['starting', 'loading', 'running', 'busy', 'transcribing'].includes(sidecarState)
+        || ['starting', 'loading', 'busy', 'translating'].includes(translatorState);
       if (activeDownload) {
         scheduleDaemonLiveAsrPoll(350);
       } else if (activeSidecar || Date.now() < daemonAsrFastUntil) {
@@ -933,6 +936,9 @@ function startMainProcess() {
       if (req.channelMode !== undefined && (typeof req.channelMode !== 'string' || !ALLOWED_LIVE_ASR_CHANNELS.has(req.channelMode))) {
         throw new Error('声道模式参数无效。');
       }
+      if (req.displayMode !== undefined && (typeof req.displayMode !== 'string' || !ALLOWED_LIVE_ASR_DISPLAY_MODES.has(req.displayMode))) {
+        throw new Error('字幕显示模式参数无效。');
+      }
       const positionMs = Number.isFinite(req.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(req.positionMs))) : 0;
       const durationMs = Number.isFinite(req.durationMs) && req.durationMs > 0 ? Math.min(86_400_000, Math.round(req.durationMs)) : undefined;
       const siblingTracks = await resolveDesktopSiblingAudioTracks(workId, trackPath);
@@ -959,6 +965,9 @@ function startMainProcess() {
       const { workId, trackPath, audioPath } = await resolveDesktopAudioTrack(req.workId, req.trackPath);
       if (req.channelMode !== undefined && (typeof req.channelMode !== 'string' || !ALLOWED_LIVE_ASR_CHANNELS.has(req.channelMode))) {
         throw new Error('声道模式参数无效。');
+      }
+      if (req.displayMode !== undefined && (typeof req.displayMode !== 'string' || !ALLOWED_LIVE_ASR_DISPLAY_MODES.has(req.displayMode))) {
+        throw new Error('字幕显示模式参数无效。');
       }
       const afterSeq = Number.isInteger(req.afterSeq) && req.afterSeq >= 0 ? req.afterSeq : 0;
       const positionMs = Number.isFinite(req.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(req.positionMs))) : undefined;
@@ -997,6 +1006,9 @@ function startMainProcess() {
       if (req.channelMode !== undefined && (typeof req.channelMode !== 'string' || !ALLOWED_LIVE_ASR_CHANNELS.has(req.channelMode))) {
         throw new Error('声道模式参数无效。');
       }
+      if (req.displayMode !== undefined && (typeof req.displayMode !== 'string' || !ALLOWED_LIVE_ASR_DISPLAY_MODES.has(req.displayMode))) {
+        throw new Error('字幕显示模式参数无效。');
+      }
       const mode = req.mode === 'work-dir' ? 'work-dir' : 'save-dialog';
       const trackName = path.basename(trackPath, path.extname(trackPath)) || 'live-subtitles';
       const workDir = await library.pathToShow(workId);
@@ -1031,6 +1043,7 @@ function startMainProcess() {
         workDir,
         trackName,
         targetPath,
+        ...(req.displayMode ? { displayMode: req.displayMode } : {}),
         cacheParams: {
           ...(req.channelMode ? { channelMode: req.channelMode } : {}),
         },
@@ -1114,6 +1127,114 @@ function startMainProcess() {
         { fastPoll: true },
       );
     });
+    handle('downloadLiveAsrTranslateRuntime', () => withLiveAsr(
+      async () => attachLiveAsrHostMode(await syncClient.liveAsrDownloadTranslateRuntime({}), 'daemon'),
+      async svc => attachLiveAsrHostMode(await svc.downloadTranslateRuntime(), 'local'),
+      { fastPoll: true },
+    ));
+    handle('importLiveAsrTranslateRuntime', async () => {
+      const chosen = await dialog.showOpenDialog(mainWindow, {
+        title: '选择本地翻译运行时目录',
+        buttonLabel: '导入翻译运行时',
+        properties: ['openDirectory'],
+      });
+      if (chosen.canceled || !chosen.filePaths[0]) return null;
+      const dirPath = path.resolve(chosen.filePaths[0]);
+      plainPath(dirPath);
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrImportTranslateRuntime({ dirPath }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.importTranslateRuntime(dirPath), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('downloadLiveAsrTranslateModel', async arg => {
+      const modelId = typeof arg === 'string' ? arg.trim() : (typeof arg?.modelId === 'string' ? arg.modelId.trim() : '');
+      if (!modelId) throw new Error('翻译模型标识无效。');
+      const source = typeof arg?.source === 'string' && ['huggingface', 'hf-mirror'].includes(arg.source) ? arg.source : undefined;
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrDownloadTranslateModel({ modelId, ...(source ? { source } : {}) }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.downloadTranslateModel(modelId, source ? { source } : {}), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('importLiveAsrTranslateModel', async (modelId, options) => {
+      const id = typeof modelId === 'string' ? modelId.trim() : (typeof modelId?.modelId === 'string' ? modelId.modelId.trim() : '');
+      if (!id) throw new Error('翻译模型标识无效。');
+      const opts = options && typeof options === 'object' ? options : (modelId && typeof modelId === 'object' ? modelId : {});
+      const pickDirectory = opts.pickDirectory === true || opts.mode === 'directory';
+      const chosen = await dialog.showOpenDialog(mainWindow, pickDirectory
+        ? {
+            title: '选择本地翻译模型目录',
+            buttonLabel: '导入翻译模型',
+            properties: ['openDirectory'],
+          }
+        : {
+            title: '选择本地翻译模型文件 (.gguf)',
+            buttonLabel: '导入翻译模型',
+            properties: ['openFile'],
+            filters: [{ name: 'GGUF 翻译模型', extensions: ['gguf'] }],
+          });
+      if (chosen.canceled || !chosen.filePaths[0]) return null;
+      const sourcePath = path.resolve(chosen.filePaths[0]);
+      plainPath(sourcePath);
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrImportTranslateModel({ modelId: id, sourcePath }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.importTranslateModel(id, sourcePath), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('deleteLiveAsrTranslateModel', async modelId => {
+      if (typeof modelId !== 'string' || !modelId.trim()) throw new Error('翻译模型标识无效。');
+      const id = modelId.trim();
+      return withLiveAsr(
+        async () => attachLiveAsrHostMode(await syncClient.liveAsrDeleteTranslateModel({ modelId: id }), 'daemon'),
+        async svc => attachLiveAsrHostMode(await svc.deleteTranslateModel(id), 'local'),
+        { fastPoll: true },
+      );
+    });
+    handle('unloadLiveAsrTranslateModel', () => withLiveAsr(
+      async () => attachLiveAsrHostMode(await syncClient.liveAsrUnloadTranslateModel(), 'daemon'),
+      async svc => attachLiveAsrHostMode(await svc.unloadTranslateModel(), 'local'),
+      { fastPoll: true },
+    ));
+    handle('applyLiveAsrRecommendation', async options => {
+      const opts = options && typeof options === 'object' && !Array.isArray(options) ? options : {};
+      const daemonOnline = await syncClient.isRunning();
+      let hardware;
+      if (daemonOnline) {
+        await disposeLocalLiveAsr();
+        hardware = await syncClient.liveAsrProbe();
+      } else {
+        hardware = await getLocalLiveAsr().probeHardware();
+      }
+      const recommendation = hardware?.recommendation || null;
+      const patch = recommendation?.recommendedPatch && typeof recommendation.recommendedPatch === 'object'
+        ? { ...recommendation.recommendedPatch }
+        : null;
+      if (!patch) throw new Error('暂未获取到可用的硬件自动推荐配置。');
+      if (typeof opts.enableTranslate === 'boolean') {
+        patch.translateEnabled = opts.enableTranslate;
+      }
+      const updated = await library.saveSettings({ liveAsr: patch });
+      let status;
+      if (await syncClient.isRunning()) {
+        await disposeLocalLiveAsr();
+        await syncClient.notifyLibraryChanged();
+        const raw = await syncClient.liveAsrNotifySettings(updated.liveAsr);
+        bumpDaemonLiveAsrPolling(5000);
+        status = attachLiveAsrHostMode(raw, 'daemon');
+      } else {
+        const raw = await getLocalLiveAsr().updateSettings(updated.liveAsr);
+        status = attachLiveAsrHostMode(raw, 'local');
+      }
+      return {
+        applied: true,
+        patch,
+        settings: updated.liveAsr,
+        status,
+        recommendation: status?.recommendation || recommendation,
+      };
+    });
     handle('pickLiveAsrStorageDir', async () => {
       const chosen = await dialog.showOpenDialog(mainWindow, {
         title: '选择实时字幕存储目录',
@@ -1142,7 +1263,11 @@ function startMainProcess() {
           ? paths?.runtimeDir
           : kind === 'models'
             ? paths?.modelsDir
-            : paths?.cacheDir;
+            : kind === 'translate-runtime'
+              ? paths?.translateRuntimeDir
+              : kind === 'translate-models'
+                ? paths?.translateModelsDir
+                : paths?.cacheDir;
       if (typeof targetDir !== 'string' || !targetDir) throw new Error('无法定位实时字幕存储目录。');
       plainPath(targetDir);
       await fs.promises.mkdir(targetDir, { recursive: true });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AudioLines, Captions, Download, FileDown, LoaderCircle, LocateFixed, RefreshCw, Settings2 } from 'lucide-react';
+import { AudioLines, Captions, Download, FileDown, Languages, LoaderCircle, LocateFixed, RefreshCw, Settings2 } from 'lucide-react';
 import { LIVE_ASR_SUBTITLE_PATH } from './defaults';
-import type { LiveAsrChannelMode, LiveAsrRange, SubtitleContent, TrackSubtitleOption } from './types';
+import type { LiveAsrChannelMode, LiveAsrRange, LiveSubtitleDisplayMode, SubtitleContent, TrackSubtitleOption } from './types';
 
 export interface TrackSubtitleLiveAsrProps {
   supported: boolean;
@@ -14,9 +14,12 @@ export interface TrackSubtitleLiveAsrProps {
   bufferedUntilMs: number;
   coveredRanges: LiveAsrRange[];
   channelMode: LiveAsrChannelMode;
+  displayMode?: LiveSubtitleDisplayMode;
+  translateEnabled?: boolean;
   exporting?: boolean;
   error?: string;
   onCycleChannelMode?: () => void;
+  onCycleDisplayMode?: () => void;
   onExportSrt?: () => void;
   onEnableLiveAsr?: () => void;
   onOpenLiveAsrSettings?: () => void;
@@ -41,6 +44,18 @@ const CHANNEL_MODE_LABELS: Record<LiveAsrChannelMode, string> = {
   mono: '混合单声道',
   left: '仅左声道',
   right: '仅右声道',
+};
+
+const DISPLAY_MODE_LABELS: Record<LiveSubtitleDisplayMode, string> = {
+  bilingual: '双语对照',
+  translated: '仅译文',
+  original: '仅原文',
+};
+
+const NEXT_DISPLAY_MODE_LABELS: Record<LiveSubtitleDisplayMode, string> = {
+  bilingual: '仅译文',
+  translated: '仅原文',
+  original: '双语对照',
 };
 
 function ChannelModeGlyph({ mode }: { mode: LiveAsrChannelMode }) {
@@ -116,6 +131,8 @@ export default function TrackSubtitle({
   const cues = content?.cues ?? [];
   const timed = Boolean(content?.timed);
   const isLiveAsrSelected = selectedPath === LIVE_ASR_SUBTITLE_PATH;
+  const displayMode: LiveSubtitleDisplayMode = isLiveAsrSelected ? (liveAsr?.displayMode ?? 'bilingual') : 'bilingual';
+  const hasAnyTranslation = useMemo(() => cues.some(cue => Boolean(cue.translatedText && cue.translatedText.trim())), [cues]);
   const liveStatus = liveAsr?.status || 'idle';
   const isLiveActive = Boolean(
     isLiveAsrSelected && liveAsr?.enabled && liveAsr.runtimeReady && liveAsr.modelReady
@@ -332,6 +349,21 @@ export default function TrackSubtitle({
 
         {isLiveAsrSelected && liveAsr?.supported && (
           <div className="track-subtitle-actions">
+            {liveAsr.onCycleDisplayMode && (
+              <button
+                type="button"
+                className={`icon-button track-subtitle-lang-btn is-${displayMode} ${liveAsr.translateEnabled || hasAnyTranslation ? 'is-translated-ready' : ''}`}
+                aria-label={`字幕显示模式：${DISPLAY_MODE_LABELS[displayMode]}（点击切换为${NEXT_DISPLAY_MODE_LABELS[displayMode]}）`}
+                title={`显示模式：${DISPLAY_MODE_LABELS[displayMode]}（点击切换为${NEXT_DISPLAY_MODE_LABELS[displayMode]}）`}
+                onClick={liveAsr.onCycleDisplayMode}
+              >
+                <Languages size={15} aria-hidden="true" />
+                <span className={`track-subtitle-mode-mark is-${displayMode}`} aria-hidden="true">
+                  <i />
+                  <i />
+                </span>
+              </button>
+            )}
             {liveAsr.onCycleChannelMode && (
               <button
                 type="button"
@@ -498,6 +530,42 @@ export default function TrackSubtitle({
               const clickable = timed && cue.startMs >= 0;
               const cueKey = cue.id || `${cue.startMs}-${cue.endMs ?? 'x'}-${index}`;
               const channelBadge = isLiveAsrSelected ? formatChannelBadge(cue.channel) : null;
+              const origText = (cue.text || '').trim();
+              const transText = (cue.translatedText || '').trim();
+              const renderCueBody = () => {
+                if (!isLiveAsrSelected) {
+                  return (
+                    <span className="track-subtitle-text">
+                      <span className="track-subtitle-primary">{cue.text}</span>
+                      {transText && <span className="track-subtitle-secondary">{transText}</span>}
+                    </span>
+                  );
+                }
+                if (displayMode === 'original' || !transText) {
+                  return (
+                    <span className="track-subtitle-text">
+                      <span className={`track-subtitle-primary ${displayMode === 'translated' && !transText ? 'is-fallback' : ''}`}>
+                        {origText}
+                      </span>
+                    </span>
+                  );
+                }
+                if (displayMode === 'translated') {
+                  return (
+                    <span className="track-subtitle-text">
+                      <span className="track-subtitle-primary">{transText}</span>
+                    </span>
+                  );
+                }
+                return (
+                  <span className="track-subtitle-text is-bilingual">
+                    <span className="track-subtitle-primary">{transText}</span>
+                    {origText && origText !== transText && (
+                      <span className="track-subtitle-secondary">{origText}</span>
+                    )}
+                  </span>
+                );
+              };
               if (clickable) {
                 return (
                   <button
@@ -515,10 +583,7 @@ export default function TrackSubtitle({
                   >
                     <span className="track-subtitle-time">{formatCueTime(cue.startMs)}</span>
                     {channelBadge && <span className="track-subtitle-channel" aria-hidden="true">{channelBadge}</span>}
-                    <span className="track-subtitle-text">
-                      {cue.text}
-                      {cue.translatedText && <span className="track-subtitle-translation">{cue.translatedText}</span>}
-                    </span>
+                    {renderCueBody()}
                   </button>
                 );
               }
@@ -528,10 +593,7 @@ export default function TrackSubtitle({
                   ref={element => { cueRefs.current[index] = element; }}
                   className="track-subtitle-line"
                 >
-                  <span className="track-subtitle-text">
-                    {cue.text}
-                    {cue.translatedText && <span className="track-subtitle-translation">{cue.translatedText}</span>}
-                  </span>
+                  {renderCueBody()}
                 </div>
               );
             })}

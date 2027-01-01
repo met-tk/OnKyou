@@ -11,13 +11,14 @@ import { Capacitor, SystemBars, SystemBarsStyle } from '@capacitor/core';
 import {
   LIVE_ASR_SUBTITLE_ID, buildLiveSubtitleCacheKey, clearCachedLiveSubtitles, clearImageCache, evictCachedImage,
   fetchLanLibraryIfChanged, fetchLanLiveSubtitle, fetchLanLiveSubtitleStatus, fetchLibrary, fetchSubtitle,
-  fetchTrackSubtitles, fetchWorkEntries, focusLanLiveSubtitle, getCachedImage, getImage, isRangeCovered,
-  mergeLiveSubtitleCues, native, readCachedLiveSubtitle, readMobileLiveSubtitlesEnabled, writeCachedLiveSubtitle,
+  fetchTrackSubtitles, fetchWorkEntries, focusLanLiveSubtitle, formatLiveCuesForFloatingLyrics, getCachedImage,
+  getImage, isRangeCovered, mergeLiveSubtitleCues, native, readCachedLiveSubtitle, readMobileLiveSubtitleDisplayMode,
+  readMobileLiveSubtitlesEnabled, writeCachedLiveSubtitle, writeMobileLiveSubtitleDisplayMode,
   writeMobileLiveSubtitlesEnabled,
   type BatchSyncProgress, type CoveredRange, type FloatingLyricsState, type LanLiveSubtitleStatus, type LibraryResponse,
-  type LibrarySource, type LocalSettings, type MobileEntry, type MobileSubtitleOption, type MobileUpdateState,
-  type MobileWork, type Pairing, type PlaybackState, type QueueItemSummary, type QueueTrack, type RemotePowerStatus,
-  type RemoteShutdownPhase, type SubtitleContentResponse, type SubtitleCue,
+  type LibrarySource, type LiveSubtitleDisplayMode, type LocalSettings, type MobileEntry, type MobileSubtitleOption,
+  type MobileUpdateState, type MobileWork, type Pairing, type PlaybackState, type QueueItemSummary, type QueueTrack,
+  type RemotePowerStatus, type RemoteShutdownPhase, type SubtitleContentResponse, type SubtitleCue,
 } from './api';
 import { FilePeekOverlay, FilePeekTrigger, type FilePeekState } from './FilePeek';
 import ImageLightbox from './ImageLightbox';
@@ -546,6 +547,7 @@ function App() {
   const [liveSubEnabled, setLiveSubEnabled] = useState<boolean>(readMobileLiveSubtitlesEnabled);
   const liveSubEnabledRef = useRef<boolean>(liveSubEnabled);
   liveSubEnabledRef.current = liveSubEnabled;
+  const [liveDisplayMode, setLiveDisplayMode] = useState<LiveSubtitleDisplayMode>(readMobileLiveSubtitleDisplayMode);
   const [liveHostStatus, setLiveHostStatus] = useState<LanLiveSubtitleStatus | null>(null);
   const liveHostStatusRef = useRef<LanLiveSubtitleStatus | null>(null);
   liveHostStatusRef.current = liveHostStatus;
@@ -563,11 +565,19 @@ function App() {
   const lastManualSeekAtRef = useRef<number>(0);
   const lastObservedPlaybackRef = useRef<{ trackKey: string; positionMs: number; wallMs: number; speed: number } | null>(null);
   const externalLiveSeekRef = useRef<(targetMs: number, prevMs: number) => void>(() => {});
-  const lastFloatingSyncRef = useRef<{ key: string; subtitleId: string | null; count: number; seq: number; at: number }>({
+  const lastFloatingSyncRef = useRef<{
+    key: string;
+    subtitleId: string | null;
+    count: number;
+    seq: number;
+    displayMode: LiveSubtitleDisplayMode;
+    at: number;
+  }>({
     key: '',
     subtitleId: null,
     count: -1,
     seq: -1,
+    displayMode: 'bilingual',
     at: 0,
   });
 
@@ -1563,7 +1573,14 @@ function App() {
     const ownerKey = `${playback.workId}:${playback.entryId}`;
     if (subtitleOwnerRef.current !== ownerKey) return;
     if (selectedSubtitleId !== LIVE_ASR_SUBTITLE_ID) {
-      lastFloatingSyncRef.current = { key: ownerKey, subtitleId: selectedSubtitleId, count: -1, seq: -1, at: Date.now() };
+      lastFloatingSyncRef.current = {
+        key: ownerKey,
+        subtitleId: selectedSubtitleId,
+        count: -1,
+        seq: -1,
+        displayMode: liveDisplayMode,
+        at: Date.now(),
+      };
       void native.setFloatingLyricsSubtitle({
         workId: playback.workId,
         trackId: playback.entryId,
@@ -1578,24 +1595,33 @@ function App() {
     const seq = liveSession.seq;
     const prev = lastFloatingSyncRef.current;
     const sameTrackAndSub = prev.key === ownerKey && prev.subtitleId === LIVE_ASR_SUBTITLE_ID;
-    if (sameTrackAndSub && prev.count === cues.length && prev.seq === seq) return;
+    const modeChanged = prev.displayMode !== liveDisplayMode;
+    if (sameTrackAndSub && !modeChanged && prev.count === cues.length && prev.seq === seq) return;
     const pushNow = () => {
-      lastFloatingSyncRef.current = { key: ownerKey, subtitleId: LIVE_ASR_SUBTITLE_ID, count: cues.length, seq, at: Date.now() };
+      const formattedCues = formatLiveCuesForFloatingLyrics(cues, liveDisplayMode);
+      lastFloatingSyncRef.current = {
+        key: ownerKey,
+        subtitleId: LIVE_ASR_SUBTITLE_ID,
+        count: cues.length,
+        seq,
+        displayMode: liveDisplayMode,
+        at: Date.now(),
+      };
       void native.setFloatingLyricsSubtitle({
         workId,
         trackId,
         subtitleId: LIVE_ASR_SUBTITLE_ID,
-        cues,
+        cues: formattedCues,
       }).catch(() => {});
     };
     const elapsed = Date.now() - prev.at;
-    if (!sameTrackAndSub || elapsed >= 400 || liveSession.phase === 'complete') {
+    if (!sameTrackAndSub || modeChanged || elapsed >= 400 || liveSession.phase === 'complete') {
       pushNow();
       return;
     }
     const timer = window.setTimeout(pushNow, Math.max(80, 400 - elapsed));
     return () => window.clearTimeout(timer);
-  }, [playback.workId, playback.entryId, selectedSubtitleId, liveSession.trackKey, liveSession.cues, liveSession.seq, liveSession.phase]);
+  }, [playback.workId, playback.entryId, selectedSubtitleId, liveSession.trackKey, liveSession.cues, liveSession.seq, liveSession.phase, liveDisplayMode]);
 
   const switchSource = (next: LibrarySource) => {
     if (next === librarySource) return;
@@ -2600,6 +2626,14 @@ function App() {
   }, [liveSubEnabled]);
 
   useEffect(() => {
+    writeMobileLiveSubtitleDisplayMode(liveDisplayMode);
+  }, [liveDisplayMode]);
+
+  const cycleLiveDisplayMode = useCallback(() => {
+    setLiveDisplayMode(prev => (prev === 'bilingual' ? 'translated' : prev === 'translated' ? 'original' : 'bilingual'));
+  }, []);
+
+  useEffect(() => {
     if (!isLanAudioTrack || !playback.workId || !playback.entryId || !pairing) {
       if (activeLanFocusRef.current) {
         releaseActiveLanFocus();
@@ -2644,10 +2678,14 @@ function App() {
       const cached = readCachedLiveSubtitle(cacheKey, liveHostStatusRef.current?.modelId || undefined);
       if (cached && cached.cues.length > 0) {
         const nextDuration = cached.durationMs || playbackRef.current.durationMs || 0;
-        setLiveSession({
+        const hostWantsTranslate = Boolean(
+          liveHostStatusRef.current?.translateEnabled && liveHostStatusRef.current?.translateAvailable,
+        );
+        const cachedHasTranslations = cached.cues.some(cue => Boolean(cue.translatedText));
+        const hydrated: LiveSubtitleTrackState = {
           trackKey,
           phase: 'complete',
-          seq: cached.cues.length,
+          seq: cachedHasTranslations || !hostWantsTranslate ? cached.cues.length : 0,
           cues: cached.cues,
           coveredRanges: cached.coveredRanges.length > 0
             ? cached.coveredRanges
@@ -2657,20 +2695,31 @@ function App() {
           progressPct: 100,
           error: '',
           fromCache: true,
-        });
+        };
+        liveSessionRef.current = hydrated;
+        setLiveSession(hydrated);
         if (selectedSubtitleIdRef.current === null || selectedSubtitleIdRef.current === LIVE_ASR_SUBTITLE_ID) {
           setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
         }
         liveManualNoticeRef.current = false;
-        return;
+        if (!hostWantsTranslate || cachedHasTranslations) {
+          return;
+        }
       }
     }
 
     if (!forceFresh && liveSessionRef.current.trackKey === trackKey && liveSessionRef.current.phase === 'complete') {
-      if (selectedSubtitleIdRef.current === null) {
-        setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
+      const hostWantsTranslate = Boolean(
+        liveHostStatusRef.current?.translateEnabled && liveHostStatusRef.current?.translateAvailable,
+      );
+      const allTranslated = liveSessionRef.current.cues.length > 0
+        && liveSessionRef.current.cues.every(cue => Boolean(cue.translatedText));
+      if (!hostWantsTranslate || allTranslated || !playbackRef.current.playing) {
+        if (selectedSubtitleIdRef.current === null) {
+          setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
+        }
+        return;
       }
-      return;
     }
 
     let active = true;
@@ -2851,8 +2900,11 @@ function App() {
       let lastFocusSentAt = Date.now();
       let lastFocusPosMs = initPosMs;
       let consecutiveFailures = 0;
+      let idleTranslationPolls = 0;
+      const hostTranslateActiveNow = Boolean(status.translateEnabled && status.translateAvailable);
 
       while (active) {
+        const prevSeqBeforeFetch = currentSeq;
         const delta = await fetchLanLiveSubtitle(workId, trackId, currentSeq);
         if (!active) return;
 
@@ -2944,7 +2996,20 @@ function App() {
               cues: currentCues,
             });
           }
-          return;
+          const hasUntranslated = hostTranslateActiveNow && currentCues.some(cue => !cue.translatedText);
+          if (!hasUntranslated || !playingNow) {
+            return;
+          }
+          if (currentSeq > prevSeqBeforeFetch || delta.cues.length > 0) {
+            idleTranslationPolls = 0;
+          } else {
+            idleTranslationPolls += 1;
+            if (idleTranslationPolls >= 20) {
+              return;
+            }
+          }
+          await sleepInterruptible(document.hidden && !floatingLyricsRef.current.enabled ? 2500 : 1100);
+          continue;
         }
 
         // Stop polling immediately when paused (after fetching any existing snapshot or finishing a short seek boost).
@@ -3135,6 +3200,12 @@ function App() {
     ? liveSubtitleContentObj
     : subtitleContent;
 
+  const liveHasTranslations = useMemo(
+    () => liveSession.trackKey === currentTrackKey && liveSession.cues.some(cue => Boolean(cue.translatedText)),
+    [liveSession.trackKey, liveSession.cues, currentTrackKey],
+  );
+  const hostTranslateActive = Boolean(liveHostStatus?.translateEnabled || liveHostStatus?.translateAvailable);
+
   const liveSubtitleViewState = useMemo<LiveSubtitleViewState>(() => ({
     lanEligible: isLanAudioTrack,
     mobileEnabled: liveSubEnabled,
@@ -3146,6 +3217,10 @@ function App() {
     durationMs: (liveSession.trackKey === currentTrackKey ? liveSession.durationMs : 0) || playback.durationMs || 0,
     bufferedUntilMs: liveSession.trackKey === currentTrackKey ? liveSession.bufferedUntilMs : 0,
     message: liveSession.trackKey === currentTrackKey ? liveSession.error : '',
+    displayMode: liveDisplayMode,
+    hasTranslations: liveHasTranslations,
+    hostTranslateActive,
+    onCycleDisplayMode: cycleLiveDisplayMode,
     onToggleMobileEnabled: toggleMobileLiveSubtitles,
     onTriggerLive: triggerLiveSubtitles,
   }), [
@@ -3156,6 +3231,10 @@ function App() {
     liveSession,
     currentTrackKey,
     playback.durationMs,
+    liveDisplayMode,
+    liveHasTranslations,
+    hostTranslateActive,
+    cycleLiveDisplayMode,
     toggleMobileLiveSubtitles,
     triggerLiveSubtitles,
   ]);

@@ -76,3 +76,38 @@ node scripts/build-asr-runtime.cjs --index-url https://pypi.tuna.tsinghua.edu.cn
 | NVIDIA cuBLAS / cuDNN (CUDA 12) | Windows x64 GPU 推理动态库（仅 CUDA 变体） | NVIDIA Software License Agreement（可再分发运行时条款） | [developer.nvidia.com](https://developer.nvidia.com/cuda-toolkit) |
 
 若分发包含 NVIDIA CUDA 12 动态库的便携运行时压缩包，须遵守 NVIDIA CUDA Toolkit 与 cuDNN EULA 中的可再分发运行时（Redistributable）条款；无需 GPU 加速时可分发纯开源许可的 `--cpu` 变体。
+
+## 本地两段式翻译运行时与模型
+
+音境支持在实时语音识别基础上启用可选的本地两段式翻译（原文 / 译文 / 双语三态即时切换，并同步驱动桌面歌词与手机悬浮歌词），亦支持对接用户自定义 OpenAI 兼容 API。本地翻译采用外置便携 `llama.cpp`（Windows x64 CUDA 12.4）运行时，存放于 `<dataDir>/live-asr/translate-runtime/`，翻译模型存放于 `<dataDir>/live-asr/translate-models/`，均随卸载清除（自定义目录除外），绝不修改系统 `PATH` 或注册表。
+
+### 翻译运行时构建与校验
+
+构建脚本位于 `scripts/build-translate-runtime.cjs`，从 `ggml-org/llama.cpp` 官方发行版（固定版本 `b13880`）下载 Windows x64 CUDA 12.4 二进制与 `cudart` 运行库，仅保留 `llama-server.exe`、全部必需 `.dll` 及许可证并生成 `manifest.json`。所有下载与临时目录严格锁定在项目 `.cache/live-translate-build/` 内。
+
+```powershell
+# 只读离线自检（校验上游 SHA-256 配置与已有产物校验和）
+node scripts/build-translate-runtime.cjs --check
+
+# 构建 Windows x64 CUDA 12.4 便携翻译运行时
+node scripts/build-translate-runtime.cjs
+```
+
+构建产物位于 `release/live-asr-runtime/`：
+
+| 文件 | 来源 / 说明 | SHA-256 |
+| --- | --- | --- |
+| `llama-b13880-bin-win-cuda-12.4-x64.zip` | [ggml-org/llama.cpp b13880](https://github.com/ggml-org/llama.cpp/releases/tag/b13880)（MIT） | `657ff47fece15f540d82dc7cd4fd351bb186a112566e87fd7976cf2e15195eba` |
+| `cudart-llama-bin-win-cuda-12.4-x64.zip` | [ggml-org/llama.cpp b13880](https://github.com/ggml-org/llama.cpp/releases/tag/b13880)（NVIDIA 可再分发 CUDA 运行库） | `8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6` |
+| `OnKyou-translate-runtime-win-x64-cu12.zip` | 裁剪后的音境便携翻译运行时（`792,501,815` 字节，约 `755.8 MiB`） | `5606966f2ecdff94763d851b3e032cff0b2deb3fe1aa6e59c981c9d01728f34c` |
+
+### 翻译 GGUF 模型来源与文件清单
+
+默认优先使用 [Hugging Face](https://huggingface.co) 官方源，共用偏好设置中的 `hf-mirror.com` 镜像切换，并支持本地导入单个 `.gguf` 文件或目录。
+
+| 模型 ID | Hugging Face 仓库 | 精确文件名 | 约计体积 | LFS SHA-256 | 适用场景 |
+| --- | --- | --- | --- | --- | --- |
+| `sakura-7b-qwen2.5-q4km` | [SakuraLLM/Sakura-7B-Qwen2.5-v1.0-GGUF](https://huggingface.co/SakuraLLM/Sakura-7B-Qwen2.5-v1.0-GGUF) | `sakura-7b-qwen2.5-v1.0-iq4xs.gguf` | 约 4053 MiB（`4,250,298,208` B） | `30e82ca13bc1e321f4f7b77459d533d483d46200522dc5c31eef9d2f2a6335d6` | 高配显卡（12 GB 显存及以上），轻小说与同人音声日译中主力 |
+| `sakura-1.5b-qwen2.5-q6k` | [shing3232/Sakura-1.5B-Qwen2.5-v1.0-GGUF-IMX](https://huggingface.co/shing3232/Sakura-1.5B-Qwen2.5-v1.0-GGUF-IMX) | `sakura-1.5b-qwen2.5-v1.0-Q5KS.gguf` | 约 1201 MiB（`1,259,173,504` B） | `6722487146c594984e4d222cae0b926c9715ffff712afb5f348b603417c01680` | 8 GB 显存与语音模型共存推荐，低延迟轻量化日译中 |
+| `hy-mt-1.5-1.8b-q4km` | [tencent/HY-MT1.5-1.8B-GGUF](https://huggingface.co/tencent/HY-MT1.5-1.8B-GGUF) | `HY-MT1.5-1.8B-Q4_K_M.gguf` | 约 1081 MiB（`1,133,080,512` B） | `4383ac0c3c8e476de98ff979c2a3f069f8c4fb385e7860cf2d28da896cc477c7` | 轻量多语种通用翻译备选 |
+

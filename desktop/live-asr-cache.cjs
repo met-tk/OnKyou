@@ -338,7 +338,7 @@ function formatSrtTimestamp(ms) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(millis).padStart(3, '0')}`;
 }
 
-function formatSrt(cues, { includeTranslation = true } = {}) {
+function formatSrt(cues, { displayMode, includeTranslation = true } = {}) {
   if (!Array.isArray(cues) || cues.length === 0) return '';
   const valid = cues
     .filter(cue => cue && Number.isFinite(cue.startMs) && typeof cue.text === 'string' && cue.text.trim())
@@ -346,6 +346,10 @@ function formatSrt(cues, { includeTranslation = true } = {}) {
     .sort(compareCues);
 
   if (!valid.length) return '';
+  const mode = (displayMode === 'original' || displayMode === 'translated' || displayMode === 'bilingual')
+    ? displayMode
+    : (includeTranslation === false ? 'original' : 'bilingual');
+
   const blocks = [];
   for (let i = 0; i < valid.length; i++) {
     const cue = valid[i];
@@ -356,13 +360,80 @@ function formatSrt(cues, { includeTranslation = true } = {}) {
       const nextStart = next && Number.isFinite(next.startMs) ? Math.round(next.startMs) : 0;
       endMs = nextStart > startMs ? Math.min(startMs + 4000, nextStart) : startMs + 2500;
     }
-    const lines = [cue.text.trim()];
-    if (includeTranslation && typeof cue.translatedText === 'string' && cue.translatedText.trim()) {
-      lines.push(cue.translatedText.trim());
+    const original = cue.text.trim();
+    const translated = typeof cue.translatedText === 'string' ? cue.translatedText.trim() : '';
+    let lines;
+    if (mode === 'original') {
+      lines = [original];
+    } else if (mode === 'translated') {
+      lines = [translated || original];
+    } else {
+      lines = translated ? [original, translated] : [original];
     }
     blocks.push(`${i + 1}\n${formatSrtTimestamp(startMs)} --> ${formatSrtTimestamp(endMs)}\n${lines.join('\n')}`);
   }
   return `${blocks.join('\n\n')}\n`;
+}
+
+// 按 cue.id 原地写入译文并推进 cue.seq 与 record.seq，不改动原文与时间戳，供增量同步下发。
+function patchCueTranslations(record, updates) {
+  if (!record || !Array.isArray(record.cues) || record.cues.length === 0) {
+    return { changed: false, seq: Number(record?.seq) || 0, updatedCues: [], cues: record?.cues || [] };
+  }
+  const pairs = [];
+  if (updates instanceof Map) {
+    for (const [id, translatedText] of updates.entries()) {
+      pairs.push({ id, translatedText });
+    }
+  } else if (Array.isArray(updates)) {
+    for (const item of updates) {
+      if (item && typeof item === 'object') {
+        pairs.push({ id: item.id, translatedText: item.translatedText });
+      }
+    }
+  }
+  if (!pairs.length) {
+    return { changed: false, seq: Number(record.seq) || 0, updatedCues: [], cues: record.cues };
+  }
+
+  const cueById = new Map();
+  for (const cue of record.cues) {
+    if (cue && typeof cue.id === 'string' && cue.id) {
+      cueById.set(cue.id, cue);
+    }
+  }
+
+  const pending = [];
+  for (const { id, translatedText } of pairs) {
+    if (typeof id !== 'string' || !id) continue;
+    const cue = cueById.get(id);
+    if (!cue) continue;
+    const clean = typeof translatedText === 'string' ? translatedText.replace(/\r\n?/g, '\n').trim() : '';
+    if (!clean) continue;
+    if (cue.translatedText === clean) continue;
+    pending.push({ cue, clean });
+  }
+
+  if (!pending.length) {
+    return { changed: false, seq: Number(record.seq) || 0, updatedCues: [], cues: record.cues };
+  }
+
+  const nextSeq = (Number.isSafeInteger(record.seq) && record.seq >= 0 ? record.seq : 0) + 1;
+  const updatedCues = [];
+  for (const { cue, clean } of pending) {
+    cue.translatedText = clean;
+    cue.seq = nextSeq;
+    updatedCues.push({ ...cue });
+  }
+  record.seq = nextSeq;
+  record.updatedAt = new Date().toISOString();
+
+  return {
+    changed: true,
+    seq: nextSeq,
+    updatedCues,
+    cues: record.cues,
+  };
 }
 
 function calculateCoverageStats(coveredRanges, durationMs, anchorMs = 0) {
@@ -567,6 +638,7 @@ module.exports = {
   normalizeCueText,
   textSimilarity,
   mergeSegmentCues,
+  patchCueTranslations,
   formatSrtTimestamp,
   formatSrt,
   calculateCoverageStats,

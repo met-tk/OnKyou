@@ -17,6 +17,13 @@ export const defaultLiveAsr: LiveAsrSettings = {
   noSpeechThreshold: 0.80,
   idleUnloadMinutes: 10,
   customStorageDir: '',
+  subtitleDisplayMode: 'bilingual',
+  translateEnabled: false,
+  translateProvider: 'local',
+  translateModelId: 'sakura-7b-qwen2.5-q4km',
+  translateApiBaseUrl: '',
+  translateApiKey: '',
+  translateApiModel: '',
 };
 
 export const defaultDesktopLyrics: DesktopLyricsSettings = {

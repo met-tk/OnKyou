@@ -22,6 +22,7 @@ const {
   mergeCoveredRanges,
   findMissingRanges,
   mergeSegmentCues,
+  patchCueTranslations,
   formatSrtTimestamp,
   formatSrt,
   calculateCoverageStats,
@@ -263,4 +264,65 @@ test('SRT 格式化可被现有 subtitles.cjs 精确往返解析，且缓存支�
   // 非法 cacheKey 防路径穿越
   await assert.rejects(() => readCacheEntry(dir, '../evil'), /缓存键格式无效/);
   assert.equal(fs.existsSync(path.join(dir, 'cache')), true);
+});
+
+test('patchCueTranslations 原地更新译文推进 seq，formatSrt 支持三态导出，翻译设置清洗生效', () => {
+  const settings = sanitizeLiveAsrSettings({
+    subtitleDisplayMode: 'translated',
+    translateEnabled: true,
+    translateProvider: 'openai-compat',
+    translateModelId: 'invalid-model',
+    translateApiBaseUrl: 'https://api.example.com/v1///',
+    translateApiKey: 'sk-valid-key',
+    translateApiModel: 'gpt-4o-mini',
+  });
+  assert.equal(settings.subtitleDisplayMode, 'translated');
+  assert.equal(settings.translateEnabled, true);
+  assert.equal(settings.translateProvider, 'openai-compat');
+  assert.equal(settings.translateModelId, 'sakura-7b-qwen2.5-q4km');
+  assert.equal(settings.translateApiBaseUrl, 'https://api.example.com/v1');
+  assert.equal(settings.translateApiKey, 'sk-valid-key');
+  assert.equal(settings.translateApiModel, 'gpt-4o-mini');
+
+  const badSettings = sanitizeLiveAsrSettings({
+    subtitleDisplayMode: 'unknown',
+    translateApiBaseUrl: 'ftp://evil.example.com',
+    translateApiKey: 'bad\nkey',
+  });
+  assert.equal(badSettings.subtitleDisplayMode, 'bilingual');
+  assert.equal(badSettings.translateApiBaseUrl, '');
+  assert.equal(badSettings.translateApiKey, '');
+
+  const record = {
+    seq: 2,
+    cues: [
+      { id: 'c1-0', seq: 1, startMs: 1000, endMs: 3000, text: 'おはよう' },
+      { id: 'c2-0', seq: 2, startMs: 4000, endMs: 6000, text: 'おやすみ' },
+    ],
+  };
+  const patched = patchCueTranslations(record, [{ id: 'c1-0', translatedText: '早上好' }]);
+  assert.equal(patched.changed, true);
+  assert.equal(patched.seq, 3);
+  assert.equal(record.seq, 3);
+  assert.equal(record.cues[0].translatedText, '早上好');
+  assert.equal(record.cues[0].seq, 3);
+  assert.equal(record.cues[1].seq, 2);
+
+  // 相同译文重复写入应为空操作不递增 seq
+  const noop = patchCueTranslations(record, [{ id: 'c1-0', translatedText: '早上好' }]);
+  assert.equal(noop.changed, false);
+  assert.equal(record.seq, 3);
+
+  // formatSrt 三态验证（translated 模式对未译句平滑回退原文）
+  const origSrt = formatSrt(record.cues, { displayMode: 'original' });
+  assert.ok(origSrt.includes('おはよう'));
+  assert.equal(origSrt.includes('早上好'), false);
+
+  const trSrt = formatSrt(record.cues, { displayMode: 'translated' });
+  assert.ok(trSrt.includes('早上好'));
+  assert.equal(trSrt.includes('おはよう'), false);
+  assert.ok(trSrt.includes('おやすみ'));
+
+  const biSrt = formatSrt(record.cues, { displayMode: 'bilingual' });
+  assert.ok(biSrt.includes('おはよう\n早上好'));
 });

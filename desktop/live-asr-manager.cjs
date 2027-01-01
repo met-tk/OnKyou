@@ -5,16 +5,23 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const http = require('node:http');
+const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { plainPath } = require('./storage.cjs');
 const {
   LIVE_ASR_MODELS,
+  LIVE_ASR_TRANSLATE_MODELS,
   LIVE_ASR_RUNTIME_MANIFEST,
+  LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST,
   getLiveAsrModel,
+  getLiveAsrTranslateModel,
+  computeHardwareRecommendation,
   validateRuntimeManifest,
   buildRuntimeDownloadUrls,
+  buildTranslateRuntimeDownloadUrls,
   buildModelFileUrls,
+  buildTranslateModelFileUrls,
 } = require('./live-asr-manifest.cjs');
 const { atomicReplaceFile } = require('./live-asr-cache.cjs');
 
@@ -68,16 +75,28 @@ function formatVramGb(vramMb) {
   return `${(vramMb / 1024).toFixed(1)} GB 显存`;
 }
 
-function buildHardwareRecommendation(gpuName, vramMb, driverVersion) {
+function buildHardwareRecommendation(gpuName, vramMb, driverVersion, { totalRamMb = 0, cpuCores = 0 } = {}) {
   if (!gpuName) {
+    const recommendation = computeHardwareRecommendation({
+      hasNvidia: false,
+      gpuName: '',
+      vramMb: 0,
+      driverVersion: '',
+      cudaSupported: false,
+      totalRamMb,
+      cpuCores,
+    });
     return {
       hasNvidia: false,
       gpuName: '',
       vramMb: 0,
       driverVersion: '',
       cudaSupported: false,
+      totalRamMb,
+      cpuCores,
       recommendedComputeType: 'int8',
-      recommendedModelId: 'kotoba-whisper-v2-faster',
+      recommendedModelId: recommendation.recommendedPatch.modelId,
+      recommendation,
       summary: '未检测到 NVIDIA 独立显卡，将使用 CPU 推理（速度较慢）',
       probedAt: new Date().toISOString(),
     };
@@ -92,6 +111,15 @@ function buildHardwareRecommendation(gpuName, vramMb, driverVersion) {
     recommendedComputeType = 'int8';
     recommendedModelId = 'anime-whisper-ct2-int8';
   }
+  const recommendation = computeHardwareRecommendation({
+    hasNvidia: true,
+    gpuName,
+    vramMb,
+    driverVersion,
+    cudaSupported,
+    totalRamMb,
+    cpuCores,
+  });
   const driverText = driverVersion ? `，驱动 ${driverVersion}` : '';
   return {
     hasNvidia: true,
@@ -99,14 +127,22 @@ function buildHardwareRecommendation(gpuName, vramMb, driverVersion) {
     vramMb,
     driverVersion,
     cudaSupported,
+    totalRamMb,
+    cpuCores,
     recommendedComputeType,
     recommendedModelId,
+    recommendation,
     summary: `${gpuName} (${formatVramGb(vramMb)}${driverText})`,
     probedAt: new Date().toISOString(),
   };
 }
 
-function probeHardware({ execFileImpl = execFile, timeoutMs = 4000 } = {}) {
+function probeHardware({ execFileImpl = execFile, totalmemImpl = () => os.totalmem(), cpusImpl = () => os.cpus(), timeoutMs = 4000 } = {}) {
+  const totalRamMb = Math.max(0, Math.round(Number(totalmemImpl?.() || 0) / (1024 * 1024)));
+  const cpuList = cpusImpl?.();
+  const cpuCores = Array.isArray(cpuList) && cpuList.length > 0 ? cpuList.length : 1;
+  const hostInfo = { totalRamMb, cpuCores };
+
   return new Promise(resolve => {
     try {
       execFileImpl(
@@ -115,7 +151,7 @@ function probeHardware({ execFileImpl = execFile, timeoutMs = 4000 } = {}) {
         { windowsHide: true, timeout: timeoutMs, maxBuffer: 64 * 1024 },
         (error, stdout) => {
           if (error || typeof stdout !== 'string' || !stdout.trim()) {
-            resolve(buildHardwareRecommendation('', 0, ''));
+            resolve(buildHardwareRecommendation('', 0, '', hostInfo));
             return;
           }
           let best = null;
@@ -133,14 +169,14 @@ function probeHardware({ execFileImpl = execFile, timeoutMs = 4000 } = {}) {
             }
           }
           if (!best) {
-            resolve(buildHardwareRecommendation('', 0, ''));
+            resolve(buildHardwareRecommendation('', 0, '', hostInfo));
             return;
           }
-          resolve(buildHardwareRecommendation(best.gpuName, best.vramMb, best.driverVersion));
+          resolve(buildHardwareRecommendation(best.gpuName, best.vramMb, best.driverVersion, hostInfo));
         }
       );
     } catch {
-      resolve(buildHardwareRecommendation('', 0, ''));
+      resolve(buildHardwareRecommendation('', 0, '', hostInfo));
     }
   });
 }
@@ -166,11 +202,15 @@ function resolveStorageDir(dataDir, customStorageDir = '') {
   const runtimeDir = path.join(baseDir, 'runtime');
   const modelsDir = path.join(baseDir, 'models');
   const cacheDir = path.join(baseDir, 'cache');
+  const translateRuntimeDir = path.join(baseDir, 'translate-runtime');
+  const translateModelsDir = path.join(baseDir, 'translate-models');
   plainPath(runtimeDir);
   plainPath(modelsDir);
   plainPath(cacheDir);
+  plainPath(translateRuntimeDir);
+  plainPath(translateModelsDir);
 
-  return { baseDir, isCustom, runtimeDir, modelsDir, cacheDir };
+  return { baseDir, isCustom, runtimeDir, modelsDir, cacheDir, translateRuntimeDir, translateModelsDir };
 }
 
 function isInsideDir(parentDir, targetPath) {
@@ -361,6 +401,163 @@ async function inspectAllModels(modelsDir) {
   const results = [];
   for (const model of LIVE_ASR_MODELS) {
     results.push(await inspectModel(modelsDir, model.id));
+  }
+  return results;
+}
+
+async function inspectTranslateRuntime(translateRuntimeDir) {
+  const base = {
+    ready: false,
+    dir: translateRuntimeDir,
+    executablePath: null,
+    manifest: null,
+    version: null,
+    variant: null,
+    backend: 'llama.cpp',
+    cuda: false,
+    missingFiles: [],
+    error: '',
+  };
+
+  try {
+    plainPath(translateRuntimeDir);
+  } catch (error) {
+    return { ...base, error: error.message };
+  }
+
+  const dirStat = await fsp.lstat(translateRuntimeDir).catch(() => null);
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { ...base, missingFiles: ['manifest.json', 'llama-server.exe'] };
+  }
+
+  const manifestPath = path.join(translateRuntimeDir, LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST.requiredManifestFile);
+  const manifestCheck = await isRegularNonEmptyFile(manifestPath, 2);
+  if (!manifestCheck.ok || manifestCheck.size > MAX_MANIFEST_BYTES) {
+    return {
+      ...base,
+      missingFiles: ['manifest.json'],
+      error: manifestCheck.size > MAX_MANIFEST_BYTES ? '翻译运行时清单文件体积异常。' : '',
+    };
+  }
+
+  let parsedManifest = null;
+  try {
+    const raw = JSON.parse(await fsp.readFile(manifestPath, 'utf8'));
+    const validated = validateRuntimeManifest(raw, 'llama.cpp');
+    if (!validated.valid) {
+      return { ...base, error: validated.error };
+    }
+    parsedManifest = validated.manifest;
+  } catch {
+    return { ...base, error: '翻译运行时清单 manifest.json 无法解析。' };
+  }
+
+  const candidates = [];
+  if (parsedManifest.entry) candidates.push(parsedManifest.entry);
+  for (const fallbackEntry of LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST.entryCandidates) {
+    if (!candidates.includes(fallbackEntry)) candidates.push(fallbackEntry);
+  }
+
+  let executablePath = null;
+  for (const relEntry of candidates) {
+    const resolved = path.resolve(translateRuntimeDir, relEntry);
+    if (!isInsideDir(translateRuntimeDir, resolved)) continue;
+    const check = await isRegularNonEmptyFile(resolved, 1);
+    if (check.ok) {
+      executablePath = resolved;
+      break;
+    }
+  }
+
+  if (!executablePath) {
+    return {
+      ...base,
+      manifest: parsedManifest,
+      version: parsedManifest.version,
+      variant: parsedManifest.variant,
+      backend: parsedManifest.backend,
+      cuda: parsedManifest.cuda,
+      missingFiles: [parsedManifest.entry || 'llama-server.exe'],
+      error: '翻译运行时目录缺少 llama-server.exe。',
+    };
+  }
+
+  return {
+    ready: true,
+    dir: translateRuntimeDir,
+    executablePath,
+    manifest: parsedManifest,
+    version: parsedManifest.version,
+    variant: parsedManifest.variant,
+    backend: parsedManifest.backend,
+    cuda: parsedManifest.cuda,
+    missingFiles: [],
+    error: '',
+  };
+}
+
+async function findGgufInDirectory(dir, preferredFileName = '') {
+  plainPath(dir);
+  const dirStat = await fsp.lstat(dir).catch(() => null);
+  if (!dirStat || dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { modelFilePath: null, sizeBytes: 0 };
+  }
+
+  if (preferredFileName) {
+    const preferredPath = path.join(dir, preferredFileName);
+    const check = await isRegularNonEmptyFile(preferredPath, 1);
+    if (check.ok) {
+      return { modelFilePath: preferredPath, sizeBytes: check.size };
+    }
+  }
+
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile()) continue;
+    if (!/\.gguf$/i.test(entry.name)) continue;
+    const candidate = path.join(dir, entry.name);
+    const check = await isRegularNonEmptyFile(candidate, 1);
+    if (check.ok) {
+      return { modelFilePath: candidate, sizeBytes: check.size };
+    }
+  }
+  return { modelFilePath: null, sizeBytes: 0 };
+}
+
+async function inspectTranslateModel(translateModelsDir, modelId) {
+  const model = getLiveAsrTranslateModel(modelId);
+  if (!model) {
+    throw new Error(`未知的实时字幕翻译模型：${String(modelId || '')}`);
+  }
+  const dir = path.join(translateModelsDir, model.id);
+  const found = await findGgufInDirectory(dir, model.fileName);
+  const ready = Boolean(found.modelFilePath);
+  return {
+    id: model.id,
+    name: model.name,
+    description: model.description,
+    backend: model.backend,
+    promptStyle: model.promptStyle,
+    repo: model.repo,
+    license: model.license,
+    fileName: model.fileName,
+    recommendedVramMb: model.recommendedVramMb,
+    minVramMb: model.minVramMb,
+    approxSizeMb: model.approxSizeMb,
+    recommended: model.recommended,
+    defaultTag: model.defaultTag,
+    ready,
+    dir,
+    modelFilePath: found.modelFilePath,
+    sizeBytes: found.sizeBytes,
+    missingFiles: ready ? [] : [model.fileName],
+  };
+}
+
+async function inspectAllTranslateModels(translateModelsDir) {
+  const results = [];
+  for (const model of LIVE_ASR_TRANSLATE_MODELS) {
+    results.push(await inspectTranslateModel(translateModelsDir, model.id));
   }
   return results;
 }
@@ -1108,6 +1305,21 @@ class LiveAsrManager {
     return inspectAllModels(paths.modelsDir);
   }
 
+  async inspectTranslateRuntime() {
+    const paths = this.getStoragePaths();
+    return inspectTranslateRuntime(paths.translateRuntimeDir);
+  }
+
+  async inspectTranslateModel(modelId) {
+    const paths = this.getStoragePaths();
+    return inspectTranslateModel(paths.translateModelsDir, modelId);
+  }
+
+  async inspectAllTranslateModels() {
+    const paths = this.getStoragePaths();
+    return inspectAllTranslateModels(paths.translateModelsDir);
+  }
+
   getDownloadState() {
     return { ...this.downloadState };
   }
@@ -1526,6 +1738,284 @@ class LiveAsrManager {
     return await inspectModel(paths.modelsDir, model.id);
   }
 
+  async downloadTranslateRuntime({ urls, sha256, onProgress, beforeSwap } = {}) {
+    const paths = this.getStoragePaths();
+    const candidateUrls = buildTranslateRuntimeDownloadUrls({ urls });
+    if (!candidateUrls.length) {
+      throw new Error('未配置便携翻译运行时下载地址。');
+    }
+    const expectedSha256 = sha256
+      || process.env.ONKYOU_TRANSLATE_RUNTIME_SHA256
+      || LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST.sha256
+      || null;
+
+    const controller = this._beginDownload('translate-runtime', LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST.id, 1);
+    const downloadDir = path.join(paths.baseDir, '.downloads');
+    const archivePath = path.join(downloadDir, LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST.archiveName);
+    const stagingDir = path.join(paths.baseDir, `.translate-runtime-staging-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+
+    try {
+      await fsp.mkdir(downloadDir, { recursive: true });
+      plainPath(downloadDir);
+
+      await downloadFileWithResume({
+        urls: candidateUrls,
+        destPath: archivePath,
+        expectedSha256,
+        minBytes: 1,
+        kind: 'runtime',
+        fetchImpl: this.fetchImpl,
+        customFetch: this.customFetch,
+        signal: controller.signal,
+        onProgress: ({ receivedBytes, totalBytes, phase }) => {
+          this._updateDownload({
+            fileName: LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST.archiveName,
+            fileIndex: 1,
+            fileCount: 1,
+            receivedBytes,
+            totalBytes,
+            phase,
+          }, onProgress);
+        },
+      });
+
+      this._updateDownload({ phase: 'extracting', percent: 100 }, onProgress);
+      if (typeof beforeSwap === 'function') await beforeSwap();
+      await this.extractZip(archivePath, stagingDir);
+
+      let rootToSwap = stagingDir;
+      let inspection = await inspectTranslateRuntime(stagingDir);
+      if (!inspection.ready) {
+        const entries = await fsp.readdir(stagingDir, { withFileTypes: true }).catch(() => []);
+        const subDirs = entries.filter(e => !e.isSymbolicLink() && e.isDirectory());
+        if (subDirs.length === 1) {
+          const nested = path.join(stagingDir, subDirs[0].name);
+          const nestedCheck = await inspectTranslateRuntime(nested);
+          if (nestedCheck.ready) {
+            rootToSwap = nested;
+            inspection = nestedCheck;
+          }
+        }
+      }
+
+      if (!inspection.ready) {
+        throw new Error(inspection.error || '解压后的便携翻译运行时目录校验失败，缺少必要文件。');
+      }
+
+      await swapDirectorySafely(rootToSwap, paths.translateRuntimeDir);
+      await fsp.rm(archivePath, { force: true }).catch(() => {});
+
+      this.downloadState = defaultDownloadState();
+      this._emitState({ event: 'download-complete' });
+      return await inspectTranslateRuntime(paths.translateRuntimeDir);
+    } catch (error) {
+      const cancelled = controller.signal.aborted || error?.code === 'ABORT_ERR';
+      this.downloadState = {
+        ...this.downloadState,
+        active: false,
+        phase: cancelled ? 'cancelled' : 'error',
+        error: cancelled ? '下载已取消。' : error.message,
+      };
+      this._emitState({ event: 'download-error' });
+      throw error;
+    } finally {
+      this.downloadController = null;
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async importTranslateRuntime(dirPath, { beforeSwap } = {}) {
+    if (typeof dirPath !== 'string' || !dirPath.trim() || !path.isAbsolute(dirPath)) {
+      throw new Error('请选择有效的便携翻译运行时目录。');
+    }
+    const sourceDir = path.resolve(dirPath.trim());
+    plainPath(sourceDir);
+    const sourceCheck = await inspectTranslateRuntime(sourceDir);
+    if (!sourceCheck.ready) {
+      throw new Error(sourceCheck.error || `所选目录不是有效的便携翻译运行时目录（缺少：${sourceCheck.missingFiles.join('、')}）。`);
+    }
+
+    const paths = this.getStoragePaths();
+    if (sourceDir.toLowerCase() === paths.translateRuntimeDir.toLowerCase()) {
+      return sourceCheck;
+    }
+    if (isInsideDir(paths.translateRuntimeDir, sourceDir) || isInsideDir(sourceDir, paths.translateRuntimeDir)) {
+      throw new Error('导入源目录与目标翻译运行时目录存在嵌套冲突。');
+    }
+
+    if (typeof beforeSwap === 'function') await beforeSwap();
+    await fsp.mkdir(paths.baseDir, { recursive: true });
+    const stagingDir = path.join(paths.baseDir, `.translate-runtime-import-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    try {
+      await copyDirectorySafely(sourceDir, stagingDir);
+      const stagedCheck = await inspectTranslateRuntime(stagingDir);
+      if (!stagedCheck.ready) {
+        throw new Error(stagedCheck.error || '复制后的翻译运行时目录校验失败。');
+      }
+      await swapDirectorySafely(stagingDir, paths.translateRuntimeDir);
+      this._emitState({ event: 'translate-runtime-imported' });
+      return await inspectTranslateRuntime(paths.translateRuntimeDir);
+    } finally {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async downloadTranslateModel(modelId, { source = 'huggingface', onProgress, expectedSha256 } = {}) {
+    const model = getLiveAsrTranslateModel(modelId);
+    if (!model) {
+      throw new Error(`未知的实时字幕翻译模型：${String(modelId || '')}`);
+    }
+    const paths = this.getStoragePaths();
+    const fileSpecs = buildTranslateModelFileUrls(model, source);
+    const modelDir = path.join(paths.translateModelsDir, model.id);
+    await fsp.mkdir(modelDir, { recursive: true });
+    plainPath(modelDir);
+
+    const controller = this._beginDownload('translate-model', model.id, fileSpecs.length);
+    try {
+      for (let i = 0; i < fileSpecs.length; i++) {
+        const spec = fileSpecs[i];
+        const destPath = path.join(modelDir, spec.name);
+        const sha = expectedSha256 !== undefined ? expectedSha256 : spec.sha256;
+        const existing = await isRegularNonEmptyFile(destPath, spec.minBytes);
+        let skipExisting = false;
+        if (existing.ok) {
+          if (!sha) {
+            skipExisting = true;
+          } else {
+            const existingHash = await hashFileSha256(destPath).catch(() => '');
+            if (existingHash === sha.toLowerCase()) skipExisting = true;
+          }
+        }
+        if (skipExisting) {
+          this._updateDownload({
+            fileName: spec.name,
+            fileIndex: i + 1,
+            fileCount: fileSpecs.length,
+            receivedBytes: existing.size,
+            totalBytes: existing.size,
+            percent: Math.round(((i + 1) / fileSpecs.length) * 100),
+            phase: 'downloading',
+          }, onProgress);
+          continue;
+        }
+
+        await downloadFileWithResume({
+          urls: spec.urls || [spec.url, spec.fallbackUrl].filter(Boolean),
+          destPath,
+          expectedSha256: sha,
+          minBytes: spec.minBytes,
+          kind: 'model',
+          fetchImpl: this.fetchImpl,
+          customFetch: this.customFetch,
+          signal: controller.signal,
+          onProgress: ({ receivedBytes, totalBytes, phase }) => {
+            this._updateDownload({
+              fileName: spec.name,
+              fileIndex: i + 1,
+              fileCount: fileSpecs.length,
+              receivedBytes,
+              totalBytes,
+              phase,
+            }, onProgress);
+          },
+        });
+      }
+
+      const inspected = await inspectTranslateModel(paths.translateModelsDir, model.id);
+      if (!inspected.ready) {
+        throw new Error(`翻译模型下载后校验不完整，缺少文件：${inspected.missingFiles.join('、')}`);
+      }
+      this.downloadState = defaultDownloadState();
+      this._emitState({ event: 'download-complete' });
+      return inspected;
+    } catch (error) {
+      const cancelled = controller.signal.aborted || error?.code === 'ABORT_ERR';
+      this.downloadState = {
+        ...this.downloadState,
+        active: false,
+        phase: cancelled ? 'cancelled' : 'error',
+        error: cancelled ? '下载已取消。' : error.message,
+      };
+      this._emitState({ event: 'download-error' });
+      throw error;
+    } finally {
+      this.downloadController = null;
+    }
+  }
+
+  async importTranslateModel(modelId, sourcePath, { beforeSwap } = {}) {
+    const model = getLiveAsrTranslateModel(modelId);
+    if (!model) {
+      throw new Error(`未知的实时字幕翻译模型：${String(modelId || '')}`);
+    }
+    if (typeof sourcePath !== 'string' || !sourcePath.trim() || !path.isAbsolute(sourcePath)) {
+      throw new Error('请选择有效的本地 GGUF 模型文件或目录。');
+    }
+    const resolvedSource = path.resolve(sourcePath.trim());
+    plainPath(resolvedSource);
+    const stat = await fsp.lstat(resolvedSource).catch(() => null);
+    if (!stat || stat.isSymbolicLink()) {
+      throw new Error('所选本地翻译模型路径不存在或为符号链接。');
+    }
+
+    const paths = this.getStoragePaths();
+    await fsp.mkdir(paths.translateModelsDir, { recursive: true });
+    plainPath(paths.translateModelsDir);
+    const targetDir = path.join(paths.translateModelsDir, model.id);
+
+    let srcFile = null;
+    if (stat.isFile()) {
+      if (!/\.gguf$/i.test(resolvedSource) || stat.size <= 0) {
+        throw new Error('请选择非空的 .gguf 格式模型文件。');
+      }
+      srcFile = resolvedSource;
+    } else if (stat.isDirectory()) {
+      const found = await findGgufInDirectory(resolvedSource, model.fileName);
+      if (!found.modelFilePath) {
+        throw new Error('所选目录中未找到有效的 .gguf 翻译模型文件。');
+      }
+      srcFile = found.modelFilePath;
+    } else {
+      throw new Error('不支持的本地翻译模型路径类型。');
+    }
+
+    if (isInsideDir(targetDir, srcFile)) {
+      return await inspectTranslateModel(paths.translateModelsDir, model.id);
+    }
+
+    if (typeof beforeSwap === 'function') await beforeSwap();
+    const stagingDir = path.join(paths.translateModelsDir, `.${model.id}.import-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    try {
+      await fsp.mkdir(stagingDir, { recursive: true });
+      const destFile = path.join(stagingDir, model.fileName);
+      await fsp.copyFile(srcFile, destFile);
+      await swapDirectorySafely(stagingDir, targetDir);
+      this._emitState({ event: 'translate-model-imported' });
+      return await inspectTranslateModel(paths.translateModelsDir, model.id);
+    } finally {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async deleteTranslateModel(modelId, { beforeDelete } = {}) {
+    const model = getLiveAsrTranslateModel(modelId);
+    if (!model) {
+      throw new Error(`未知的实时字幕翻译模型：${String(modelId || '')}`);
+    }
+    const paths = this.getStoragePaths();
+    const targetDir = path.join(paths.translateModelsDir, model.id);
+    if (!isInsideDir(paths.translateModelsDir, targetDir)) {
+      throw new Error('拒绝删除翻译模型目录以外的路径。');
+    }
+    plainPath(targetDir);
+
+    if (typeof beforeDelete === 'function') await beforeDelete();
+    await fsp.rm(targetDir, { recursive: true, force: true });
+    this._emitState({ event: 'translate-model-deleted' });
+    return await inspectTranslateModel(paths.translateModelsDir, model.id);
+  }
+
   _resolveTargetComputeType(model, device) {
     if (device === 'cpu') return 'int8';
     return model.computeType || 'float16';
@@ -1761,6 +2251,9 @@ module.exports = {
   inspectRuntime,
   inspectModel,
   inspectAllModels,
+  inspectTranslateRuntime,
+  inspectTranslateModel,
+  inspectAllTranslateModels,
   hashFileSha256,
   downloadFileWithResume,
   PythonSidecarBackend,

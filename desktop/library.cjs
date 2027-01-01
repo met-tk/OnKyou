@@ -1496,6 +1496,24 @@ class LibraryStore {
           plainPath(path.resolve(trimmedDir));
         }
       }
+      if ('translateApiKey' in patch.liveAsr) {
+        const rawKey = patch.liveAsr.translateApiKey;
+        if (typeof rawKey !== 'string' || rawKey.length > 512 || /[\x00-\x1f\x7f]/.test(rawKey)) {
+          throw new Error('翻译 API 密钥格式无效或超出长度限制。');
+        }
+      }
+      if ('translateApiBaseUrl' in patch.liveAsr) {
+        const rawUrl = patch.liveAsr.translateApiBaseUrl;
+        if (typeof rawUrl !== 'string' || rawUrl.length > 512 || /[\x00-\x1f\x7f]/.test(rawUrl)) {
+          throw new Error('翻译 API 地址格式无效。');
+        }
+      }
+      if ('translateApiModel' in patch.liveAsr) {
+        const rawModel = patch.liveAsr.translateApiModel;
+        if (typeof rawModel !== 'string' || rawModel.length > 200 || /[\x00-\x1f\x7f]/.test(rawModel)) {
+          throw new Error('翻译 API 模型名称无效。');
+        }
+      }
       updated.liveAsr = sanitizeLiveAsrSettings(
         { ...currentLiveAsr, ...patch.liveAsr },
         currentLiveAsr,

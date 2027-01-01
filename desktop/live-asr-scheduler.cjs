@@ -9,6 +9,7 @@ const {
   mergeCoveredRanges,
   findMissingRanges,
   mergeSegmentCues,
+  patchCueTranslations,
   calculateCoverageStats,
   createEmptyCacheEntry,
   readCacheEntry,
@@ -27,6 +28,9 @@ const DEFAULT_TRACK_ERROR_COOLDOWN_MS = 5_000;
 class LiveAsrScheduler {
   constructor({
     manager,
+    translator = null,
+    canTranslate = async () => false,
+    getTranslateModelPath = async () => '',
     getSettings,
     getStorageDir,
     getAudioDurationMs = async () => 0,
@@ -40,11 +44,16 @@ class LiveAsrScheduler {
     minGapMs = DEFAULT_MIN_GAP_MS,
     maxCachedTracks = DEFAULT_MAX_CACHED_TRACKS,
     trackErrorCooldownMs = DEFAULT_TRACK_ERROR_COOLDOWN_MS,
+    translateBatchSize = 4,
+    translateContextLines = 3,
     // 预留调度策略开关：当前默认 'priority'（P0/P1/P2 三级抢占），
     // 未来多端并发扩展可无缝接入 'edf'（Earliest Deadline First，按各客户端播放截止时间 deadlineMs 动态排序）。
     schedulingPolicy = 'priority',
   }) {
     this.manager = manager;
+    this.translator = translator;
+    this.canTranslate = canTranslate;
+    this.getTranslateModelPath = getTranslateModelPath;
     this.getSettings = getSettings;
     this.getStorageDir = getStorageDir;
     this.getAudioDurationMs = getAudioDurationMs;
@@ -59,6 +68,8 @@ class LiveAsrScheduler {
     this.minGapMs = minGapMs;
     this.maxCachedTracks = maxCachedTracks;
     this.trackErrorCooldownMs = trackErrorCooldownMs;
+    this.translateBatchSize = Math.max(1, Math.min(8, Math.round(translateBatchSize)));
+    this.translateContextLines = Math.max(0, Math.min(5, Math.round(translateContextLines)));
     this.schedulingPolicy = schedulingPolicy;
 
     this.clients = new Map();       // clientId -> ClientFocus
@@ -66,11 +77,18 @@ class LiveAsrScheduler {
     this.pathKeyIndex = new Map();  // `${audioPath}\0${modelId}\0${channelMode}` -> trackKey
     this.fingerprintCache = new Map(); // audioPath -> fingerprint
     this.trackRetryAfter = new Map();  // trackKey -> timestamp
+    this.translateRetryAfter = new Map(); // trackKey -> timestamp
 
     this.runningJob = null;
     this.loopPromise = null;
     this.loopRunning = false;
     this.wakeNeeded = false;
+
+    this.activeTranslateJob = null;
+    this.translateLoopPromise = null;
+    this.translateLoopRunning = false;
+    this.translateWakeNeeded = false;
+
     this.disposed = false;
     this._seekClock = 0;
   }
@@ -404,6 +422,7 @@ class LiveAsrScheduler {
     };
     this.clients.set(clientId, focus);
     this.trackRetryAfter.delete(entry.trackKey);
+    this.translateRetryAfter.delete(entry.trackKey);
     if (entry.error) {
       entry.error = '';
       entry.status = entry.complete ? 'complete' : 'queued';
@@ -412,7 +431,9 @@ class LiveAsrScheduler {
     }
 
     await this._preemptIfNeeded(focus, entry, isSeek);
+    this._preemptTranslationIfNeeded(focus, entry, isSeek);
     this._kickLoop();
+    this.kickTranslation();
 
     const snap = this._buildTrackSnapshot(entry, positionMs);
     return {
@@ -491,12 +512,36 @@ class LiveAsrScheduler {
     return targets.length;
   }
 
+  _preemptTranslationIfNeeded(focus, entry, isSeek) {
+    const active = this.activeTranslateJob;
+    if (!active || active.preempted) return;
+    if (!isSeek && active.trackKey === entry.trackKey) return;
+    const farFromSeek = active.trackKey !== entry.trackKey
+      || Math.abs((active.batchStartMs ?? 0) - focus.positionMs) > 25_000;
+    if (farFromSeek) {
+      active.preempted = true;
+      active.controller.abort();
+    }
+  }
+
+  async stopTranslation() {
+    this.translateWakeNeeded = false;
+    if (this.activeTranslateJob && !this.activeTranslateJob.preempted) {
+      this.activeTranslateJob.preempted = true;
+      this.activeTranslateJob.controller.abort();
+    }
+    if (this.translateLoopPromise) {
+      await this.translateLoopPromise.catch(() => {});
+    }
+  }
+
   async stopAll() {
     this.clients.clear();
     if (this.runningJob && !this.runningJob.preempted) {
       this.runningJob.preempted = true;
       await this.manager.cancel(this.runningJob.taskId).catch(() => {});
     }
+    await this.stopTranslation();
     if (this.loopPromise) {
       await this.loopPromise.catch(() => {});
     }
@@ -507,11 +552,13 @@ class LiveAsrScheduler {
     this.tracks.clear();
     this.pathKeyIndex.clear();
     this.trackRetryAfter.clear();
+    this.translateRetryAfter.clear();
   }
 
   async waitUntilIdle() {
-    if (this.loopPromise) {
-      await this.loopPromise.catch(() => {});
+    while (this.loopPromise || this.translateLoopPromise) {
+      if (this.loopPromise) await this.loopPromise.catch(() => {});
+      if (this.translateLoopPromise) await this.translateLoopPromise.catch(() => {});
     }
   }
 
@@ -808,6 +855,9 @@ class LiveAsrScheduler {
 
         const anchorClient = [...this.clients.values()].find(c => c.trackKey === entry.trackKey);
         this._emitTrackUpdate(entry, anchorClient ? anchorClient.positionMs : 0, merged.added);
+        if (entry.cues.length > 0) {
+          this.kickTranslation();
+        }
       } catch (error) {
         this.runningJob = null;
         if (job.preempted || this.disposed) continue;
@@ -823,6 +873,171 @@ class LiveAsrScheduler {
         if (error?.code === 'CIRCUIT_OPEN') {
           break;
         }
+      }
+    }
+  }
+
+  kickTranslation() {
+    if (this.disposed || !this.translator) return;
+    const settings = this.getSettings();
+    if (!settings?.enabled || !settings?.translateEnabled) return;
+    this.translateWakeNeeded = true;
+    if (this.translateLoopRunning) return;
+    this.translateLoopRunning = true;
+    this.translateLoopPromise = this._runTranslateLoop().finally(() => {
+      this.translateLoopRunning = false;
+      this.translateLoopPromise = null;
+      if (this.translateWakeNeeded && !this.disposed && this.clients.size > 0) {
+        this.kickTranslation();
+      }
+    });
+  }
+
+  _selectBatchFromEntry(entry, anchorMs) {
+    if (!entry || !Array.isArray(entry.cues) || entry.cues.length === 0) return null;
+    const cues = entry.cues;
+    const isUntranslated = cue => Boolean(cue && cue.id && cue.text && !(typeof cue.translatedText === 'string' && cue.translatedText.trim()));
+
+    // P0 播放点优先：先寻找当前播放位置及之后的未译句，全部翻完再回补之前段落。
+    let startIdx = -1;
+    const pivotMs = Math.max(0, (Number(anchorMs) || 0) - 2000);
+    for (let i = 0; i < cues.length; i++) {
+      if (isUntranslated(cues[i]) && (cues[i].endMs ?? cues[i].startMs) >= pivotMs) {
+        startIdx = i;
+        break;
+      }
+    }
+    if (startIdx < 0) {
+      for (let i = 0; i < cues.length; i++) {
+        if (isUntranslated(cues[i])) {
+          startIdx = i;
+          break;
+        }
+      }
+    }
+    if (startIdx < 0) return null;
+
+    const items = [];
+    for (let i = startIdx; i < cues.length && items.length < this.translateBatchSize; i++) {
+      if (isUntranslated(cues[i])) {
+        items.push({ id: cues[i].id, text: cues[i].text, startMs: cues[i].startMs });
+      } else if (items.length > 0) {
+        // 保持上下文连续，遇到已译区段先止步发送当前连续批
+        break;
+      }
+    }
+    if (!items.length) return null;
+
+    const contextStart = Math.max(0, startIdx - this.translateContextLines);
+    const context = cues.slice(contextStart, startIdx).map(c => ({
+      text: c.text,
+      translatedText: c.translatedText || '',
+    }));
+
+    return {
+      entry,
+      trackKey: entry.trackKey,
+      anchorMs,
+      batchStartMs: items[0].startMs,
+      items,
+      context,
+    };
+  }
+
+  async _pickNextTranslateBatch() {
+    if (this.disposed || !this.translator || this.clients.size === 0) return null;
+    const settings = this.getSettings();
+    if (!settings?.enabled || !settings?.translateEnabled) return null;
+    const ready = await Promise.resolve(this.canTranslate(settings)).catch(() => false);
+    if (!ready) return null;
+
+    const now = Date.now();
+    const clientsBySeek = [...this.clients.values()].sort(
+      (a, b) => (b.lastSeekAt - a.lastSeekAt) || (b.lastFocusAt - a.lastFocusAt)
+    );
+
+    // 1. 优先翻译活跃客户端当前音轨的未译句（播放点优先）
+    for (const client of clientsBySeek) {
+      const entry = this.tracks.get(client.trackKey);
+      if (!entry) continue;
+      if ((this.translateRetryAfter.get(entry.trackKey) || 0) > now) continue;
+      const batch = this._selectBatchFromEntry(entry, client.positionMs);
+      if (batch) return { ...batch, settings };
+    }
+
+    // 2. 当前轨全部翻完后，后台为已预热的同作品音轨补译
+    const visited = new Set([...this.clients.values()].map(c => c.trackKey));
+    for (const client of clientsBySeek) {
+      for (const sibling of client.siblingTracks || []) {
+        let entry = null;
+        try {
+          const resolved = await this.resolveTrackKey({
+            audioPath: sibling.audioPath,
+            modelId: client.modelId,
+            channelMode: client.channelMode,
+          });
+          if (visited.has(resolved.trackKey)) continue;
+          visited.add(resolved.trackKey);
+          entry = this.tracks.get(resolved.trackKey) || null;
+        } catch {
+          continue;
+        }
+        if (!entry || (this.translateRetryAfter.get(entry.trackKey) || 0) > now) continue;
+        const batch = this._selectBatchFromEntry(entry, 0);
+        if (batch) return { ...batch, settings };
+      }
+    }
+
+    return null;
+  }
+
+  async _runTranslateLoop() {
+    while (!this.disposed) {
+      this.translateWakeNeeded = false;
+      const batch = await this._pickNextTranslateBatch();
+      if (!batch) break;
+
+      const controller = new AbortController();
+      const job = {
+        trackKey: batch.trackKey,
+        anchorMs: batch.anchorMs,
+        batchStartMs: batch.batchStartMs,
+        controller,
+        preempted: false,
+      };
+      this.activeTranslateJob = job;
+
+      try {
+        const modelPath = batch.settings.translateProvider === 'local'
+          ? await Promise.resolve(this.getTranslateModelPath(batch.settings.translateModelId)).catch(() => '')
+          : '';
+        const translated = await this.translator.translateBatch({
+          items: batch.items,
+          context: batch.context,
+          settings: batch.settings,
+          modelPath,
+          signal: controller.signal,
+        });
+
+        this.activeTranslateJob = null;
+        if (this.disposed || job.preempted) continue;
+
+        const patched = patchCueTranslations(batch.entry, translated);
+        if (patched.changed) {
+          await writeCacheEntry(this.getStorageDir(), batch.entry).catch(err => this.logError('live-asr persist translation', err));
+          const anchorClient = [...this.clients.values()].find(c => c.trackKey === batch.entry.trackKey);
+          this._emitTrackUpdate(batch.entry, anchorClient ? anchorClient.positionMs : 0, patched.updatedCues);
+        } else {
+          // 防止模型返回空结果导致同一批次死循环重试
+          this.translateRetryAfter.set(batch.trackKey, Date.now() + this.trackErrorCooldownMs);
+        }
+      } catch (error) {
+        this.activeTranslateJob = null;
+        if (job.preempted || this.disposed || error?.code === 'ABORT_ERR') continue;
+
+        this.translateRetryAfter.set(batch.trackKey, Date.now() + this.trackErrorCooldownMs);
+        this.logError('live-asr translate', error);
+        if (error?.code === 'CIRCUIT_OPEN') break;
       }
     }
   }

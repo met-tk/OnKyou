@@ -52,6 +52,13 @@ contextBridge.exposeInMainWorld('onkyou', Object.freeze({
   downloadLiveAsrModel: invoke('downloadLiveAsrModel'),
   importLiveAsrModel: invoke('importLiveAsrModel'),
   deleteLiveAsrModel: invoke('deleteLiveAsrModel'),
+  downloadLiveAsrTranslateRuntime: invoke('downloadLiveAsrTranslateRuntime'),
+  importLiveAsrTranslateRuntime: invoke('importLiveAsrTranslateRuntime'),
+  downloadLiveAsrTranslateModel: invoke('downloadLiveAsrTranslateModel'),
+  importLiveAsrTranslateModel: invoke('importLiveAsrTranslateModel'),
+  deleteLiveAsrTranslateModel: invoke('deleteLiveAsrTranslateModel'),
+  unloadLiveAsrTranslateModel: invoke('unloadLiveAsrTranslateModel'),
+  applyLiveAsrRecommendation: invoke('applyLiveAsrRecommendation'),
   pickLiveAsrStorageDir: invoke('pickLiveAsrStorageDir'),
   openLiveAsrFolder: invoke('openLiveAsrFolder'),
   onLiveAsrUpdate: callback => {
