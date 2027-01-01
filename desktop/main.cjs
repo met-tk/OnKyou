@@ -287,20 +287,6 @@ function startMainProcess() {
     const audioPath = await library.registeredPath(workId, trackPath, ['audio']);
     return { workId, trackPath, audioPath };
   }
-  async function resolveDesktopSiblingAudioTracks(workId, currentTrackPath) {
-    const entries = await library.getEntries(workId).catch(() => []);
-    const siblings = [];
-    for (const entry of entries) {
-      if (!entry || entry.type !== 'audio' || entry.path === currentTrackPath) continue;
-      try {
-        const audioPath = await library.registeredPath(workId, entry.path, ['audio']);
-        siblings.push({ workId, trackPath: entry.path, audioPath });
-      } catch {
-        // 跳过单个无法访问的音频文件。
-      }
-    }
-    return siblings;
-  }
   const audioFocus = createAudioFocus({
     dataDir, packaged: app.isPackaged, testMode,
     onChange: state => {
@@ -952,7 +938,6 @@ function startMainProcess() {
       }
       const positionMs = Number.isFinite(req.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(req.positionMs))) : 0;
       const durationMs = Number.isFinite(req.durationMs) && req.durationMs > 0 ? Math.min(86_400_000, Math.round(req.durationMs)) : undefined;
-      const siblingTracks = await resolveDesktopSiblingAudioTracks(workId, trackPath);
       const payload = {
         clientId: 'desktop',
         workId,
@@ -963,7 +948,6 @@ function startMainProcess() {
         seek: Boolean(req.seek),
         ...(req.channelMode ? { channelMode: req.channelMode } : {}),
         ...(durationMs !== undefined ? { durationMs } : {}),
-        siblingTracks,
       };
       return withLiveAsr(
         () => syncClient.liveAsrFocus(payload),

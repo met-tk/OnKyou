@@ -339,7 +339,7 @@ test('Sidecar 管理器：严禁 anime-whisper 传 initial_prompt、CUDA_OOM 自
   assert.equal(manager.circuitOpen, false);
 });
 
-test('三级调度器：P0 Seek 抢占 P1、full-track 全轨回补与 P2 同作品音轨后台预热', async t => {
+test('P0 Seek 抢占 P1、整轨补齐后自动保存并释放，不预热其他音轨', async t => {
   const root = await makeTempDir('onkyou-asr-sched-');
   t.after(() => fsp.rm(root, { recursive: true, force: true }));
 
@@ -403,7 +403,6 @@ test('三级调度器：P0 Seek 抢占 P1、full-track 全轨回补与 P2 同作
     schedulerOptions: {
       p0WindowMs: 15_000,
       p1WindowMs: 20_000,
-      p2WindowMs: 20_000,
       overlapMs: 2_500,
     },
   });
@@ -445,7 +444,7 @@ test('三级调度器：P0 Seek 抢占 P1、full-track 全轨回补与 P2 同作
   });
   assert.equal(seekRes.sessionActive, true);
 
-  // 等待全轨 + P2 同作品音轨预热全部完成
+  // 等待当前音轨完成
   await service.scheduler.waitUntilIdle();
 
   // 1. 验证 P1 曾被 Seek 触发 cancel 中断，且随后立即调度了 60s 的 P0！
@@ -468,15 +467,19 @@ test('三级调度器：P0 Seek 抢占 P1、full-track 全轨回补与 P2 同作
   assert.equal(deltaReset.reset, true);
   assert.equal(deltaReset.cues.length, delta1.cues.length);
 
-  // 3. 验证 P2 已在后台预热完同作品的 track2 并落盘缓存
+  // 3. 即使旧客户端传入其他音轨也不会预热，整轨完成后退出进程。
   const delta2 = await service.getTrackDelta({ audioPath: track2, afterSeq: 0 });
-  assert.equal(delta2.complete, true);
-  assert.deepEqual(delta2.coveredRanges, [[0, 30_000]]);
-  assert.ok(delta2.cues.length >= 2);
+  assert.equal(delta2.complete, false);
+  assert.deepEqual(delta2.coveredRanges, []);
+  assert.ok(backend.transcribeCalls.every(call => call.audioPath === track1));
+  assert.equal(backend.running, false);
+  assert.equal(backend.shutdownCalls, 1);
 
-  // 4. 验证原始音声文件夹未被写入任何缓存文件
+  // 4. 未启用翻译时只保存进度及原文，不自动生成空白的译文。
   const workDirFiles = await fsp.readdir(workDir);
-  assert.deepEqual(workDirFiles.sort(), ['01_intro.wav', '02_whisper.wav']);
+  assert.deepEqual(workDirFiles.sort(), [
+    '.01_intro.wav.onkyou.asr.json', '01_intro.wav', '01_intro.wav.onkyou.original.srt', '02_whisper.wav',
+  ]);
 
   // 5. 验证导出 SRT 正常落盘且可解析
   const exported = await service.exportSrt({
@@ -877,7 +880,11 @@ test('桌面端与手机端实时字幕开关解耦：电脑开关关闭时手�
   }
   assert.ok(delta && delta.cues.some(c => c.translatedText === '译:おはよう'), '桌面关闭时手机仍应完成识别与翻译');
 
-  // 2. 桌面临时打开再关闭开关，不得误杀活跃的手机会话，也不得提前卸载显存。
+  await service.scheduler.waitUntilIdle();
+  assert.equal(asrBackend.running, false);
+  assert.equal(mockTranslatorBackend.running, false);
+  assert.equal(unloadTransCount, 1);
+  // 2. 桌面临时打开再关闭开关，不得误杀手机的缓存会话。
   currentSettings = { ...currentSettings, enabled: true };
   await service.updateSettings(currentSettings);
   currentSettings = { ...currentSettings, enabled: false };

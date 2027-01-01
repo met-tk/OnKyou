@@ -289,6 +289,8 @@ async function checkSeekLayout(selector) {
     await membership.click();
     await poll(() => page.evaluate(() => window.onkyou.getLibrary()), library => library.playlists[0].workIds.includes(work.id), 'restore index');
     await poll(() => membership.isEnabled(), enabled => enabled, 'playlist operation settled');
+    // Let the dialog's Escape handler observe the committed non-busy state.
+    await picker.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.keyboard.press('Escape'); await picker.waitFor({ state: 'hidden' });
     await page.locator('nav.playlist-shortcuts').getByRole('button', { name: /睡前听/ }).click();
     assert.equal(await page.locator('.work-card').count(), 1);
@@ -304,6 +306,8 @@ async function checkSeekLayout(selector) {
     await page.getByRole('button', { name: '全部文件', exact: true }).click();
     await page.locator('.track-row').filter({ hasText: '作品说明.txt' }).click();
     assert.match(await page.getByRole('dialog').innerText(), /音境自动化测试/);
+    // Focus and the Escape listener are installed together after the preview mounts.
+    await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '关闭预览');
     await page.keyboard.press('Escape'); await page.getByRole('dialog').waitFor({ state: 'hidden' });
     await page.locator('.track-row').filter({ hasText: '有SE' }).click();
     assert.match(await page.locator('.track-list-header').innerText(), /有SE/);

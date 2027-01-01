@@ -668,27 +668,6 @@ class LanServer {
     };
   }
 
-  async resolveWorkSiblingAudioTracks(workId, currentTrackPath) {
-    const indexed = this.getWorkEntryIndex(workId);
-    if (!indexed) return [];
-    const siblings = [];
-    for (const entry of indexed.publicEntries) {
-      if (entry.type !== 'audio' || entry.path === currentTrackPath) continue;
-      try {
-        const audioPath = await this.library.registeredPath(workId, entry.path, ['audio']);
-        siblings.push({
-          workId,
-          trackId: entry.id,
-          trackPath: entry.path,
-          audioPath,
-        });
-      } catch {
-        // 跳过单个无法访问或已被替换的音轨，不影响当前主音轨。
-      }
-    }
-    return siblings;
-  }
-
   async handleLiveSubtitlesStatusRoute(req, res, parts) {
     if (parts.length !== 3 || parts[2] !== 'status') {
       json(res, 404, { error: '实时字幕接口不存在。' });
@@ -869,7 +848,6 @@ class LanServer {
       }
       const positionMs = Number.isFinite(body.positionMs) ? Math.max(0, Math.min(86_400_000, Math.round(body.positionMs))) : 0;
       const durationMs = Number.isFinite(body.durationMs) && body.durationMs > 0 ? Math.min(86_400_000, Math.round(body.durationMs)) : undefined;
-      const siblingTracks = await this.resolveWorkSiblingAudioTracks(workId, track.path);
       try {
         const result = await this.liveAsr.focusTrack({
           clientId,
@@ -882,7 +860,6 @@ class LanServer {
           seek: Boolean(body.seek),
           ...(body.channelMode ? { channelMode: body.channelMode } : {}),
           ...(durationMs !== undefined ? { durationMs } : {}),
-          siblingTracks,
         });
         json(res, 200, {
           sessionActive: Boolean(result?.sessionActive),

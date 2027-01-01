@@ -13,10 +13,7 @@ const {
 } = require('./live-asr-manifest.cjs');
 const {
   atomicReplaceFile,
-  computeAudioFingerprint,
-  buildCacheKey,
   formatSrt,
-  readCacheEntry,
   getCacheDirStats,
   clearCacheDir,
 } = require('./live-asr-cache.cjs');
@@ -551,6 +548,8 @@ class LiveAsrService {
         this.manager.inspectModel(modelId),
       ]);
       if (!runtime.ready || !model.ready) {
+        await this.scheduler.stopClient(clientId);
+        await this.scheduler.saveExistingProgress(entry, path.resolve(req.audioPath));
         const snap = this.scheduler.getTrackSnapshot(entry.trackKey, req.positionMs || 0);
         return {
           sessionActive: false,
@@ -581,7 +580,7 @@ class LiveAsrService {
       clientId,
       modelId,
       channelMode,
-    });
+    }, entry);
   }
 
   async getTrackDelta(req = {}) {
@@ -656,15 +655,7 @@ class LiveAsrService {
       if (snap.cues.length > 0) entry = snap;
     }
     if (!entry && audioPath) {
-      const resolved = await this.scheduler.resolveTrackKey({ audioPath, modelId, channelMode });
-      const snap = this.scheduler.getTrackSnapshot(resolved.trackKey);
-      if (snap.cues.length > 0) {
-        entry = snap;
-      } else {
-        const fingerprint = resolved.fingerprint || await computeAudioFingerprint(audioPath);
-        const cacheKey = buildCacheKey({ fingerprint, modelId, channelMode });
-        entry = await readCacheEntry(this.getStoragePaths().baseDir, cacheKey);
-      }
+      entry = await this.scheduler.ensureTrackEntry({ audioPath, modelId, channelMode });
     }
 
     if (!entry || !Array.isArray(entry.cues) || entry.cues.length === 0) {

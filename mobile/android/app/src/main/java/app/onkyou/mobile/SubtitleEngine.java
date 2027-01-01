@@ -22,6 +22,7 @@ import java.util.regex.Pattern;
 
 final class SubtitleEngine {
     private static final String[] SUBTITLE_EXTS = { ".lrc", ".vtt", ".srt", ".ass", ".ssa" };
+    private static final Pattern LIVE_EXPORT_RE = Pattern.compile("(?i)\\.onkyou\\.(?:original|translated|bilingual)\\.srt$");
     private static final Pattern LRC_TIME_RE = Pattern.compile("\\[(\\d{1,3}):(\\d{1,2})(?:[.:](\\d{1,3}))?]");
     private static final Pattern LRC_OFFSET_RE = Pattern.compile("(?i)^\\[offset\\s*:\\s*([+-]?\\d+)\\s*]$");
     private static final Pattern LRC_META_RE = Pattern.compile("(?i)^\\[(?:ti|ar|al|by|re|ve|length|tool|total|key|offset)\\s*:.*]$");
@@ -522,6 +523,13 @@ final class SubtitleEngine {
             if (score > 0 && ".lrc".equalsIgnoreCase(subExt)) score += 15;
             else if (score > 0 && ".vtt".equalsIgnoreCase(subExt)) score += 10;
 
+            // A partially generated track must never displace a manually supplied subtitle.
+            if (LIVE_EXPORT_RE.matcher(subName).find()) {
+                String source = LIVE_EXPORT_RE.matcher(subName).replaceFirst("");
+                boolean shortened = trackName.length() > 220 && source.startsWith(trackName.substring(0, 200) + "~");
+                if (!sameDir || (!source.equalsIgnoreCase(trackName) && !shortened)) continue;
+                score = 0;
+            }
             boolean matched = score >= 180;
             JSONObject item = new JSONObject()
                     .put("id", subId)

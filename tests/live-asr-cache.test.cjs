@@ -43,6 +43,8 @@ test('实时字幕设置清洗与模型 URL 清单生成（官方源与 hf-mirro
   assert.deepEqual(defaults, DEFAULT_LIVE_ASR_SETTINGS);
   assert.equal(defaults.enabled, true);
   assert.equal(defaults.autoStartNoSubtitle, true);
+  assert.equal(defaults.saveBesideAudio, true);
+  assert.equal(sanitizeLiveAsrSettings({ saveBesideAudio: false }).saveBesideAudio, false);
   assert.equal(defaults.allowLanClients, true);
   assert.equal(defaults.modelId, 'anime-whisper-ct2-fp16');
   assert.equal(defaults.channelMode, 'dual-merge');

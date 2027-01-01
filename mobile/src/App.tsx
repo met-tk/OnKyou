@@ -2680,14 +2680,11 @@ function App() {
       const cached = readCachedLiveSubtitle(cacheKey, liveHostStatusRef.current?.modelId || undefined);
       if (cached && cached.cues.length > 0) {
         const nextDuration = cached.durationMs || playbackRef.current.durationMs || 0;
-        const hostWantsTranslate = Boolean(
-          liveHostStatusRef.current?.translateEnabled && liveHostStatusRef.current?.translateAvailable,
-        );
-        const cachedHasTranslations = cached.cues.some(cue => Boolean(cue.translatedText));
+        // 旧版手机缓存只有字幕，没有宿主的批次序号。先显示本地结果，再从宿主拉一次完整快照。
         const hydrated: LiveSubtitleTrackState = {
           trackKey,
           phase: 'complete',
-          seq: cachedHasTranslations || !hostWantsTranslate ? cached.cues.length : 0,
+          seq: 0,
           cues: cached.cues,
           coveredRanges: cached.coveredRanges.length > 0
             ? cached.coveredRanges
@@ -2703,26 +2700,10 @@ function App() {
         if (selectedSubtitleIdRef.current === null || selectedSubtitleIdRef.current === LIVE_ASR_SUBTITLE_ID) {
           setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
         }
-        liveManualNoticeRef.current = false;
-        if (!hostWantsTranslate || cachedHasTranslations) {
-          return;
-        }
       }
     }
 
-    if (!forceFresh && liveSessionRef.current.trackKey === trackKey && liveSessionRef.current.phase === 'complete') {
-      const hostWantsTranslate = Boolean(
-        liveHostStatusRef.current?.translateEnabled && liveHostStatusRef.current?.translateAvailable,
-      );
-      const allTranslated = liveSessionRef.current.cues.length > 0
-        && liveSessionRef.current.cues.every(cue => Boolean(cue.translatedText));
-      if (!hostWantsTranslate || allTranslated || !playbackRef.current.playing) {
-        if (selectedSubtitleIdRef.current === null) {
-          setSelectedSubtitleId(LIVE_ASR_SUBTITLE_ID);
-        }
-        return;
-      }
-    }
+    const cachedPreview = liveSessionRef.current.trackKey === trackKey && liveSessionRef.current.fromCache;
 
     let active = true;
     let wakeTimer: number | null = null;
@@ -2746,9 +2727,11 @@ function App() {
       const notifyManual = liveManualNoticeRef.current;
       liveManualNoticeRef.current = false;
 
-      let status = liveHostStatusRef.current;
+      const previousStatus = liveHostStatusRef.current;
+      let status = previousStatus;
       const statusAge = Date.now() - liveStatusFetchedAtRef.current;
       const shouldProbe = forceFresh
+        || cachedPreview
         || !status
         || (status.sidecarState !== 'unsupported' && (!status.available || !status.runtimeReady || !status.modelReady || statusAge > 15_000));
 
@@ -2764,6 +2747,9 @@ function App() {
         liveHostStatusRef.current = status;
       }
 
+      if (cachedPreview && (!status?.allowLanClients || ['offline', 'unauthorized', 'unsupported'].includes(status.sidecarState))) {
+        return;
+      }
       if (!status || status.sidecarState === 'unsupported') {
         setLiveSession(prev => ({
           ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
@@ -2783,16 +2769,6 @@ function App() {
         if (notifyManual) showToast(msg);
         return;
       }
-      if (!status.runtimeReady || !status.modelReady) {
-        const msg = status.error || '电脑端尚未部署实时字幕运行时或模型';
-        setLiveSession(prev => ({
-          ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
-          phase: 'disabled',
-          error: msg,
-        }));
-        if (notifyManual) showToast(msg);
-        return;
-      }
       if (status.sidecarState === 'offline' || status.sidecarState === 'unauthorized') {
         const msg = status.error || '当前无法连接电脑实时字幕服务';
         setLiveSession(prev => ({
@@ -2803,7 +2779,8 @@ function App() {
         if (notifyManual) showToast(msg);
         return;
       }
-      if (!status.available) {
+      // 全局 available 描述识别引擎。缺少运行时或模型时，已配对设备仍能读取该音轨的缓存。
+      if (!status.available && status.runtimeReady && status.modelReady) {
         const msg = status.error || '电脑端实时字幕服务暂不可用';
         setLiveSession(prev => ({
           ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
@@ -2833,6 +2810,8 @@ function App() {
       });
       if (!active) return;
 
+      const readOnly = focusRes.status === 'unavailable' && focusRes.seq > 0;
+      if (cachedPreview && !readOnly && !focusRes.sessionActive && focusRes.status !== 'complete') return;
       if (focusRes.status === 'unsupported') {
         setLiveSession(prev => ({
           ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
@@ -2841,7 +2820,7 @@ function App() {
         }));
         return;
       }
-      if (focusRes.status === 'disabled' || focusRes.status === 'forbidden' || focusRes.status === 'unavailable' || focusRes.status === 'not-ready') {
+      if (focusRes.status === 'disabled' || focusRes.status === 'forbidden' || (focusRes.status === 'unavailable' && !readOnly) || focusRes.status === 'not-ready') {
         const msg = focusRes.error || '电脑端未开启或未就绪实时字幕';
         setLiveSession(prev => ({
           ...(prev.trackKey === trackKey ? prev : emptyLiveSubtitleSession(trackKey)),
@@ -2860,7 +2839,7 @@ function App() {
         }));
         return;
       }
-      if (!focusRes.sessionActive && focusRes.status !== 'complete') {
+      if (!readOnly && !focusRes.sessionActive && focusRes.status !== 'complete') {
         const inactivePhase: LiveSubtitlePhase = focusRes.status === 'paused'
           ? 'paused'
           : (focusRes.status === 'stopped' || focusRes.status === 'idle')
@@ -2876,21 +2855,20 @@ function App() {
         return;
       }
 
-      activeLanFocusRef.current = { workId, trackId };
-      let currentSeq = liveSessionRef.current.trackKey === trackKey && !forceFresh
+      if (focusRes.sessionActive) activeLanFocusRef.current = { workId, trackId };
+      const resumeDelta = liveSessionRef.current.trackKey === trackKey && !forceFresh && !cachedPreview
+        && previousStatus?.modelId === status.modelId && liveSessionRef.current.seq <= focusRes.seq;
+      let currentSeq = resumeDelta
         ? liveSessionRef.current.seq
         : 0;
       let currentCues = liveSessionRef.current.trackKey === trackKey
         ? liveSessionRef.current.cues
         : [];
-      let currentRanges = liveSessionRef.current.trackKey === trackKey
-        ? liveSessionRef.current.coveredRanges
-        : [];
+      let currentRanges = focusRes.coveredRanges;
       let currentDuration = focusRes.durationMs
         || (liveSessionRef.current.trackKey === trackKey ? liveSessionRef.current.durationMs : 0)
         || playbackRef.current.durationMs
         || 0;
-      if (focusRes.coveredRanges.length > 0) currentRanges = focusRes.coveredRanges;
 
       setLiveSession({
         trackKey,
@@ -2906,13 +2884,14 @@ function App() {
         bufferedUntilMs: focusRes.bufferedUntilMs,
         progressPct: focusRes.progressPct,
         error: focusRes.error,
-        fromCache: false,
+        fromCache: cachedPreview,
       });
 
       let lastFocusSentAt = Date.now();
       let lastFocusPosMs = initPosMs;
       let consecutiveFailures = 0;
       let idleTranslationPolls = 0;
+      let savedCompleteSeq = -1;
       const hostTranslateActiveNow = Boolean(status.translateEnabled && status.translateAvailable);
 
       while (active) {
@@ -2955,7 +2934,7 @@ function App() {
         }
         consecutiveFailures = 0;
 
-        if (delta.reset) {
+        if (delta.reset || currentSeq === 0) {
           currentCues = mergeLiveSubtitleCues([], delta.cues);
           currentRanges = delta.coveredRanges;
           currentSeq = delta.seq;
@@ -2985,19 +2964,20 @@ function App() {
 
         setLiveSession({
           trackKey,
-          phase: nextPhase,
+          phase: readOnly ? 'paused' : nextPhase,
           seq: currentSeq,
           cues: currentCues,
           coveredRanges: currentRanges,
           durationMs: currentDuration,
           bufferedUntilMs: delta.bufferedUntilMs,
           progressPct: isComplete ? 100 : delta.progressPct,
-          error: delta.error,
+          error: readOnly ? focusRes.error : delta.error,
           fromCache: false,
         });
 
+        if (readOnly) return;
         if (isComplete) {
-          if (currentCues.length > 0) {
+          if (currentCues.length > 0 && (delta.reset || savedCompleteSeq !== currentSeq)) {
             writeCachedLiveSubtitle({
               key: cacheKey,
               modelId: status.modelId || '',
@@ -3007,8 +2987,9 @@ function App() {
                 : (currentDuration > 0 ? [[0, currentDuration]] : []),
               cues: currentCues,
             });
+            savedCompleteSeq = currentSeq;
           }
-          const hasUntranslated = hostTranslateActiveNow && currentCues.some(cue => !cue.translatedText);
+          const hasUntranslated = hostTranslateActiveNow && currentCues.some(cue => !cue.translatedText?.trim());
           if (!hasUntranslated || !playingNow) {
             return;
           }

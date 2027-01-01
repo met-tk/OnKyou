@@ -1,7 +1,9 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { readTrackProgress, writeTrackSubtitles } = require('./live-asr-export.cjs');
 const { LIVE_ASR_PRESET_VERSION } = require('./live-asr-manifest.cjs');
 const {
   computeAudioFingerprint,
@@ -12,18 +14,43 @@ const {
   patchCueTranslations,
   calculateCoverageStats,
   createEmptyCacheEntry,
+  snapshotCacheEntry,
   readCacheEntry,
   writeCacheEntry,
 } = require('./live-asr-cache.cjs');
 
 const DEFAULT_P0_WINDOW_MS = 15_000;
 const DEFAULT_P1_WINDOW_MS = 20_000;
-const DEFAULT_P2_WINDOW_MS = 20_000;
 const DEFAULT_OVERLAP_MS = 2_500;
 const DEFAULT_LOOKAHEAD_MS = 90_000;
-const DEFAULT_MIN_GAP_MS = 250;
+const DEFAULT_MIN_GAP_MS = 1;
 const DEFAULT_MAX_CACHED_TRACKS = 32;
 const DEFAULT_TRACK_ERROR_COOLDOWN_MS = 5_000;
+
+// 两台电脑可能分别听过同一音轨的不同部分。合并覆盖区间，并保留已翻译的定稿句。
+function mergeTrackProgress(cached, local) {
+  if (!cached || !local) return cached || local;
+  const [base, other] = local.seq > cached.seq ? [local, cached] : [cached, local];
+  const byTime = new Map(base.cues.map(cue => [JSON.stringify([cue.startMs, cue.endMs, cue.text]), cue]));
+  const additions = [];
+  const translations = [];
+  for (const cue of other.cues) {
+    const known = byTime.get(JSON.stringify([cue.startMs, cue.endMs, cue.text]));
+    if (!known) additions.push(cue);
+    else if (!known.translatedText && cue.translatedText) {
+      translations.push({ id: known.id, translatedText: cue.translatedText });
+    }
+  }
+  if (additions.length) {
+    const merged = mergeSegmentCues(base.cues, additions, base.seq + 1);
+    base.cues = merged.cues;
+    base.seq = merged.nextSeq - 1;
+  }
+  if (translations.length) patchCueTranslations(base, translations);
+  base.coveredRanges = mergeCoveredRanges([...base.coveredRanges, ...other.coveredRanges]);
+  base.durationMs = base.durationMs || other.durationMs;
+  return base;
+}
 
 class LiveAsrScheduler {
   constructor({
@@ -38,7 +65,6 @@ class LiveAsrScheduler {
     logError = () => {},
     p0WindowMs = DEFAULT_P0_WINDOW_MS,
     p1WindowMs = DEFAULT_P1_WINDOW_MS,
-    p2WindowMs = DEFAULT_P2_WINDOW_MS,
     overlapMs = DEFAULT_OVERLAP_MS,
     lookaheadMs = DEFAULT_LOOKAHEAD_MS,
     minGapMs = DEFAULT_MIN_GAP_MS,
@@ -46,7 +72,7 @@ class LiveAsrScheduler {
     trackErrorCooldownMs = DEFAULT_TRACK_ERROR_COOLDOWN_MS,
     translateBatchSize = 4,
     translateContextLines = 3,
-    // 预留调度策略开关：当前默认 'priority'（P0/P1/P2 三级抢占），
+    // 预留调度策略开关：当前默认 'priority'（P0/P1 两级抢占），
     // 未来多端并发扩展可无缝接入 'edf'（Earliest Deadline First，按各客户端播放截止时间 deadlineMs 动态排序）。
     schedulingPolicy = 'priority',
   }) {
@@ -62,7 +88,6 @@ class LiveAsrScheduler {
 
     this.p0WindowMs = p0WindowMs;
     this.p1WindowMs = p1WindowMs;
-    this.p2WindowMs = p2WindowMs;
     this.overlapMs = overlapMs;
     this.lookaheadMs = lookaheadMs;
     this.minGapMs = minGapMs;
@@ -74,8 +99,9 @@ class LiveAsrScheduler {
 
     this.clients = new Map();       // clientId -> ClientFocus
     this.tracks = new Map();        // trackKey (cacheKey) -> TrackEntry
-    this.pathKeyIndex = new Map();  // `${audioPath}\0${modelId}\0${channelMode}` -> trackKey
-    this.fingerprintCache = new Map(); // audioPath -> fingerprint
+    this.fingerprintCache = new Map(); // audioPath -> { signature, fingerprint }
+    this.pendingLoads = new Map();
+    this.pendingSaves = new Map();
     this.trackRetryAfter = new Map();  // trackKey -> timestamp
     this.translateRetryAfter = new Map(); // trackKey -> timestamp
 
@@ -108,14 +134,16 @@ class LiveAsrScheduler {
 
   async _resolveFingerprint(audioPath) {
     const normalized = this._normalizeAudioPath(audioPath);
+    const stat = await fsp.stat(normalized);
+    const signature = [stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino].join(':');
     const cached = this.fingerprintCache.get(normalized);
-    if (cached) return cached;
+    if (cached?.signature === signature) return cached.fingerprint;
     const fp = await computeAudioFingerprint(normalized);
     if (this.fingerprintCache.size >= 256) {
       const oldestKey = this.fingerprintCache.keys().next().value;
       if (oldestKey) this.fingerprintCache.delete(oldestKey);
     }
-    this.fingerprintCache.set(normalized, fp);
+    this.fingerprintCache.set(normalized, { signature, fingerprint: fp });
     return fp;
   }
 
@@ -124,10 +152,6 @@ class LiveAsrScheduler {
     const settings = this.getSettings();
     const effectiveModelId = modelId || settings.modelId;
     const effectiveChannelMode = channelMode || settings.channelMode;
-    const indexKey = `${normalized}\0${effectiveModelId}\0${effectiveChannelMode}\0${presetVersion}`;
-    const existing = this.pathKeyIndex.get(indexKey);
-    if (existing) return { trackKey: existing, fingerprint: this.fingerprintCache.get(normalized) || null, modelId: effectiveModelId, channelMode: effectiveChannelMode };
-
     const fingerprint = await this._resolveFingerprint(normalized);
     const trackKey = buildCacheKey({
       fingerprint,
@@ -135,84 +159,99 @@ class LiveAsrScheduler {
       channelMode: effectiveChannelMode,
       presetVersion,
     });
-    this.pathKeyIndex.set(indexKey, trackKey);
     return { trackKey, fingerprint, modelId: effectiveModelId, channelMode: effectiveChannelMode };
+  }
+
+  async _loadEntry(audioPath, resolved, durationMs) {
+    const { trackKey, fingerprint, modelId, channelMode } = resolved;
+    const [cached, local] = await Promise.all([
+      readCacheEntry(this.getStorageDir(), trackKey).catch(() => null),
+      readTrackProgress(audioPath, trackKey).catch(() => null),
+    ]);
+    const matches = row => row && row.fingerprint === fingerprint && row.modelId === modelId
+      && row.channelMode === channelMode && row.presetVersion === LIVE_ASR_PRESET_VERSION;
+    const persisted = mergeTrackProgress(matches(cached) ? cached : null, matches(local) ? local : null);
+    let duration = Math.max(0, Math.round(Number(durationMs) || 0)) || persisted?.durationMs || 0;
+    if (!duration) {
+      const probed = await Promise.resolve(this.getAudioDurationMs(audioPath)).catch(() => 0);
+      if (Number.isFinite(probed) && probed > 0) duration = Math.round(probed);
+    }
+    const entry = {
+      ...(persisted || createEmptyCacheEntry({ cacheKey: trackKey, fingerprint, modelId, channelMode })),
+      trackKey, audioPath, durationMs: duration,
+      workId: null, trackId: null, trackPath: null,
+      status: persisted?.coveredRanges.length || persisted?.cues.length ? 'ready' : 'idle',
+      error: '',
+      lastTouchedAt: Date.now(),
+      savedPaths: new Set(),
+    };
+    // 旧版可能留下 complete 标志与实际覆盖范围不一致的记录，不能跳过空洞。
+    entry.complete = duration > 0 && !findMissingRanges(entry.coveredRanges, 0, duration, this.minGapMs).length;
+    if (entry.complete) entry.status = 'complete';
+    this._storeTrackEntry(entry);
+    return entry;
   }
 
   async ensureTrackEntry({ audioPath, workId = null, trackId = null, trackPath = null, durationMs = 0, modelId, channelMode }) {
     const normalized = this._normalizeAudioPath(audioPath);
     const resolved = await this.resolveTrackKey({ audioPath: normalized, modelId, channelMode });
     const { trackKey } = resolved;
-
     let entry = this.tracks.get(trackKey);
     if (!entry) {
-      const storageDir = this.getStorageDir();
-      const persisted = await readCacheEntry(storageDir, trackKey).catch(() => null);
-      const fingerprint = resolved.fingerprint || persisted?.fingerprint || await this._resolveFingerprint(normalized);
-      let resolvedDuration = Math.max(0, Math.round(Number(durationMs) || 0));
-      if (resolvedDuration <= 0 && persisted?.durationMs > 0) {
-        resolvedDuration = persisted.durationMs;
+      let loading = this.pendingLoads.get(trackKey);
+      if (!loading) {
+        loading = this._loadEntry(normalized, resolved, durationMs)
+          .finally(() => this.pendingLoads.delete(trackKey));
+        this.pendingLoads.set(trackKey, loading);
       }
-      if (resolvedDuration <= 0) {
-        const probed = await Promise.resolve(this.getAudioDurationMs(normalized)).catch(() => 0);
-        if (Number.isFinite(probed) && probed > 0) {
-          resolvedDuration = Math.round(probed);
+      entry = await loading;
+    }
+    entry.audioPath = normalized;
+    if (workId != null) entry.workId = workId;
+    if (trackId != null) entry.trackId = trackId;
+    if (trackPath != null) entry.trackPath = trackPath;
+    if (Number.isFinite(durationMs) && durationMs > 0 && entry.durationMs <= 0) {
+      entry.durationMs = Math.round(durationMs);
+      entry.complete = !findMissingRanges(entry.coveredRanges, 0, entry.durationMs, this.minGapMs).length;
+      if (entry.complete) entry.status = 'complete';
+    }
+    entry.lastTouchedAt = Date.now();
+    return entry;
+  }
+
+  _persist(entry, audioPath = entry.audioPath) {
+    const snapshot = snapshotCacheEntry(entry);
+    const storageDir = this.getStorageDir();
+    const paths = new Set([audioPath]);
+    for (const client of this.clients.values()) {
+      if (client.trackKey === entry.trackKey) paths.add(client.audioPath);
+    }
+    // 串行提交同一音轨的分段和补译，两个保存位置独立容错。
+    const previous = this.pendingSaves.get(entry.trackKey) || Promise.resolve();
+    const saving = previous.then(async () => {
+      await writeCacheEntry(storageDir, snapshot).catch(err => this.logError('live-asr persist cache', err));
+      if (this.getSettings().saveBesideAudio === false) return;
+      for (const target of paths) {
+        entry.savedPaths.add(target);
+        try {
+          await writeTrackSubtitles(target, snapshot);
+        } catch (err) {
+          this.logError('live-asr save beside audio', err);
         }
       }
+    }).finally(() => {
+      if (this.pendingSaves.get(entry.trackKey) === saving) this.pendingSaves.delete(entry.trackKey);
+    });
+    this.pendingSaves.set(entry.trackKey, saving);
+    return saving;
+  }
 
-      if (persisted) {
-        entry = {
-          ...persisted,
-          trackKey,
-          audioPath: normalized,
-          workId,
-          trackId,
-          trackPath,
-          durationMs: resolvedDuration || persisted.durationMs,
-          status: persisted.complete ? 'complete' : (persisted.cues.length > 0 ? 'ready' : 'idle'),
-          error: '',
-          lastTouchedAt: Date.now(),
-        };
-      } else {
-        entry = {
-          ...createEmptyCacheEntry({
-            cacheKey: trackKey,
-            fingerprint,
-            modelId: resolved.modelId,
-            channelMode: resolved.channelMode,
-            durationMs: resolvedDuration,
-          }),
-          trackKey,
-          audioPath: normalized,
-          workId,
-          trackId,
-          trackPath,
-          status: 'idle',
-          error: '',
-          lastTouchedAt: Date.now(),
-        };
-      }
-      this._storeTrackEntry(entry);
-    } else {
-      entry.audioPath = normalized;
-      if (workId !== null && workId !== undefined) entry.workId = workId;
-      if (trackId !== null && trackId !== undefined) entry.trackId = trackId;
-      if (trackPath !== null && trackPath !== undefined) entry.trackPath = trackPath;
-      if (Number.isFinite(durationMs) && durationMs > 0 && entry.durationMs <= 0) {
-        entry.durationMs = Math.round(durationMs);
-      }
-      entry.lastTouchedAt = Date.now();
-    }
-
-    if (entry.durationMs > 0 && !entry.complete) {
-      const missing = findMissingRanges(entry.coveredRanges, 0, entry.durationMs, this.minGapMs);
-      if (missing.length === 0) {
-        entry.complete = true;
-        entry.status = 'complete';
-      }
-    }
-
-    return entry;
+  async saveExistingProgress(entry, audioPath) {
+    if (this.getSettings().saveBesideAudio === false || entry.savedPaths.has(audioPath)) return;
+    if (!entry.cues.length && !entry.coveredRanges.length) return;
+    // 旧版应用缓存、迁移过来的作品及相同音频的其他路径，在首次收听时补齐副本。
+    entry.savedPaths.add(audioPath);
+    await this._persist(entry, audioPath);
   }
 
   _storeTrackEntry(entry) {
@@ -222,6 +261,9 @@ class LiveAsrScheduler {
     const pinned = new Set();
     for (const client of this.clients.values()) pinned.add(client.trackKey);
     if (this.runningJob) pinned.add(this.runningJob.trackKey);
+    if (this.activeTranslateJob) pinned.add(this.activeTranslateJob.trackKey);
+    for (const key of this.pendingSaves.keys()) pinned.add(key);
+    pinned.add(entry.trackKey);
 
     const candidates = [...this.tracks.values()]
       .filter(item => !pinned.has(item.trackKey))
@@ -359,7 +401,7 @@ class LiveAsrScheduler {
     return this.clients.get(clientId) || null;
   }
 
-  async focusTrack(req = {}) {
+  async focusTrack(req = {}, loadedEntry = null) {
     if (this.disposed) {
       throw new Error('实时字幕调度器已停止。');
     }
@@ -383,7 +425,7 @@ class LiveAsrScheduler {
       };
     }
 
-    const entry = await this.ensureTrackEntry({
+    const entry = loadedEntry || await this.ensureTrackEntry({
       audioPath: req.audioPath,
       workId: req.workId ?? null,
       trackId: req.trackId ?? null,
@@ -393,30 +435,20 @@ class LiveAsrScheduler {
       channelMode: req.channelMode,
     });
 
+    const audioPath = this._normalizeAudioPath(req.audioPath);
+    await this.saveExistingProgress(entry, audioPath);
     const prevClient = this.clients.get(clientId);
     const positionMs = Math.max(0, Math.round(Number(req.positionMs) || 0));
     const playing = req.playing !== false;
     const isNewTrack = !prevClient || prevClient.trackKey !== entry.trackKey;
-    const jumped = prevClient && !isNewTrack && Math.abs(positionMs - prevClient.positionMs) >= 2000;
+    const jumped = req.seek === undefined && prevClient && !isNewTrack && Math.abs(positionMs - prevClient.positionMs) >= 2000;
     const isSeek = Boolean(req.seek || isNewTrack || jumped);
     const now = this._nextLogicalClock();
-
-    const siblingTracks = Array.isArray(req.siblingTracks)
-      ? req.siblingTracks
-          .filter(item => item && typeof item.audioPath === 'string' && item.audioPath.trim())
-          .map(item => ({
-            workId: item.workId ?? req.workId ?? null,
-            trackId: item.trackId ?? null,
-            trackPath: item.trackPath ?? null,
-            audioPath: path.resolve(item.audioPath.trim()),
-            durationMs: Math.max(0, Math.round(Number(item.durationMs) || 0)),
-          }))
-      : (prevClient && !isNewTrack ? prevClient.siblingTracks : []);
 
     const focus = {
       clientId,
       trackKey: entry.trackKey,
-      audioPath: entry.audioPath,
+      audioPath,
       workId: entry.workId,
       trackId: entry.trackId,
       trackPath: entry.trackPath,
@@ -426,12 +458,13 @@ class LiveAsrScheduler {
       playing,
       lastSeekAt: isSeek ? now : (prevClient?.lastSeekAt || now),
       lastFocusAt: now,
-      siblingTracks,
     };
     this.clients.set(clientId, focus);
-    this.trackRetryAfter.delete(entry.trackKey);
-    this.translateRetryAfter.delete(entry.trackKey);
-    if (entry.error) {
+    if (isNewTrack || req.seek) {
+      this.trackRetryAfter.delete(entry.trackKey);
+      this.translateRetryAfter.delete(entry.trackKey);
+    }
+    if (entry.error && !this._isTrackInCooldown(entry.trackKey, Date.now())) {
       entry.error = '';
       entry.status = entry.complete ? 'complete' : 'queued';
     } else if (!entry.complete && entry.status === 'idle') {
@@ -471,16 +504,13 @@ class LiveAsrScheduler {
     const targetEnd = entry.durationMs > 0 ? Math.min(entry.durationMs, pos + this.p0WindowMs) : pos + this.p0WindowMs;
     const needsP0 = !entry.complete && findMissingRanges(entry.coveredRanges, pos, targetEnd, this.minGapMs).length > 0;
 
-    let shouldCancel = false;
-    if (running.priority === 'P2') {
-      // 任何活跃焦点的 P0 或 P1 立即抢占后台 P2 预热任务。
-      shouldCancel = !entry.complete;
-    } else if (running.priority === 'P1' && needsP0) {
+    let shouldCancel = ![...this.clients.values()].some(client => client.trackKey === running.trackKey);
+    if (!shouldCancel && running.priority === 'P1' && needsP0) {
       const sameRange = running.trackKey === entry.trackKey
         && pos >= running.chunkStart - 1000
         && pos < running.chunkEnd;
       if (!sameRange) shouldCancel = true;
-    } else if (running.priority === 'P0' && isSeek && needsP0) {
+    } else if (!shouldCancel && running.priority === 'P0' && isSeek && needsP0) {
       const sameRange = running.trackKey === entry.trackKey
         && pos >= running.chunkStart - 1000
         && pos <= running.chunkEnd - 2000;
@@ -499,10 +529,7 @@ class LiveAsrScheduler {
 
     const running = this.runningJob;
     if (running && !running.preempted) {
-      const stillNeeded = [...this.clients.values()].some(client => (
-        client.trackKey === running.trackKey
-        || (running.priority === 'P2' && client.siblingTracks.some(s => s.audioPath === running.entry.audioPath))
-      ));
+      const stillNeeded = [...this.clients.values()].some(client => client.trackKey === running.trackKey);
       if (!stillNeeded) {
         running.preempted = true;
         await this.manager.cancel(running.taskId).catch(() => {});
@@ -523,7 +550,8 @@ class LiveAsrScheduler {
   _preemptTranslationIfNeeded(focus, entry, isSeek) {
     const active = this.activeTranslateJob;
     if (!active || active.preempted) return;
-    if (!isSeek && active.trackKey === entry.trackKey) return;
+    const stillNeeded = [...this.clients.values()].some(client => client.trackKey === active.trackKey);
+    if (stillNeeded && (!isSeek || entry.complete && active.trackKey !== entry.trackKey)) return;
     const farFromSeek = active.trackKey !== entry.trackKey
       || Math.abs((active.batchStartMs ?? 0) - focus.positionMs) > 25_000;
     if (farFromSeek) {
@@ -553,12 +581,14 @@ class LiveAsrScheduler {
     if (this.loopPromise) {
       await this.loopPromise.catch(() => {});
     }
+    await Promise.allSettled(this.pendingSaves.values());
   }
 
   async resetAllCaches() {
     await this.stopAll();
+    await Promise.allSettled(this.pendingLoads.values());
     this.tracks.clear();
-    this.pathKeyIndex.clear();
+    this.fingerprintCache.clear();
     this.trackRetryAfter.clear();
     this.translateRetryAfter.clear();
   }
@@ -697,64 +727,8 @@ class LiveAsrScheduler {
       if (allMissing.length === 0 && !entry.complete) {
         entry.complete = true;
         entry.status = 'complete';
-        await writeCacheEntry(this.getStorageDir(), entry).catch(err => this.logError('live-asr write cache', err));
+        await this._persist(entry);
         this._emitTrackUpdate(entry, client.positionMs, []);
-      }
-    }
-
-    // 3. P2：同作品其余音轨后台预热
-    const focusedAudioPaths = new Set(allowedClients.map(c => c.audioPath.toLowerCase()));
-    const visitedSiblings = new Set();
-
-    for (const client of clientsByFocus) {
-      for (const sibling of client.siblingTracks || []) {
-        const lower = sibling.audioPath.toLowerCase();
-        if (focusedAudioPaths.has(lower) || visitedSiblings.has(lower)) continue;
-        visitedSiblings.add(lower);
-
-        let siblingEntry;
-        try {
-          siblingEntry = await this.ensureTrackEntry({
-            audioPath: sibling.audioPath,
-            workId: sibling.workId,
-            trackId: sibling.trackId,
-            trackPath: sibling.trackPath,
-            durationMs: sibling.durationMs,
-            modelId: client.modelId,
-            channelMode: client.channelMode,
-          });
-        } catch {
-          continue;
-        }
-
-        if (!siblingEntry || siblingEntry.complete || siblingEntry.durationMs <= 0 || this._isTrackInCooldown(siblingEntry.trackKey, now)) {
-          continue;
-        }
-        const missing = findMissingRanges(siblingEntry.coveredRanges, 0, siblingEntry.durationMs, this.minGapMs);
-        if (missing.length === 0) {
-          siblingEntry.complete = true;
-          siblingEntry.status = 'complete';
-          await writeCacheEntry(this.getStorageDir(), siblingEntry).catch(() => {});
-          continue;
-        }
-        const [mStart, mEnd] = missing[0];
-        const chunkStart = mStart;
-        const chunkEnd = Math.min(mEnd, mStart + this.p2WindowMs);
-        const { inferStart, inferEnd } = this._expandWithOverlap(siblingEntry.coveredRanges, chunkStart, chunkEnd, siblingEntry.durationMs);
-        return {
-          taskId: `p2-${crypto.randomBytes(6).toString('hex')}`,
-          priority: 'P2',
-          clientId: client.clientId,
-          trackKey: siblingEntry.trackKey,
-          entry: siblingEntry,
-          chunkStart,
-          chunkEnd,
-          inferStart,
-          inferEnd,
-          deadlineMs: now + 300_000,
-          schedulingPolicy: this.schedulingPolicy,
-          preempted: false,
-        };
       }
     }
 
@@ -805,13 +779,33 @@ class LiveAsrScheduler {
     });
   }
 
+  async _releaseCompleted(engine) {
+    // 预读窗口暂时填满时保留热模型。整轨完成后，连接中的播放器只读缓存。
+    if (this.disposed || !engine?.releaseIfIdle || !this.clients.size) return;
+    for (const client of this.clients.values()) {
+      if (!this.tracks.get(client.trackKey)?.complete) return;
+    }
+    try {
+      await engine.releaseIfIdle();
+    } catch (error) {
+      this.logError('live-asr release completed track', error);
+    }
+  }
+
   async _runLoop() {
     while (!this.disposed) {
       this.wakeNeeded = false;
       const job = await this._pickNextJob();
-      if (!job) break;
+      if (!job) {
+        if (!this.wakeNeeded) {
+          await this._releaseCompleted(this.manager);
+          if (!this.translateLoopRunning) await this._releaseCompleted(this.translator);
+        }
+        break;
+      }
 
       const settings = this.getSettings();
+      if (this.clients.get(job.clientId)?.trackKey !== job.trackKey) continue;
       if (!this._isClientAllowed(job.clientId, settings)) break;
 
       const { entry } = job;
@@ -868,7 +862,7 @@ class LiveAsrScheduler {
           entry.status = 'ready';
         }
 
-        await writeCacheEntry(this.getStorageDir(), entry).catch(err => this.logError('live-asr persist cache', err));
+        await this._persist(entry);
 
         const anchorClient = [...this.clients.values()].find(c => c.trackKey === entry.trackKey);
         this._emitTrackUpdate(entry, anchorClient ? anchorClient.positionMs : 0, merged.added);
@@ -967,8 +961,6 @@ class LiveAsrScheduler {
     if (!settings?.translateEnabled) return null;
     const allowedClients = [...this.clients.values()].filter(c => this._isClientAllowed(c.clientId, settings));
     if (allowedClients.length === 0) return null;
-    const ready = await Promise.resolve(this.canTranslate(settings)).catch(() => false);
-    if (!ready) return null;
 
     const now = Date.now();
     const clientsBySeek = [...allowedClients].sort(
@@ -981,29 +973,9 @@ class LiveAsrScheduler {
       if (!entry) continue;
       if ((this.translateRetryAfter.get(entry.trackKey) || 0) > now) continue;
       const batch = this._selectBatchFromEntry(entry, client.positionMs);
-      if (batch) return { ...batch, settings };
-    }
-
-    // 2. 当前轨全部翻完后，后台为已预热的同作品音轨补译
-    const visited = new Set(allowedClients.map(c => c.trackKey));
-    for (const client of clientsBySeek) {
-      for (const sibling of client.siblingTracks || []) {
-        let entry = null;
-        try {
-          const resolved = await this.resolveTrackKey({
-            audioPath: sibling.audioPath,
-            modelId: client.modelId,
-            channelMode: client.channelMode,
-          });
-          if (visited.has(resolved.trackKey)) continue;
-          visited.add(resolved.trackKey);
-          entry = this.tracks.get(resolved.trackKey) || null;
-        } catch {
-          continue;
-        }
-        if (!entry || (this.translateRetryAfter.get(entry.trackKey) || 0) > now) continue;
-        const batch = this._selectBatchFromEntry(entry, 0);
-        if (batch) return { ...batch, settings };
+      if (batch) {
+        const ready = await Promise.resolve(this.canTranslate(settings)).catch(() => false);
+        return ready ? { ...batch, settings } : null;
       }
     }
 
@@ -1014,7 +986,12 @@ class LiveAsrScheduler {
     while (!this.disposed) {
       this.translateWakeNeeded = false;
       const batch = await this._pickNextTranslateBatch();
-      if (!batch) break;
+      if (!batch) {
+        if (!this.translateWakeNeeded) await this._releaseCompleted(this.translator);
+        break;
+      }
+      if (this.disposed || !this.getSettings().translateEnabled
+        || ![...this.clients.values()].some(client => client.trackKey === batch.trackKey)) continue;
 
       const controller = new AbortController();
       const job = {
@@ -1043,7 +1020,7 @@ class LiveAsrScheduler {
 
         const patched = patchCueTranslations(batch.entry, translated);
         if (patched.changed) {
-          await writeCacheEntry(this.getStorageDir(), batch.entry).catch(err => this.logError('live-asr persist translation', err));
+          await this._persist(batch.entry);
           const anchorClient = [...this.clients.values()].find(c => c.trackKey === batch.entry.trackKey);
           this._emitTrackUpdate(batch.entry, anchorClient ? anchorClient.positionMs : 0, patched.updatedCues);
         } else {
@@ -1065,7 +1042,6 @@ class LiveAsrScheduler {
 module.exports = {
   DEFAULT_P0_WINDOW_MS,
   DEFAULT_P1_WINDOW_MS,
-  DEFAULT_P2_WINDOW_MS,
   DEFAULT_OVERLAP_MS,
   DEFAULT_LOOKAHEAD_MS,
   DEFAULT_MIN_GAP_MS,

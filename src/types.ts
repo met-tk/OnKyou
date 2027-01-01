@@ -116,6 +116,7 @@ export type LiveAsrOpenFolderTarget = 'root' | 'runtime' | 'models' | 'cache' | 
 export interface LiveAsrSettings {
   enabled: boolean;
   autoStartNoSubtitle: boolean;
+  saveBesideAudio: boolean;
   allowLanClients: boolean;
   modelId: string;
   modelSource: LiveAsrModelSource;

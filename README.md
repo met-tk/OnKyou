@@ -33,17 +33,17 @@
 
 ![Windows 音声库。左侧是最近收听、收藏和播放列表，右侧是当前作品与封面墙，底部是播放器](docs/screenshots/v1.0.2/desktop-library.png)
 
-> 本页下载链接指向 [1.0.40 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.40)。页面中的示例截图来自 1.0.2，图中的作品、封面和台词均为示例。
+> 本页下载链接指向 [1.0.41 正式发布版](https://github.com/met-tk/OnKyou/releases/tag/v1.0.41)。页面中的示例截图来自 1.0.2，图中的作品、封面和台词均为示例。
 
 ## 下载与安装
 
 | 选哪个版本 | 适合的场景 | 第一次打开 |
 | --- | --- | --- |
-| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.40/OnKyou-1.0.40-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
-| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.40/OnKyou-1.0.40-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
-| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.40/OnKyou-1.0.40-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
+| [Windows 安装版](https://github.com/met-tk/OnKyou/releases/download/v1.0.41/OnKyou-1.0.41-setup-win-x64.exe) | 在固定电脑上日常使用 | 运行安装程序，按中文向导安装，从开始菜单打开音境。可选桌面快捷方式。 |
+| [Windows 便携版](https://github.com/met-tk/OnKyou/releases/download/v1.0.41/OnKyou-1.0.41-portable-win-x64.zip) | 想把程序和设置一起保存在指定位置 | 将 ZIP **完整解压**到可写目录，双击 `OnKyou.exe`。请保留同目录的 DLL、`resources` 和许可文件。 |
+| [Android 开发预览版](https://github.com/met-tk/OnKyou/releases/download/v1.0.41/OnKyou-1.0.41-android-debug.apk) | 播放本机文件，或收听电脑音声库 | 在 Android 7.0 及以上设备打开 APK，按系统提示安装。可直接跳到[手机收听](#手机收听)。 |
 
-电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.40/OnKyou-1.0.40-SHA256SUMS.txt) 核对七个安装包。Android 包使用开发签名。上表为通用包，也可按设备选择[较小的分架构包](mobile/README.md#android-安装包选择)。
+电脑端支持 Windows 10 2004 及以上的 x64 系统。安装版只安装给当前用户，无需管理员权限。两个 Windows 程序包均未做数字签名，可用 [SHA-256 校验清单](https://github.com/met-tk/OnKyou/releases/download/v1.0.41/OnKyou-1.0.41-SHA256SUMS.txt) 核对七个安装包。Android 包使用开发签名。上表为通用包，也可按设备选择[较小的分架构包](mobile/README.md#android-安装包选择)。
 
 **第一次在电脑上收听**，点右上角「添加文件夹」，选中存放作品的目录。扫描完成后，点一张封面，再点一条音轨就可以听。没有作品编号、联网资料或字幕也能播放本地文件。
 
@@ -78,7 +78,7 @@
 - **更新内容**　音境启动时会重新扫描。运行期间在磁盘上增删文件后，打开「本地文件夹」点「重新扫描」。遇到「导入提醒」可展开查看。移动硬盘尚未连接时，先接回原盘再扫描。
 - **移除来源**　只会移除音境中的索引，磁盘上的音轨、图片和文本仍在。扫描时会跳过符号链接和目录联接。
 
-导入和收听都不需要改动作品目录。希望给磁盘上的文件夹改名、移动位置或写入图标时，请先看[整理文件夹](#整理文件夹)。
+使用实时字幕时，电脑默认会在音轨旁保存字幕和进度。可在偏好设置中关闭「自动保存到音轨旁」。希望给磁盘上的文件夹改名、移动位置或写入图标时，请先看[整理文件夹](#整理文件夹)。
 
 ## 浏览与收藏
 
@@ -139,6 +139,8 @@
 ![作品详情的字幕页回退到 10:16，左侧高亮“雨滴落在窗沿上，一声，又一声。”](docs/screenshots/v1.0.2/desktop-track-subtitle.png)
 
 音境会按文件名、轨号和所在目录匹配 `.lrc`、`.vtt`、`.srt`、`.ass`、`.ssa`。选错语言或没自动匹配时，可在字幕面板切换作品内的字幕文件。
+
+**实时字幕**　启用实时转录后，电脑会在音轨旁分段保存原文和进度。有译文时另存译文和双语 SRT。重新打开或跳播时只补缺失区间和未译句。整轨完成且没有其他任务后，本地模型进程会退出。换电脑时请一并复制以点开头的进度文件，详见[自动保存和断点续算](docs/LIVE_SUBTITLES.md#自动保存和断点续算)。
 
 - 点带时间的台词，进度会直接跳到这一句。没有可用时间轴的文本只能阅读。
 - 手动滚动时会暂时停止跟随，点「回到当前」即可定位到正在播放的句子。
@@ -314,7 +316,7 @@ Android 有两种音声来源，随时可以在「设置」里的「音声数据
 
 ### 旧版下载后退出，没有自动重启
 
-先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.40)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
+先重新打开音境查看当前版本。Windows 0.18.0 和 0.18.1 用户请从[发布页](https://github.com/met-tk/OnKyou/releases/tag/v1.0.41)手动升级一次。自 0.18.2 起，可在应用数据目录的 `logs/update.log` 查看安装与重启记录。
 
 - **安装版**　退出音境，直接运行新版安装程序覆盖安装。同版本可用于修复，旧版本不能覆盖新版本。**不要先卸载**，卸载会清除本机的收藏、播放进度和设置。
 - **便携版**　退出旧版，备份 `data`，把新版 ZIP 解压到新的空目录，再把备份的 `data` 放到新 `OnKyou.exe` 旁。使用 0.17.0 或更早版本时，请先移出程序目录中的个人文件，旧版更新器可能清除同目录的其他文件。

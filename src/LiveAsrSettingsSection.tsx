@@ -72,7 +72,7 @@ const TRANSLATE_PROVIDER_OPTIONS: { value: LiveAsrTranslateProvider; label: stri
 ];
 
 const IDLE_UNLOAD_OPTIONS = [
-  { value: '0', label: '不自动释放' },
+  { value: '0', label: '仅整轨完成时释放' },
   { value: '3', label: '空闲 3 分钟' },
   { value: '5', label: '空闲 5 分钟' },
   { value: '10', label: '空闲 10 分钟（推荐）' },
@@ -652,7 +652,7 @@ export default function LiveAsrSettingsSection({
       const res = await api.clearLiveAsrCache();
       if (res && typeof res === 'object' && 'sidecarState' in res) onStatusChange(res as LiveAsrStatus);
       else await onRefreshStatus();
-      notify('已清空本地实时字幕缓存');
+      notify('已清空应用缓存，作品目录中的字幕与进度已保留');
     } catch (error) {
       notify(formatIpcError(error));
     } finally {
@@ -766,7 +766,7 @@ export default function LiveAsrSettingsSection({
         {status && (status.activeDevice || status.loadedModelId || status.loadedTranslateModelId || status.hostMode || (status.lanActiveClients ?? 0) > 0) && (
           <div className="live-asr-status-meta">
             {(status.lanActiveClients ?? 0) > 0 && (
-              <span className="small-badge">手机端使用中</span>
+              <span className="small-badge">手机端已连接</span>
             )}
             {status.loadedModelId && <span className="small-badge">语音 {status.loadedModelId}</span>}
             {status.loadedTranslateModelId && <span className="small-badge">翻译 {status.loadedTranslateModelId}</span>}
@@ -1513,7 +1513,7 @@ export default function LiveAsrSettingsSection({
       <div className="setting-row">
         <div>
           <h3>预读调度模式</h3>
-          <p>整轨补全会在播放期间持续将整条音轨识别入缓存，支持像外挂字幕一样任意上下跳转；拖动进度条始终 P0 抢占优先算目标位置。</p>
+          <p>跳播时优先处理播放位置，整轨模式会继续补齐当前音轨的空白区间。</p>
         </div>
         <SelectMenu
           label="预读调度模式"
@@ -1527,7 +1527,7 @@ export default function LiveAsrSettingsSection({
       <div className="setting-row">
         <div>
           <h3>空闲自动释放显存</h3>
-          <p>停止收听或全部轨识别与翻译完毕并空闲超过设定时间后自动卸载常驻模型，归还显卡显存。</p>
+          <p>整轨完成且没有其他任务时立即释放。停止收听或预读暂歇时按下方时间释放。</p>
         </div>
         <SelectMenu
           label="空闲自动释放显存"
@@ -1668,9 +1668,27 @@ export default function LiveAsrSettingsSection({
 
       <div className="setting-row">
         <div>
+          <h3>自动保存到音轨旁</h3>
+          <p>分段保存进度与原文 SRT，有译文后另存译文和双语 SRT。只读目录仍使用应用缓存。</p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          className={`toggle-switch ${draft.saveBesideAudio ? 'is-on' : ''}`}
+          aria-checked={draft.saveBesideAudio}
+          aria-label="自动保存到音轨旁"
+          disabled={busy || !api}
+          onClick={() => patchImmediate({ saveBesideAudio: !draft.saveBesideAudio })}
+        >
+          <span className="toggle-thumb" />
+        </button>
+      </div>
+
+      <div className="setting-row">
+        <div>
           <h3>实时字幕缓存</h3>
           <p>
-            识别与翻译结果按音频指纹与声道策略独立缓存，二次收听同音轨秒开，绝不写入原作品目录。
+            重听时只补缺失的片段和译文。清空应用缓存会保留作品目录中的字幕与进度。
             {typeof cacheCount === 'number'
               ? ` 当前已缓存 ${cacheCount} 份${formatBytes(status?.storage?.cacheBytes) ? `（${formatBytes(status?.storage?.cacheBytes)}）` : ''}。`
               : ''}

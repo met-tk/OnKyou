@@ -8,6 +8,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { plainPath } = require('./storage.cjs');
 const { getLiveAsrTranslateModel } = require('./live-asr-manifest.cjs');
+const { InferenceLifecycle, waitForChildExit } = require('./live-asr-lifecycle.cjs');
 
 const SAKURA_SYSTEM_PROMPT = '你是一个轻小说翻译模型，可以流畅通顺地以日本轻小说的风格将日文翻译成简体中文，并联系上下文正确使用人称代词，不擅自添加原文中没有的代词。';
 const HYMT_SYSTEM_PROMPT = '你是一个专业的音声与台词翻译助手。请结合上下文将给定台词自然准确地翻译为简体中文，忠实保留语气与称呼，仅输出译文本身，不要添加任何解释或额外说明。';
@@ -374,16 +375,15 @@ class LocalLlamaTranslator {
             this.activeNgl = ngl;
 
             child.once('exit', (code, signal) => {
+              if (this.child !== child) return;
               const wasStopping = this.stopping;
-              if (this.child === child) {
-                this.child = null;
-                this.port = 0;
-                this.token = '';
-                this.pid = null;
-                this.loadedModelId = null;
-                this.loadedModelPath = null;
-                this.activeNgl = null;
-              }
+              this.child = null;
+              this.port = 0;
+              this.token = '';
+              this.pid = null;
+              this.loadedModelId = null;
+              this.loadedModelPath = null;
+              this.activeNgl = null;
               if (!wasStopping) {
                 this.onUnexpectedExit({ code, signal, stderr: this.stderrTail });
               }
@@ -415,21 +415,7 @@ class LocalLlamaTranslator {
         child.kill();
       }
     } catch { /* ignore */ }
-    await new Promise(resolve => {
-      if (child.exitCode !== null || child.killed) {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(() => {
-        try { child.kill('SIGKILL'); } catch { /* ignore */ }
-        resolve();
-      }, 1500);
-      if (typeof timer.unref === 'function') timer.unref();
-      child.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+    await waitForChildExit(child);
   }
 
   async ensureLoaded({ modelId, modelPath, device = 'auto' }) {
@@ -512,6 +498,8 @@ class LocalLlamaTranslator {
   async unload() {
     this.stopping = true;
     const child = this.child;
+    await this._terminateChild(child);
+    if (this.child !== child) return { ok: true };
     this.child = null;
     this.port = 0;
     this.token = '';
@@ -519,7 +507,6 @@ class LocalLlamaTranslator {
     this.loadedModelId = null;
     this.loadedModelPath = null;
     this.activeNgl = null;
-    await this._terminateChild(child);
     return { ok: true };
   }
 
@@ -650,6 +637,7 @@ class LiveAsrTranslatorManager {
     this.busy = false;
     this.idleTimer = null;
     this.idleUnloadMinutes = 10;
+    this.lifecycle = new InferenceLifecycle();
 
     this.consecutiveCrashes = 0;
     this.crashTimestamps = [];
@@ -671,6 +659,7 @@ class LiveAsrTranslatorManager {
 
   setIdleUnloadMinutes(minutes) {
     const safe = Number.isFinite(minutes) ? Math.max(0, Math.min(120, Math.round(minutes))) : 10;
+    if (safe === this.idleUnloadMinutes) return;
     this.idleUnloadMinutes = safe;
     this._refreshIdleTimer();
   }
@@ -706,7 +695,7 @@ class LiveAsrTranslatorManager {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.busy || !this.loadedTranslateModelId) return;
-      this.unload().catch(err => this.logError('live-asr translator idle unload', err));
+      this.releaseIfIdle().catch(err => this.logError('live-asr translator idle unload', err));
     }, delayMs);
     if (typeof this.idleTimer.unref === 'function') this.idleTimer.unref();
   }
@@ -735,7 +724,11 @@ class LiveAsrTranslatorManager {
     this._emit({ event: 'translator-crash' });
   }
 
-  async translateBatch({ items, context = [], settings, modelPath = '', signal }) {
+  translateBatch(options) {
+    return this.lifecycle.run(() => this._translateBatch(options));
+  }
+
+  async _translateBatch({ items, context = [], settings, modelPath = '', signal }) {
     const provider = settings?.translateProvider === 'openai-compat' ? 'openai-compat' : 'local';
 
     if (provider === 'openai-compat') {
@@ -785,6 +778,12 @@ class LiveAsrTranslatorManager {
       await new Promise(resolve => setTimeout(resolve, waitMs));
     }
 
+    // 等待旧进程退出或崩溃退避时，当前批次可能已被跳播取消。
+    if (signal?.aborted) {
+      const err = new Error('翻译任务已取消。');
+      err.code = 'ABORT_ERR';
+      throw err;
+    }
     const modelSpec = getLiveAsrTranslateModel(settings?.translateModelId);
     if (!modelSpec) {
       throw new Error(`未知的本地翻译模型：${String(settings?.translateModelId || '')}`);
@@ -854,31 +853,43 @@ class LiveAsrTranslatorManager {
     }
   }
 
-  async unload() {
+  unload() {
+    return this.lifecycle.release(() => this._unload());
+  }
+
+  releaseIfIdle() {
+    return this.lifecycle.release(async () => {
+      if (this.busy || !(this.loadedTranslateModelId || this.localBackend.isRunning?.())) return false;
+      return Boolean(await this._unload());
+    }, { onlyIfIdle: true });
+  }
+
+  async _unload({ shutdown = false } = {}) {
     this._clearIdleTimer();
-    if (this.localBackend && typeof this.localBackend.unload === 'function') {
-      await this.localBackend.unload().catch(err => this.logError('live-asr translator unload', err));
+    try {
+      if ((shutdown || !this.localBackend.unload) && typeof this.localBackend.shutdown === 'function') {
+        await this.localBackend.shutdown();
+      } else if (typeof this.localBackend.unload === 'function') {
+        await this.localBackend.unload();
+      }
+    } catch (error) {
+      this.logError('live-asr translator unload', error);
+      this._refreshIdleTimer();
+      return false;
     }
+    if (shutdown) this.busy = false;
     this.loadedTranslateModelId = null;
     this.activeNgl = null;
     this.fallbackNotice = '';
     if (this.translatorState !== 'circuit-open') {
       this.translatorState = 'stopped';
     }
-    this._emit({ event: 'translator-unloaded' });
+    this._emit({ event: shutdown ? 'translator-shutdown' : 'translator-unloaded' });
     return this.getState();
   }
 
-  async shutdown() {
-    this._clearIdleTimer();
-    if (this.localBackend && typeof this.localBackend.shutdown === 'function') {
-      await this.localBackend.shutdown().catch(err => this.logError('live-asr translator shutdown', err));
-    }
-    this.busy = false;
-    this.loadedTranslateModelId = null;
-    this.activeNgl = null;
-    this.translatorState = 'stopped';
-    this._emit({ event: 'translator-shutdown' });
+  shutdown() {
+    return this.lifecycle.release(() => this._unload({ shutdown: true }));
   }
 }
 

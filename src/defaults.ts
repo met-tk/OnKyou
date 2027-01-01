@@ -5,6 +5,7 @@ export const LIVE_ASR_SUBTITLE_PATH = '__onkyou_live_asr__';
 export const defaultLiveAsr: LiveAsrSettings = {
   enabled: true,
   autoStartNoSubtitle: true,
+  saveBesideAudio: true,
   allowLanClients: true,
   modelId: 'anime-whisper-ct2-fp16',
   modelSource: 'huggingface',

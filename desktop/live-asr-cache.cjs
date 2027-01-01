@@ -553,17 +553,12 @@ async function readCacheEntry(storageDir, cacheKey) {
   }
 }
 
-async function writeCacheEntry(storageDir, entry) {
+// ASR 与翻译共用一份记录。排队前固定字幕内容，避免旧序号和新译文混在同一份快照里。
+function snapshotCacheEntry(entry) {
   if (!entry || typeof entry !== 'object') {
     throw new Error('无效的实时字幕缓存对象。');
   }
-  const filePath = getCacheFilePath(storageDir, entry.cacheKey);
-  const cacheDir = path.dirname(filePath);
-  await fsp.mkdir(cacheDir, { recursive: true });
-  plainPath(cacheDir);
-  plainPath(filePath);
-
-  const payload = {
+  return {
     version: CACHE_VERSION,
     cacheKey: entry.cacheKey,
     fingerprint: String(entry.fingerprint || ''),
@@ -574,9 +569,18 @@ async function writeCacheEntry(storageDir, entry) {
     complete: Boolean(entry.complete),
     seq: Number.isSafeInteger(entry.seq) && entry.seq >= 0 ? entry.seq : 0,
     coveredRanges: mergeCoveredRanges(entry.coveredRanges),
-    cues: Array.isArray(entry.cues) ? entry.cues : [],
+    cues: Array.isArray(entry.cues) ? entry.cues.map(cue => ({ ...cue })) : [],
     updatedAt: new Date().toISOString(),
   };
+}
+
+async function writeCacheEntry(storageDir, entry) {
+  const payload = snapshotCacheEntry(entry);
+  const filePath = getCacheFilePath(storageDir, payload.cacheKey);
+  const cacheDir = path.dirname(filePath);
+  await fsp.mkdir(cacheDir, { recursive: true });
+  plainPath(cacheDir);
+  plainPath(filePath);
 
   const temporary = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -644,6 +648,8 @@ module.exports = {
   calculateCoverageStats,
   createEmptyCacheEntry,
   getCacheFilePath,
+  normalizeLoadedCacheEntry,
+  snapshotCacheEntry,
   readCacheEntry,
   writeCacheEntry,
   getCacheDirStats,

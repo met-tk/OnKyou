@@ -55,6 +55,19 @@ public class SubtitleEngineTest {
     }
 
     @Test
+    public void generatedSubtitlesAreManualChoicesEvenWhenTrackNumbersMatch() throws Exception {
+        JSONObject track = entry("t", "01_雨夜.wav", "audio", ".wav");
+        JSONObject generated = entry("g", "01_雨夜.wav.onkyou.bilingual.srt", "audio", ".srt");
+        JSONObject supplied = entry("s", "01_雨夜.srt", "audio", ".srt");
+        JSONObject other = entry("o", "02.wav.onkyou.original.srt", "audio", ".srt");
+        JSONArray list = SubtitleEngine.matchSubtitles("w", track, Arrays.asList(generated, supplied, other));
+        assertEquals(2, list.length());
+        assertEquals("s", list.getJSONObject(0).getString("id"));
+        assertTrue(list.getJSONObject(0).getBoolean("matched"));
+        assertFalse(list.getJSONObject(1).getBoolean("matched"));
+    }
+
+    @Test
     public void matchSubtitlesPreventsDiscShortStemAndCrossDirFalseMatches() throws Exception {
         JSONObject discTrack = entry("t1", "Disc1_02.mp3", "audio", ".mp3");
         JSONObject wrongDiscSub = entry("s1", "Disc1_05.lrc", "audio", ".lrc");

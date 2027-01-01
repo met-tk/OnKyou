@@ -296,7 +296,7 @@ export default function App() {
   const liveAsrSeekHandlerRef = useRef<(seconds: number) => void>(() => {});
   const liveAsrSeekTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const liveAsrLastSeekAtRef = useRef(0);
-  const liveAsrDeltaInFlightRef = useRef(false);
+  const liveAsrDeltaInFlightRef = useRef(new Set<string>());
   const liveAsrWasTranscribingRef = useRef(false);
   const [searchOpen, setSearchOpen] = useState(false), [searchActiveIndex, setSearchActiveIndex] = useState(-1);
   const [searchPanelMode, setSearchPanelMode] = useState<'history' | 'facets'>('history');
@@ -1076,7 +1076,11 @@ export default function App() {
           };
         });
       }
-      const deltaPayload = event.delta ?? event.track;
+      // 恢复旧进度时，补译事件可能早于首次拉取抵达。序号不连续时改用同一事件中的完整快照。
+      const current = liveAsrSessionRef.current;
+      const deltaPayload = event.track?.cues && event.delta && event.delta.seq > current.seq + 1
+        ? event.track
+        : (event.delta ?? event.track);
       const target = liveAsrEventTargetRef.current;
       const evWorkId = event.workId || deltaPayload?.workId || '';
       const evTrackPath = event.trackPath || deltaPayload?.trackPath || '';
@@ -1256,10 +1260,10 @@ export default function App() {
     ));
   }, [activeLiveAsrKey, currentWork?.id, currentTrack?.path, liveAsrSettings.channelMode]);
 
+  // 即使模型已移除，也让宿主先按音轨查找缓存。只有缺失片段才依赖识别引擎。
   const shouldTranscribeLiveAsr = Boolean(
     liveAsrSupported
     && liveAsrSettings.enabled
-    && liveAsrEngineReady
     && currentWork
     && currentTrack
     && subtitleListSettled
@@ -1274,9 +1278,10 @@ export default function App() {
   playerPlayingRef.current = player.playing;
 
   const pullLiveAsrDelta = useCallback(async (workId: string, trackPath: string, channelMode: LiveAsrChannelMode, modelId: string) => {
-    if (!api?.getLiveAsrTrackDelta || liveAsrDeltaInFlightRef.current) return;
+    if (!api?.getLiveAsrTrackDelta) return;
     const expectedKey = `${workId}:${trackPath}:${channelMode}:${modelId}`;
-    liveAsrDeltaInFlightRef.current = true;
+    if (liveAsrDeltaInFlightRef.current.has(expectedKey)) return;
+    liveAsrDeltaInFlightRef.current.add(expectedKey);
     try {
       const curSession = liveAsrSessionRef.current;
       const afterSeq = curSession.trackKey === expectedKey ? curSession.seq : 0;
@@ -1289,7 +1294,7 @@ export default function App() {
     } catch {
       // 忽略瞬时轮询失败，下次自动重试
     } finally {
-      liveAsrDeltaInFlightRef.current = false;
+      liveAsrDeltaInFlightRef.current.delete(expectedKey);
     }
   }, [api, applyLiveAsrDelta]);
 
@@ -1316,10 +1321,12 @@ export default function App() {
       const curSeq = liveAsrSessionRef.current.trackKey === `${workId}:${trackPath}:${channelMode}:${modelId}`
         ? liveAsrSessionRef.current.seq
         : 0;
-      if (!snapshot.cues?.length && (snapshot.seq > curSeq || curSeq === 0)) {
+      if (!snapshot.cues?.length && (snapshot.seq !== curSeq || (curSeq === 0 && snapshot.status !== 'unavailable'))) {
         void pullLiveAsrDelta(workId, trackPath, channelMode, modelId);
       }
     } catch (error) {
+      const target = liveAsrEventTargetRef.current;
+      if (target.workId !== workId || target.trackPath !== trackPath || target.channelMode !== channelMode || target.modelId !== modelId) return;
       applyLiveAsrDelta(workId, trackPath, channelMode, modelId, {
         status: 'error',
         error: formatIpcError(error),
@@ -1343,7 +1350,7 @@ export default function App() {
       }, 90);
     }
   };
-  useEffect(() => () => clearTimeout(liveAsrSeekTimerRef.current), []);
+  useEffect(() => () => clearTimeout(liveAsrSeekTimerRef.current), [activeLiveAsrKey]);
 
   // 聚焦当前实时字幕音轨，并在退出实时字幕或关闭开关时立刻释放后台任务
   useEffect(() => {
@@ -1363,6 +1370,7 @@ export default function App() {
     });
   }, [
     shouldTranscribeLiveAsr,
+    liveAsrEngineReady,
     api,
     currentWork?.id,
     currentTrack?.path,
@@ -1370,12 +1378,25 @@ export default function App() {
     liveAsrSettings.channelMode,
     liveAsrSettings.modelId,
     liveAsrSettings.preloadMode,
+    liveAsrSettings.saveBesideAudio,
     liveAsrSettings.translateEnabled,
     liveAsrSettings.translateProvider,
     liveAsrSettings.translateModelId,
     subtitleReloadKey,
     dispatchLiveAsrFocus,
   ]);
+
+  // 正常播放不会触发 seek。滚动预读需要跟随播放位置推进，已完成的音轨无需心跳。
+  useEffect(() => {
+    if (!shouldTranscribeLiveAsr || !liveAsrEngineReady || !player.playing
+      || liveAsrSettings.preloadMode !== 'lookahead' || liveAsrSession.complete) return;
+    const timer = window.setInterval(() => {
+      if (liveAsrSessionRef.current.complete || !playerPlayingRef.current) return;
+      void dispatchLiveAsrFocus({ seek: false, positionMs: Math.round(playerPositionRef.current * 1000) });
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [shouldTranscribeLiveAsr, liveAsrEngineReady, player.playing, liveAsrSettings.preloadMode,
+    liveAsrSession.complete, dispatchLiveAsrFocus]);
 
   const liveAsrTranslateEngineReady = Boolean(
     liveAsrSettings.translateEnabled && (
@@ -1394,6 +1415,7 @@ export default function App() {
   // 自适应增量拉取：语音与待补翻全部完结即停止轮询，识别中 650ms、补翻中 1000ms 拉取增量 seq
   useEffect(() => {
     if (!shouldTranscribeLiveAsr || !currentWork || !currentTrack) return;
+    if (!liveAsrEngineReady && !liveAsrSession.complete) return;
     if (liveAsrSession.complete && liveAsrSession.status === 'complete' && !liveAsrNeedsMoreTranslation) return;
     const workId = currentWork.id;
     const trackPath = currentTrack.path;
@@ -1413,6 +1435,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [
     shouldTranscribeLiveAsr,
+    liveAsrEngineReady,
     currentWork?.id,
     currentTrack?.path,
     liveAsrSettings.channelMode,
@@ -1447,15 +1470,15 @@ export default function App() {
       }
       const latestStatus = await refreshLiveAsrStatus() ?? liveAsrStatus;
       const ready = Boolean((latestStatus?.runtimeReady ?? latestStatus?.runtime?.installed) && latestStatus?.modelReady);
+      if (!hasMatchedExternalSubtitle && currentTrack && !selectedSubtitlePath) {
+        setSelectedSubtitlePath(LIVE_ASR_SUBTITLE_PATH);
+      }
       if (!ready) {
-        notify('已开启本地实时字幕，尚未下载运行时或模型，点击右侧图标前往偏好设置部署', {
+        notify('已开启实时字幕，可读取已有缓存。识别新片段需部署运行时和模型。', {
           label: '前往实时字幕设置',
           onClick: () => { setToast(''); setToastAction(null); openLiveAsrSettings(); },
         });
       } else {
-        if (!hasMatchedExternalSubtitle && currentTrack && !selectedSubtitlePath) {
-          setSelectedSubtitlePath(LIVE_ASR_SUBTITLE_PATH);
-        }
         notify('已开启本地实时字幕');
       }
     } catch (error) {
@@ -1506,21 +1529,26 @@ export default function App() {
     }
   }, [api, currentWork, currentTrack, liveAsrSettings.channelMode, liveAsrSettings.subtitleDisplayMode, liveAsrExporting, notify]);
 
-  const liveAsrLanActive = Boolean((liveAsrStatus?.lanActiveClients ?? 0) > 0);
   const liveAsrEngineBusy = Boolean(
-    (liveAsrStatus?.activeClients ?? 0) > 0
-    || liveAsrStatus?.activeTask
+    liveAsrStatus?.activeTask || liveAsrStatus?.busy
     || ['starting', 'loading', 'running', 'busy', 'transcribing'].includes(liveAsrStatus?.sidecarState || '')
     || ['starting', 'loading', 'busy', 'translating'].includes(liveAsrStatus?.translatorState || ''),
+  );
+  const liveAsrLanActive = liveAsrEngineBusy && Boolean(
+    liveAsrStatus?.activeTask?.clientId?.startsWith('lan:')
+    ?? ((liveAsrStatus?.lanActiveClients ?? 0) > 0),
   );
 
   const liveAsrIndicatorState = useMemo<'off' | 'running' | 'ready' | 'setup' | 'downloading' | 'error'>(() => {
     if (liveAsrStatus?.download?.active) return 'downloading';
     if (!liveAsrSettings.enabled) {
-      if (liveAsrLanActive || liveAsrEngineBusy) return 'running';
+      if (liveAsrEngineBusy) return 'running';
       return 'off';
     }
-    if (liveAsrStatus && !liveAsrEngineReady) return 'setup';
+    if (liveAsrStatus && !liveAsrEngineReady) {
+      if (liveAsrEngineBusy) return 'running';
+      return shouldTranscribeLiveAsr && liveAsrSession.complete ? 'ready' : 'setup';
+    }
     if (
       liveAsrStatus?.error
       || liveAsrStatus?.sidecarState === 'circuit-open'
@@ -1534,12 +1562,12 @@ export default function App() {
       return 'running';
     }
     return 'ready';
-  }, [liveAsrSettings.enabled, liveAsrStatus, liveAsrEngineReady, liveAsrLanActive, liveAsrEngineBusy, selectedSubtitlePath, liveAsrSession.error, liveAsrSession.status, shouldTranscribeLiveAsr]);
+  }, [liveAsrSettings.enabled, liveAsrStatus, liveAsrEngineReady, liveAsrEngineBusy, selectedSubtitlePath, liveAsrSession.complete, liveAsrSession.error, liveAsrSession.status, shouldTranscribeLiveAsr]);
 
   const liveAsrButtonLabel = useMemo(() => {
     if (liveAsrIndicatorState === 'downloading') return '本地实时字幕：正在下载组件';
     if (!liveAsrSettings.enabled) {
-      if (liveAsrLanActive || liveAsrEngineBusy) {
+      if (liveAsrLanActive) {
         return '手机端正在使用本机显卡生成实时字幕（点击开启电脑端实时字幕，右键前往设置）';
       }
       return '开启电脑端实时字幕';
@@ -1549,10 +1577,19 @@ export default function App() {
     if (liveAsrLanActive) return '本地实时字幕：正在为手机端识别（点击关闭电脑端实时字幕，右键前往设置）';
     if (liveAsrIndicatorState === 'running') return '本地实时字幕：正在识别或翻译中（点击关闭电脑端实时字幕）';
     return '关闭电脑端实时字幕';
-  }, [liveAsrSettings.enabled, liveAsrIndicatorState, liveAsrLanActive, liveAsrEngineBusy]);
+  }, [liveAsrSettings.enabled, liveAsrIndicatorState, liveAsrLanActive]);
 
   const lyricsSyncTimerRef = useRef<number>(0);
   const lyricsMetaKeyRef = useRef('');
+  // 悬浮窗按顺序切换字幕。没有引擎也没有已读台词时，跳过空的实时选项。
+  const lyricsSubtitleOptions = useMemo(() => {
+    if (selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH
+      || (liveAsrSettings.enabled && (liveAsrEngineReady || liveAsrSession.cues.length))) {
+      return effectiveTrackSubtitles;
+    }
+    return trackSubtitles;
+  }, [selectedSubtitlePath, liveAsrSettings.enabled, liveAsrEngineReady,
+    liveAsrSession.cues.length, effectiveTrackSubtitles, trackSubtitles]);
   const liveAsrTranslatedCount = useMemo(
     () => liveAsrSession.cues.reduce((count, cue) => count + (cue.translatedText && cue.translatedText.trim() ? 1 : 0), 0),
     [liveAsrSession.cues],
@@ -1572,7 +1609,7 @@ export default function App() {
       selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH ? liveAsrTranslatedCount : 0,
       selectedSubtitlePath === LIVE_ASR_SUBTITLE_PATH ? liveAsrSettings.subtitleDisplayMode : '',
       subtitleListLoading || subtitleContentLoading ? '1' : '0',
-      effectiveTrackSubtitles.length,
+      lyricsSubtitleOptions.length,
     ].join('|');
     const now = performance.now();
     const metaChanged = metaKey !== lyricsMetaKeyRef.current;
@@ -1591,7 +1628,7 @@ export default function App() {
       playbackRate: player.settings.playbackRate,
       syncTimestamp: Date.now(),
       theme: player.settings.theme,
-      subtitles: effectiveTrackSubtitles,
+      subtitles: lyricsSubtitleOptions,
       selectedSubtitlePath,
       content: desktopLyricsContent,
       loading: subtitleListLoading || subtitleContentLoading,
@@ -1609,7 +1646,7 @@ export default function App() {
     player.duration,
     player.settings.playbackRate,
     player.settings.theme,
-    effectiveTrackSubtitles,
+    lyricsSubtitleOptions,
     selectedSubtitlePath,
     desktopLyricsContent,
     liveAsrSession.seq,
@@ -1699,8 +1736,8 @@ export default function App() {
       liveAsr={liveAsrSupported ? {
         supported: liveAsrSupported,
         enabled: liveAsrSettings.enabled,
-        runtimeReady: liveAsrRuntimeReady,
-        modelReady: liveAsrModelReady,
+        runtimeReady: liveAsrRuntimeReady || liveAsrSession.complete,
+        modelReady: liveAsrModelReady || liveAsrSession.complete,
         status: liveAsrSession.status,
         progressPct: liveAsrSession.progressPct,
         durationMs: liveAsrSession.durationMs || Math.round(player.duration * 1000),
@@ -1710,7 +1747,7 @@ export default function App() {
         displayMode: liveAsrSettings.subtitleDisplayMode,
         translateEnabled: liveAsrSettings.translateEnabled,
         exporting: liveAsrExporting,
-        error: liveAsrSession.error || liveAsrStatus?.error || '',
+        error: liveAsrSession.error || (liveAsrSession.complete ? '' : liveAsrStatus?.error) || '',
         onCycleChannelMode: cycleLiveAsrChannelMode,
         onCycleDisplayMode: cycleLiveAsrDisplayMode,
         onExportSrt: api?.exportLiveAsrSrt ? () => void exportLiveAsrSrt() : undefined,

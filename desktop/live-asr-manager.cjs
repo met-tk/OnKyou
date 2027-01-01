@@ -24,6 +24,7 @@ const {
   buildTranslateModelFileUrls,
 } = require('./live-asr-manifest.cjs');
 const { atomicReplaceFile } = require('./live-asr-cache.cjs');
+const { InferenceLifecycle, waitForChildExit } = require('./live-asr-lifecycle.cjs');
 
 const MAX_REDIRECTS = 8;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -1077,6 +1078,7 @@ class PythonSidecarBackend {
       this.modelLoaded = Boolean(readyInfo.modelLoaded);
 
       child.once('exit', (code, signal) => {
+        if (this.child !== child) return;
         const wasStopping = this.stopping;
         this.child = null;
         this.port = 0;
@@ -1180,22 +1182,8 @@ class PythonSidecarBackend {
       if (child.stdin && !child.stdin.destroyed) child.stdin.end();
     } catch { /* ignore */ }
 
-    await new Promise(resolve => {
-      if (child.exitCode !== null || child.killed) {
-        resolve();
-        return;
-      }
-      const timer = setTimeout(() => {
-        try { child.kill(); } catch { /* ignore */ }
-        resolve();
-      }, 1500);
-      if (typeof timer.unref === 'function') timer.unref();
-      child.once('exit', () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-
+    await waitForChildExit(child);
+    if (this.child !== child) return;
     this.child = null;
     this.port = 0;
     this.token = '';
@@ -1248,6 +1236,7 @@ class LiveAsrManager {
     this.busy = false;
     this.idleTimer = null;
     this.idleUnloadMinutes = 10;
+    this.lifecycle = new InferenceLifecycle();
 
     this.consecutiveCrashes = 0;
     this.crashTimestamps = [];
@@ -1281,6 +1270,7 @@ class LiveAsrManager {
 
   setIdleUnloadMinutes(minutes) {
     const safe = Number.isFinite(minutes) ? Math.max(0, Math.min(120, Math.round(minutes))) : 10;
+    if (safe === this.idleUnloadMinutes) return;
     this.idleUnloadMinutes = safe;
     this._refreshIdleTimer();
   }
@@ -1369,7 +1359,8 @@ class LiveAsrManager {
     this.idleTimer = setTimeout(() => {
       this.idleTimer = null;
       if (this.busy || !this.loadedModelId) return;
-      this.unload().catch(err => this.logError('live-asr idle unload', err));
+      this.lifecycle.release(() => this._unload(), { onlyIfIdle: true })
+        .catch(err => this.logError('live-asr idle unload', err));
     }, delayMs);
     if (typeof this.idleTimer.unref === 'function') this.idleTimer.unref();
   }
@@ -2021,7 +2012,11 @@ class LiveAsrManager {
     return model.computeType || 'float16';
   }
 
-  async ensureReady({ modelId, device = 'auto' }) {
+  ensureReady(options) {
+    return this.lifecycle.run(() => this._ensureReady(options));
+  }
+
+  async _ensureReady({ modelId, device = 'auto' }) {
     await this._waitCrashBackoffIfNeeded();
     const model = getLiveAsrModel(modelId);
     if (!model) {
@@ -2133,7 +2128,11 @@ class LiveAsrManager {
     }
   }
 
-  async transcribe({
+  transcribe(options) {
+    return this.lifecycle.run(() => this._transcribe(options));
+  }
+
+  async _transcribe({
     taskId,
     audioPath,
     startSec,
@@ -2157,7 +2156,7 @@ class LiveAsrManager {
       throw new Error('anime-whisper 模型严禁传入 initial_prompt 参数。');
     }
 
-    await this.ensureReady({ modelId: model.id, device });
+    await this._ensureReady({ modelId: model.id, device });
     this._clearIdleTimer();
     this.busy = true;
     this.sidecarState = 'running';
@@ -2210,38 +2209,51 @@ class LiveAsrManager {
     return this.backend.cancel(taskId);
   }
 
-  async unload() {
-    this._clearIdleTimer();
-    if (this.backend && typeof this.backend.unload === 'function') {
-      await this.backend.unload().catch(err => this.logError('live-asr unload', err));
-    }
-    this.loadedModelId = null;
-    this.loadedModelDir = null;
-    this.requestedDevice = null;
-    this.activeComputeType = null;
-    this.fallbackNotice = '';
-    if (this.sidecarState !== 'circuit-open') {
-      this.sidecarState = this.backend?.isRunning?.() ? 'idle' : 'stopped';
-    }
-    this._emitState({ event: 'unloaded' });
-    return this.getSidecarSnapshot();
+  unload() {
+    return this.lifecycle.release(() => this._unload());
   }
 
-  async shutdown() {
+  releaseIfIdle() {
+    return this.lifecycle.release(async () => {
+      if (this.busy || !(this._backendStarted || this.loadedModelId || this.backend.isRunning?.())) return false;
+      // 直接关闭 Python 进程以释放 CUDA 上下文，不影响同时进行的模型下载。
+      return Boolean(await this._unload({ stopProcess: true }));
+    }, { onlyIfIdle: true });
+  }
+
+  async _unload({ stopProcess = false, event = 'unloaded' } = {}) {
     this._clearIdleTimer();
-    this.cancelDownload();
-    if (this.backend && typeof this.backend.shutdown === 'function') {
-      await this.backend.shutdown().catch(err => this.logError('live-asr shutdown', err));
+    try {
+      if (stopProcess && typeof this.backend.shutdown === 'function') {
+        await this.backend.shutdown();
+      } else if (typeof this.backend.unload === 'function') {
+        await this.backend.unload();
+      }
+    } catch (error) {
+      this.logError('live-asr unload', error);
+      this._refreshIdleTimer();
+      return false;
     }
-    this.busy = false;
-    this._backendStarted = false;
+    if (stopProcess) {
+      this._backendStarted = false;
+      this.busy = false;
+    }
     this.loadedModelId = null;
     this.loadedModelDir = null;
     this.requestedDevice = null;
     this.activeDevice = null;
     this.activeComputeType = null;
-    this.sidecarState = 'stopped';
-    this._emitState({ event: 'shutdown' });
+    this.fallbackNotice = '';
+    if (this.sidecarState !== 'circuit-open') {
+      this.sidecarState = this.backend?.isRunning?.() ? 'idle' : 'stopped';
+    }
+    this._emitState({ event });
+    return this.getSidecarSnapshot();
+  }
+
+  shutdown() {
+    this.cancelDownload();
+    return this.lifecycle.release(() => this._unload({ stopProcess: true, event: 'shutdown' }));
   }
 }
 

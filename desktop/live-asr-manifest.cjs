@@ -327,6 +327,7 @@ const LIVE_ASR_TRANSLATE_RUNTIME_MANIFEST = Object.freeze({
 const DEFAULT_LIVE_ASR_SETTINGS = Object.freeze({
   enabled: true,
   autoStartNoSubtitle: true,
+  saveBesideAudio: true,
   allowLanClients: true,
   modelId: 'anime-whisper-ct2-fp16',
   modelSource: 'huggingface',
@@ -410,6 +411,7 @@ function sanitizeLiveAsrSettings(raw, fallback = DEFAULT_LIVE_ASR_SETTINGS) {
   const safeBase = {
     enabled: typeof base.enabled === 'boolean' ? base.enabled : DEFAULT_LIVE_ASR_SETTINGS.enabled,
     autoStartNoSubtitle: typeof base.autoStartNoSubtitle === 'boolean' ? base.autoStartNoSubtitle : DEFAULT_LIVE_ASR_SETTINGS.autoStartNoSubtitle,
+    saveBesideAudio: typeof base.saveBesideAudio === 'boolean' ? base.saveBesideAudio : DEFAULT_LIVE_ASR_SETTINGS.saveBesideAudio,
     allowLanClients: typeof base.allowLanClients === 'boolean' ? base.allowLanClients : DEFAULT_LIVE_ASR_SETTINGS.allowLanClients,
     modelId: getLiveAsrModel(base.modelId) ? base.modelId : DEFAULT_LIVE_ASR_SETTINGS.modelId,
     modelSource: ALLOWED_MODEL_SOURCES.has(base.modelSource) ? base.modelSource : DEFAULT_LIVE_ASR_SETTINGS.modelSource,
@@ -438,6 +440,7 @@ function sanitizeLiveAsrSettings(raw, fallback = DEFAULT_LIVE_ASR_SETTINGS) {
   return {
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : safeBase.enabled,
     autoStartNoSubtitle: typeof raw.autoStartNoSubtitle === 'boolean' ? raw.autoStartNoSubtitle : safeBase.autoStartNoSubtitle,
+    saveBesideAudio: typeof raw.saveBesideAudio === 'boolean' ? raw.saveBesideAudio : safeBase.saveBesideAudio,
     allowLanClients: typeof raw.allowLanClients === 'boolean' ? raw.allowLanClients : safeBase.allowLanClients,
     modelId: getLiveAsrModel(raw.modelId) ? raw.modelId : safeBase.modelId,
     modelSource: ALLOWED_MODEL_SOURCES.has(raw.modelSource) ? raw.modelSource : safeBase.modelSource,

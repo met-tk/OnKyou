@@ -133,7 +133,7 @@ test('library.cjs 兼容旧版配置自动补全 liveAsr 默认值并安全持�
   assert.deepEqual(reloaded.getLibrary().settings.liveAsr, saved.liveAsr);
 });
 
-test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢占、siblingTracks 与 afterSeq 增量拉取', async t => {
+test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢占、单轨调度与 afterSeq 增量拉取', async t => {
   const { dir, dataDir, root } = await createSampleLibrary('onkyou-lan-live-');
   t.after(async () => {
     assert.equal(path.dirname(path.resolve(dir)), path.resolve(os.tmpdir()));
@@ -268,7 +268,7 @@ test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢�
   assert.ok(!rawStatusText.includes(secretKey), 'status 响应绝不可泄露翻译 API Key');
   assert.ok(!rawStatusText.includes('private.internal.local'), 'status 响应绝不可泄露翻译 API 地址');
 
-  // 初始 focus：校验 siblingTracks 仅包含同作品其余音频，且不泄露 audioPath。
+  // 只向引擎传递当前音轨，不枚举其他音轨或泄露 audioPath。
   const focus1 = await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles/focus`, {
     method: 'POST',
     token,
@@ -283,8 +283,7 @@ test('LAN 实时字幕 API：鉴权、allowLanClients 拦截、脱敏、P0 抢�
   assert.equal(focusCalls.length, 1);
   assert.equal(focusCalls[0].clientId, `lan:${deviceId}`);
   assert.equal(focusCalls[0].seek, false);
-  assert.equal(focusCalls[0].siblingTracks.length, 1);
-  assert.equal(focusCalls[0].siblingTracks[0].trackPath, '02_main.wav');
+  assert.equal(focusCalls[0].siblingTracks, undefined);
 
   // 首次增量拉取 afterSeq=0 -> 返回 2 条台词。
   const delta0 = await request(status, `/v1/works/${work.id}/tracks/${track1.id}/live-subtitles?afterSeq=0`, { token });

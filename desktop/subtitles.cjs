@@ -6,6 +6,7 @@ const SUBTITLE = new Set(['.lrc', '.vtt', '.srt', '.ass', '.ssa']);
 const AUDIO_EXT_RE = /\.(?:mp3|wav|flac|m4a|ogg|opus|aac|wma|mp4|m4v|mkv|webm|mov|avi|ts|mts|m2t|m2ts)$/i;
 const LANG_SUFFIX_RE = /(?:[._\-\s]+|\s*[\[(【（]\s*)(?:zh(?:[-_](?:cn|tw|hk|hans|hant))?|chs|cht|sc|tc|cn|tw|ja|jp|jpn|en|eng|ko|kor|中文|简体|繁体|繁體|日文|日语|日本語|中字|双语|雙語|双语字幕|字幕|歌词|歌詞)(?:\s*[\])】）])?$/i;
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+const LIVE_EXPORT_RE = /\.onkyou\.(?:original|translated|bilingual)\.srt$/i;
 
 function isSubtitleExtension(extension) {
   return typeof extension === 'string' && SUBTITLE.has(extension.toLowerCase());
@@ -352,7 +353,12 @@ function matchSubtitles(entries, trackPath) {
   const trackNorm = normalizeStem(stripLanguageSuffix(trackStem));
   const trackNumber = extractTrackNumber(trackStem);
 
-  const scored = subtitles.map(sub => {
+  const scored = subtitles.filter(sub => {
+    if (!LIVE_EXPORT_RE.test(sub.name)) return true;
+    const source = sub.name.replace(LIVE_EXPORT_RE, '');
+    return sub.parent === trackParent && (source.toLowerCase() === trackBase.toLowerCase()
+      || (trackBase.length > 220 && source.startsWith(trackBase.slice(0, 200) + '~')));
+  }).map(sub => {
     const subStem = stripSubtitleStem(sub.name);
     const subCleanStem = stripLanguageSuffix(subStem);
     const subNorm = normalizeStem(subCleanStem);
@@ -373,6 +379,9 @@ function matchSubtitles(entries, trackPath) {
       score = 40 + (sameDir ? 10 : prefixDepth * 5);
     }
 
+    // A generated file can contain discontinuous progress. Keep it selectable
+    // without treating it as an external subtitle that preempts live playback.
+    if (LIVE_EXPORT_RE.test(sub.name)) score = 0;
     if (score > 0) {
       const hint = `${sub.parent}/${sub.name}`.toLowerCase();
       if (/(?:^|[._\-\s/\[【（])(chs|sc|zh[-_]?cn|简体|简中|中文|中字)(?=$|[._\-\s/\]】）])/i.test(hint)) score += 2;

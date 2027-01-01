@@ -30,7 +30,8 @@ const desktopFiles = [
   'main.cjs', 'preload.cjs', 'audio-focus.cjs', 'library.cjs', 'updater.cjs', 'apply-update.ps1',
   'subtitles.cjs', 'renamer.cjs', 'folder-icon.cjs', 'lan-server.cjs', 'power.cjs', 'storage.cjs',
   'sync-daemon.cjs', 'sync-client.cjs', 'single-instance.cjs', 'video-player.html', 'video-player.js', 'video-transcode.cjs',
-  'live-asr-manifest.cjs', 'live-asr-cache.cjs', 'live-asr-translator.cjs', 'live-asr-manager.cjs', 'live-asr-scheduler.cjs', 'live-asr-service.cjs',
+  'live-asr-manifest.cjs', 'live-asr-cache.cjs', 'live-asr-export.cjs', 'live-asr-lifecycle.cjs',
+  'live-asr-translator.cjs', 'live-asr-manager.cjs', 'live-asr-scheduler.cjs', 'live-asr-service.cjs',
 ];
 const sidecarFiles = ['onkyou_asr_server.py'];
 
