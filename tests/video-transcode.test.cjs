@@ -200,6 +200,50 @@ test('局域网实测按需跳转、H.264/AAC 码率与时间轴、尾片、Rang
   assert.equal(server.videoTranscoder.cacheBytes, 0);
 });
 
+test('MP4 局部坏帧不打断转码，缺失的片尾补齐时间轴，整片无画面仍拒绝', { skip }, async t => {
+  const { file, base, request } = await fixture(t, file => command(ffmpeg, [
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24:duration=14',
+    '-f', 'lavfi', '-i', 'sine=frequency=450:sample_rate=48000:duration=14',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-threads', '2', '-g', '24', '-c:a', 'aac', '-ac', '2', file]));
+  const original = await fs.readFile(file);
+  const { packets } = JSON.parse(command(ffprobe, ['-show_entries', 'packet=stream_index,pts_time,pos,size',
+    '-of', 'json', file]));
+  // Keep the MP4 index intact. Invalid NAL lengths and broken AAC payloads
+  // leave just the first second of usable media in the middle six-second slice.
+  const damaged = Buffer.from(original);
+  for (const p of packets) {
+    if (Number(p.pts_time) < 7 || Number(p.pts_time) >= 12.2) continue;
+    damaged.fill(0xff, Number(p.pos), Number(p.pos) + (p.stream_index === 0 ? 4 : Number(p.size)));
+  }
+  await fs.writeFile(file, damaged);
+  const parts = [];
+  for (const i of [0, 1, 2]) {
+    const result = await request(base + '1440p/' + i + '.ts');
+    assert.equal(result.status, 200);
+    parts.push(result.body);
+  }
+  assert.equal((await request(base + '1080p60/1.ts')).status, 200);
+  const joined = Buffer.concat(parts);
+  command(ffmpeg, ['-xerror', '-i', 'pipe:0', '-f', 'null', '-'], joined);
+  const info = JSON.parse(command(ffprobe, ['-show_entries', 'packet=stream_index,pts_time,duration_time',
+    '-of', 'json', '-i', 'pipe:0'], joined));
+  for (const stream of [0, 1]) {
+    const track = info.packets.filter(p => p.stream_index === stream);
+    assert.equal(Number(track[0].pts_time), 0);
+    assert.ok(Number(track.at(-1).pts_time) > 13.95);
+    for (let i = 1; i < track.length; i++) {
+      const prev = track[i - 1];
+      assert.ok(Math.abs(track[i].pts_time - prev.pts_time - prev.duration_time) < 0.0001);
+    }
+  }
+  // A valid audio track alone must not turn a failed video decode into a 200.
+  for (const p of packets) {
+    if (p.stream_index === 0 && Number(p.pts_time) >= 6) original.fill(0xff, Number(p.pos), Number(p.pos) + 4);
+  }
+  await fs.writeFile(file, original);
+  assert.equal((await request(base + '1440p/1.ts')).status, 422);
+});
+
 test('无声竖屏视频可跳转，伪装成视频的播放列表不能读取本地文件', { skip }, async t => {
   const { file, base, request } = await fixture(t, file => command(ffmpeg, [
     '-f', 'lavfi', '-i', 'testsrc2=size=900x1600:rate=24000/1001:duration=7.5',

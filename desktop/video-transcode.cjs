@@ -72,7 +72,8 @@ async function probe(executable, file, signal) {
   // A fractional frame rate can leave e.g. 12 ms with no new picture. Fold
   // that tail into the preceding segment instead of advertising an empty TS.
   const count = Math.max(1, Math.ceil((duration - 0.1) / SEGMENT_SECONDS));
-  return { duration, count, transportStream: info.format?.format_name === 'mpegts' };
+  const formats = info.format?.format_name?.split(',') || [];
+  return { duration, count, transportStream: formats.includes('mpegts'), mp4: formats.includes('mp4') };
 }
 
 function segmentLength({ count, duration }, index) {
@@ -102,14 +103,24 @@ function transcode(executable, file, info, index, signal, preset) {
   // Every request starts a fresh encoder. Align audio cuts to full AAC frames
   // on a shared 48 kHz timeline and discard the encoder's one priming packet.
   const samples = time => Math.ceil(time * 48000 / 1024) * 1024 - index * SEGMENT_SAMPLES + preroll * 48000;
-  const audio = 'aresample=48000:async=1:first_pts=0,atrim=start_sample=' + samples(start)
-    + ':end_sample=' + samples(start + seconds) + ',asetpts=PTS-' + preroll + '/TB';
+  const firstSample = samples(start), endSample = samples(start + seconds);
+  // A damaged tail can end either decoder early. Pad only to the advertised cut,
+  // including the AAC alignment offset when the entire audio slice is silent.
+  const audio = 'aresample=48000:async=1:first_pts=0,apad=whole_len=' + endSample
+    + ',atrim=start_sample=' + firstSample + ':end_sample=' + endSample
+    + ',asetpts=(N+' + (firstSample - preroll * 48000) + ')/SR/TB';
   const video = 'trim=start=' + preroll + ',setpts=PTS-' + preroll + '/TB,'
     + `fps=fps='if(between(source_fps,1,${fps}),round(source_fps),${fps})':start_time=0,`
-    + 'trim=duration=' + seconds.toFixed(6) + ','
+    + 'tpad=stop_mode=clone:stop_duration=' + seconds.toFixed(6) + ',trim=duration=' + seconds.toFixed(6) + ','
     + `scale=w='min(iw,if(gte(iw,ih),${width},${height}))':h='min(ih,if(gte(iw,ih),${height},${width}))'`
     + ':force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1:flags=fast_bilinear';
   return runTool(executable, ['-v', 'error', '-nostdin', ...INPUT, '-threads', '4', '-filter_threads', '3',
+    // A short slice can exceed FFmpeg's decode error ratio (exit 69) despite
+    // usable frames. Still reject empty tracks, fatal errors and partial writes.
+    '-fflags', '+discardcorrupt', '-max_error_rate', '1', '-abort_on', 'empty_output_stream',
+    // A corrupt AAC packet can report a bogus layout and reset the audio
+    // filters. Keep the MP4 track's layout stable within each independent slice.
+    ...(info.mp4 ? ['-drop_changed:a', '1'] : []),
     '-ss', String(start - preroll), '-t', String(preroll + seconds + 0.1), '-i', 'fd:',
     '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-map_metadata', '-1', '-map_chapters', '-1',
     '-vf', video, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-profile:v', 'main', '-level:v', level,
